@@ -430,7 +430,7 @@ fn finalization_error_fails_the_build() {
             .masquerade_as_nightly_cargo(&["fine-grain-locking"])
             .with_status(101)
             .with_stdout_contains(r#"{"reason":"build-finished","success":false}"#)
-            .with_stderr_contains("[ERROR] failed to create file `[..]foo.d`")
+            .with_stderr_contains("[ERROR] failed to write `[..]foo.d`")
             .with_stderr_does_not_contain("[FINISHED] [..]")
             .run();
     }
