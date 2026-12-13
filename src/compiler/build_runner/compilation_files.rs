@@ -439,6 +439,11 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
         Ok(Some(dest.join(file_type.uplift_filename(target))))
     }
 
+    /// Returns the path to the hash of the unit's stored output directory.
+    pub(in crate::compiler) fn output_hash_path(&self, unit: &Unit) -> PathBuf {
+        self.fingerprint_dir(unit).join("output-hash")
+    }
+
     /// Returns the filenames that the given unit will generate.
     ///
     /// Note: It is not guaranteed that all of the files will be generated.

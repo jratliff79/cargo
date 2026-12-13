@@ -1761,6 +1761,13 @@ panic = "immediate-abort"
 
 Use fine grain locking instead of locking the entire build cache.
 
+A build can fail or be interrupted after rebuilding a dependency but before
+starting a dependent. The next build relies on filesystem timestamps to
+detect that change. On filesystems with coarse timestamps, or when clocks
+move backwards, Cargo can incorrectly reuse the dependent's old output.
+If Cargo is terminated while a build command continues running, that
+command can still change files used by a later build.
+
 ## Path Bases
 
 * Tracking Issue: [#14355](https://github.com/rust-lang/cargo/issues/14355)

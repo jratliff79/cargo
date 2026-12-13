@@ -60,7 +60,7 @@ use std::cell::OnceCell;
 use std::env;
 use std::ffi::OsString;
 use std::fmt::Display;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufRead, BufWriter, Write};
 use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
@@ -84,9 +84,9 @@ use self::output_sbom::build_sbom;
 use self::trim_paths::trim_paths_args;
 use self::trim_paths::trim_paths_args_rustdoc;
 use self::unit_graph::UnitDep;
+use crate::compiler::fingerprint::{PreparedUnit, RebuildPolicy, UnitPreparation};
 use crate::compiler::future_incompat::FutureIncompatReport;
-use crate::compiler::locking::LockKey;
-use crate::compiler::shared_storage::SharedStorage;
+use crate::compiler::locking::UnitLocking;
 use crate::compiler::timings::SectionTiming;
 use crate::context::FingerprintMethod;
 use crate::diagnostics::get_key_value;
@@ -204,10 +204,11 @@ fn compile<'gctx>(
         return Ok(());
     }
 
-    let lock = if build_runner.bcx.gctx.cli_unstable().fine_grain_locking {
-        Some(build_runner.lock_manager.lock_shared(build_runner, unit)?)
+    let locking = if build_runner.bcx.gctx.cli_unstable().fine_grain_locking {
+        let key = build_runner.lock_manager.lock_shared(build_runner, unit)?;
+        UnitLocking::PerUnit { key }
     } else {
-        None
+        UnitLocking::Directory
     };
 
     match build_runner
@@ -235,100 +236,53 @@ fn compile<'gctx>(
         // we've got everything constructed.
         fingerprint::prepare_init(build_runner, unit)?;
 
-        let mut job = if unit.mode.is_run_custom_build() {
-            custom_build::prepare(build_runner, unit)?
+        let job = if unit.mode.is_run_custom_build() {
+            custom_build::prepare(build_runner, unit, locking)?
         } else if unit.mode.is_doc_test() {
             // We run these targets later, so this is just a no-op for now.
-            Job::new_fresh()
+            Job::new_fresh(Work::noop())
         } else {
-            let force = exec.force_rebuild(unit) || force_rebuild;
-            let mut job = fingerprint::prepare_target(build_runner, unit, force)?;
-            job.before(if job.freshness().is_dirty() {
-                let work = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
-                    rustdoc(build_runner, unit)?
-                } else {
-                    rustc(build_runner, unit, exec)?
-                };
-                work.then(link_targets(build_runner, unit, false)?)
+            let rebuild = if exec.force_rebuild(unit) || force_rebuild {
+                RebuildPolicy::Always
             } else {
-                let output_options = OutputOptions::for_fresh(build_runner, unit);
-                let manifest = ManifestErrorContext::new(build_runner, unit);
-                let work = replay_output_cache(
-                    unit.pkg.package_id(),
-                    manifest,
-                    &unit.target,
-                    build_runner.files().message_cache_path(unit),
-                    output_options,
-                );
-                // Need to link targets on both the dirty and fresh.
-                work.then(link_targets(build_runner, unit, true)?)
-            });
-
-            if should_dedup_out_dir(build_runner, unit)
-                && let Some(shared_storage) = build_runner.files().shared_storage()
-            {
-                let cached_hash_file = build_runner
-                    .files()
-                    .fingerprint_dir(unit)
-                    .join("output-hash");
-                let out_dir = build_runner.files().out_dir(unit);
-
-                let add_deduplicate_step = |job: &mut Job| {
-                    let cached_hash_file = cached_hash_file.clone();
-                    let shared_storage = shared_storage.clone();
-                    job.after(Work::new(move |state| {
-                        if let Some(hash) = deduplicate_out_dir(&out_dir, &shared_storage) {
-                            let mut f = File::create(&cached_hash_file)?;
-                            f.write_all(hash.as_bytes())?;
-                            state.add_object_storage_output(hash);
-                        }
-                        Ok(())
-                    }));
-                };
-
-                if job.freshness().is_dirty() {
-                    _ = std::fs::remove_file(&cached_hash_file);
-
-                    add_deduplicate_step(&mut job);
-                } else {
-                    match std::fs::read_to_string(&cached_hash_file) {
-                        Ok(hash) => {
-                            // If a previous build added objects to shared storage and then they were
-                            // removed via GC, we need to re-link them into shared storage, otherwise the
-                            // manifest would be created with "dangling pointers" to objects that dont exist
-                            if !shared_storage.unit_output_exists(&hash) {
-                                add_deduplicate_step(&mut job);
-                            } else {
-                                build_runner.object_storage_outputs.insert(hash);
-                            }
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                            // If the unit was not deduplicated for some reason, go ahead try to deduplicate
-                            // it now.
-                            add_deduplicate_step(&mut job);
-                        }
-                        Err(err) => return Err(err.into()),
-                    }
+                RebuildPolicy::IfStale
+            };
+            let message_cache_path = build_runner.files().message_cache_path(unit);
+            let preparation = UnitPreparation::Compilation {
+                rebuild,
+                message_cache_path: &message_cache_path,
+            };
+            match fingerprint::prepare_unit(build_runner, unit, locking, preparation)? {
+                PreparedUnit::Fresh => {
+                    let output_options = OutputOptions::for_fresh(build_runner, unit);
+                    let manifest = ManifestErrorContext::new(build_runner, unit);
+                    let work = replay_output_cache(
+                        unit.pkg.package_id(),
+                        manifest,
+                        &unit.target,
+                        message_cache_path,
+                        output_options,
+                    );
+                    // Need to link targets on both the dirty and fresh.
+                    let work = work.then(link_targets(build_runner, unit, true)?);
+                    let work = match fingerprint::prepare_fresh_storage(build_runner, unit)? {
+                        Some(storage_repair) => storage_repair.repair_after(work),
+                        None => work,
+                    };
+                    Job::new_fresh(work)
+                }
+                PreparedUnit::Dirty { unit: dirty } => {
+                    let output_options = OutputOptions::for_dirty(build_runner, message_cache_path);
+                    let work = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
+                        rustdoc(build_runner, unit, output_options)?
+                    } else {
+                        rustc(build_runner, unit, exec, output_options)?
+                    };
+                    let work = work.then(link_targets(build_runner, unit, false)?);
+                    dirty.into_job(&build_runner.lock_manager, work)?
                 }
             }
-            job
         };
-
-        // If -Zfine-grain-locking is enabled, we wrap the job with an upgrade to exclusive
-        // lock before starting, then downgrade to a shared lock after the job is finished.
-        if build_runner.bcx.gctx.cli_unstable().fine_grain_locking && job.freshness().is_dirty() {
-            if let Some(lock) = lock {
-                // Here we unlock the current shared lock to avoid deadlocking with other cargo
-                // processes. Then we configure our compile job to take an exclusive lock
-                // before starting. Once we are done compiling (including both rmeta and rlib)
-                // we downgrade to a shared lock to allow other cargo's to read the build unit.
-                // We will hold this shared lock for the remainder of compilation to prevent
-                // other cargo from re-compiling while we are still using the unit.
-                build_runner.lock_manager.unlock(&lock)?;
-                job.before(prebuild_lock_exclusive(lock.clone()));
-                job.after(downgrade_lock_to_shared(lock));
-            }
-        }
 
         jobs.enqueue(build_runner, unit, job)?;
     }
@@ -367,6 +321,7 @@ fn rustc(
     build_runner: &mut BuildRunner<'_, '_>,
     unit: &Unit,
     exec: &Arc<dyn Executor>,
+    mut output_options: OutputOptions,
 ) -> CargoResult<Work> {
     let mut rustc = prepare_rustc(build_runner, unit)?;
 
@@ -393,7 +348,6 @@ fn rustc(
     let rustc_dep_info_loc = root.join(dep_info_name);
     let dep_info_loc = fingerprint::dep_info_loc(build_runner, unit);
 
-    let mut output_options = OutputOptions::for_dirty(build_runner, unit);
     let package_id = unit.pkg.package_id();
     let target = Target::clone(&unit.target);
     let mode = unit.mode;
@@ -669,44 +623,6 @@ fn verbose_if_simple_exit_code(err: Error) -> Error {
     {
         Some(n) if cargo_util::is_simple_exit_code(n) => VerboseError::new(err).into(),
         _ => err,
-    }
-}
-
-fn prebuild_lock_exclusive(lock: LockKey) -> Work {
-    Work::new(move |state| {
-        state.lock_exclusive(&lock)?;
-        Ok(())
-    })
-}
-
-fn downgrade_lock_to_shared(lock: LockKey) -> Work {
-    Work::new(move |state| {
-        state.downgrade_to_shared(&lock)?;
-        Ok(())
-    })
-}
-
-fn should_dedup_out_dir(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
-    build_runner.bcx.gctx.cli_unstable().shared_object_storage
-        // We don't deduplicate local units as they are more likely to change frequently
-        // leaving behind objects that will likely never be used again.
-        && !unit.is_local()
-        // We also do not deduplicate build script run outputs as we don't wipe the OUT_DIR
-        // so its possible a build script could edit a file from a previous run.
-        // If the filesystem does not support reflinks, that would poison the object storage
-        // by write to it through a hardlink.
-        && !unit.mode.is_run_custom_build()
-}
-
-#[tracing::instrument(skip_all)]
-fn deduplicate_out_dir(out_dir: &Path, shared_storage: &SharedStorage) -> Option<String> {
-    match shared_storage.insert_or_dedup_out_dir(out_dir) {
-        Ok(hash) => Some(hash),
-        Err(err) => {
-            // couldn't deduplicate, but we can continue the build
-            debug!(?out_dir, ?err, "failed to insert file into object storage");
-            None
-        }
     }
 }
 
@@ -1089,7 +1005,11 @@ fn prepare_rustdoc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResu
 
 /// Creates a unit of work invoking `rustdoc` for documenting the `unit`.
 #[tracing::instrument(skip_all)]
-fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Work> {
+fn rustdoc(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+    mut output_options: OutputOptions,
+) -> CargoResult<Work> {
     let mut rustdoc = prepare_rustdoc(build_runner, unit)?;
 
     let crate_name = unit.target.crate_name();
@@ -1122,7 +1042,6 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
     let capture_rusage = build_runner.bcx.capture_rusage();
     let rustdoc_depinfo_enabled = build_runner.bcx.gctx.cli_unstable().rustdoc_depinfo;
 
-    let mut output_options = OutputOptions::for_dirty(build_runner, unit);
     let script_metadatas = build_runner.find_build_script_metadatas(unit);
     let scrape_outputs = if should_include_scrape_units(build_runner.bcx, unit) {
         Some(
@@ -2083,11 +2002,8 @@ struct OutputOptions {
 }
 
 impl OutputOptions {
-    fn for_dirty(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> OutputOptions {
-        let path = build_runner.files().message_cache_path(unit);
-        // Remove old cache, ignore ENOENT, which is the common case.
-        drop(fs::remove_file(&path));
-        let cache_cell = Some((path, OnceCell::new()));
+    fn for_dirty(build_runner: &BuildRunner<'_, '_>, message_cache_path: PathBuf) -> OutputOptions {
+        let cache_cell = Some((message_cache_path, OnceCell::new()));
 
         let show_diagnostics = true;
 
@@ -2619,6 +2535,15 @@ impl ManifestErrorContext {
             }
         }
         None
+    }
+}
+
+/// Removes a file left behind by a previous build, if there is one.
+fn remove_stale_file(path: &Path) -> CargoResult<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("failed to remove file `{}`", path.display())),
     }
 }
 

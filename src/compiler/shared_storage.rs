@@ -23,6 +23,15 @@ pub struct SharedStorage {
 }
 
 impl SharedStorage {
+    #[cfg(test)]
+    pub(super) fn for_test(dir: &Path) -> Self {
+        let mut storage = Self::new(dir.join("storage"), dir).unwrap();
+        // A parallel test can fork while a reflink destination is open for
+        // writing. Its inherited descriptor would prevent a Linux read lease.
+        storage.force_hardlink = true;
+        storage
+    }
+
     pub fn new(root: PathBuf, build_dir: &Path) -> CargoResult<Self> {
         create_dir_all(&root)?;
 
@@ -180,6 +189,26 @@ impl SharedStorage {
         std::fs::rename(&staged, path)?;
 
         Ok(())
+    }
+
+    /// Close the fixture's last writer before publishing through a hardlink.
+    #[cfg(test)]
+    pub(super) fn write_test_output(path: PathBuf, contents: impl AsRef<[u8]>) {
+        std::fs::write(&path, contents).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            // Even a close-on-exec descriptor can still be held by a child
+            // forked by another test until that child reaches exec.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while let Err(err) = ensure_no_writers(&path) {
+                assert!(
+                    err.kind() == ErrorKind::WouldBlock && std::time::Instant::now() < deadline,
+                    "{}: {err}",
+                    path.display()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
     }
 }
 

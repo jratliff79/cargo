@@ -48,7 +48,9 @@ use super::{BuildRunner, Job, Unit, Work, fingerprint, get_dynamic_search_path};
 use crate::compiler::CompileMode;
 use crate::compiler::artifact;
 use crate::compiler::build_runner::UnitHash;
+use crate::compiler::fingerprint::{UnitPreparation, UnitWork};
 use crate::compiler::job_queue::JobState;
+use crate::compiler::locking::UnitLocking;
 use crate::util::errors::CargoResult;
 use crate::util::internal;
 use crate::util::machine_message::{self, Message};
@@ -279,21 +281,29 @@ impl LinkArgTarget {
     }
 }
 
-/// Prepares a `Work` that executes the target as a custom build script.
+/// Prepares a job for a build script run.
 #[tracing::instrument(skip_all)]
-pub fn prepare(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Job> {
+pub fn prepare(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+    locking: UnitLocking,
+) -> CargoResult<Job> {
     let metadata = build_runner.get_run_build_script_metadata(unit);
-    if build_runner
+    let work = if build_runner
         .build_script_outputs
         .lock()
         .unwrap()
         .contains_key(metadata)
     {
-        // The output is already set, thus the build script is overridden.
-        fingerprint::prepare_target(build_runner, unit, false)
+        // An override supplies the output, but we still track its fingerprint.
+        UnitWork::noop()
     } else {
-        build_work(build_runner, unit)
-    }
+        build_work(build_runner, unit)?
+    };
+
+    let prepared =
+        fingerprint::prepare_unit(build_runner, unit, locking, UnitPreparation::BuildScriptRun)?;
+    prepared.into_job(&build_runner.lock_manager, work)
 }
 
 /// Emits the output of a build script as a [`machine_message::BuildScript`]
@@ -323,15 +333,8 @@ fn emit_build_output(
     Ok(())
 }
 
-/// Constructs the unit of work of running a build script.
-///
-/// The construction includes:
-///
-/// * Set environment variables for the build script run.
-/// * Create the output dir (`OUT_DIR`) for the build script output.
-/// * Determine if the build script needs a re-run.
-/// * Run the build script and store its output.
-fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Job> {
+/// Prepares work to reuse the previous output or run the build script.
+fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<UnitWork> {
     assert!(unit.mode.is_run_custom_build());
     let bcx = &build_runner.bcx;
     let dependencies = build_runner.unit_deps(unit);
@@ -710,9 +713,7 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
         Ok(())
     });
 
-    // Now that we've prepared our work-to-do, we need to prepare the fresh work
-    // itself to run when we actually end up just discarding what we calculated
-    // above.
+    // Reuse the previous output when the build script is fresh.
     let fresh = Work::new(move |state| {
         let (id, library_name, pkg_descr, build_script_outputs, output_file, script_out_dir) = all;
         let output = match prev_output {
@@ -740,13 +741,7 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
         Ok(())
     });
 
-    let mut job = fingerprint::prepare_target(build_runner, unit, false)?;
-    if job.freshness().is_dirty() {
-        job.before(dirty);
-    } else {
-        job.before(fresh);
-    }
-    Ok(job)
+    Ok(UnitWork { fresh, dirty })
 }
 
 /// When a build script run fails, store only log messages, and nuke other

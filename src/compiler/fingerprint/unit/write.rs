@@ -1,0 +1,515 @@
+//! Rebuilding dirty units under directory or per-unit locking.
+//!
+//! Under the build directory lock, preparation invalidates the fingerprint
+//! immediately. With per-unit locking, other builds may still be reading
+//! the unit. The job keeps a pending [`UnitMutation`] until it acquires the
+//! exclusive lock.
+//!
+//! Invalidation precedes any changes to the outputs. The job removes stale
+//! files, runs the build, and publishes the new fingerprint last.
+
+use std::fs::OpenOptions;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::Context as _;
+
+use super::super::{DirtyReason, Fingerprint, UnitFingerprintUpdate, write_fingerprint};
+use super::UnitPreparation;
+use super::storage::{UnitStorageMutation, UnitStoragePublisher};
+#[cfg(test)]
+use super::test_support::{TestUnit, TestUnitOutputs};
+use crate::compiler::job_queue::JobState;
+use crate::compiler::locking::{LockKey, LockManager, UnitLocking};
+use crate::compiler::{BuildRunner, Job, Unit, Work, remove_stale_file};
+use crate::util::errors::CargoResult;
+
+/// A unit that needs rebuilding and the state required to replace its files.
+#[must_use]
+pub(in crate::compiler) struct DirtyUnit {
+    reason: DirtyReason,
+    phase: WritePhase,
+}
+
+enum WritePhase {
+    /// The unit is invalidated and its job may run.
+    Invalidated { unit: InvalidatedUnit },
+    /// The job must acquire the unit lock exclusively before invalidating
+    /// the unit.
+    AwaitingLock {
+        key: LockKey,
+        mutation: UnitMutation,
+    },
+}
+
+impl DirtyUnit {
+    /// Creates the job that rebuilds the unit with `body`.
+    ///
+    /// The work runs `body` only once the unit is invalidated and its stale
+    /// files are removed, and publishes the new fingerprint only after
+    /// `body` succeeds.
+    pub(in crate::compiler) fn into_job(
+        self,
+        lock_manager: &LockManager,
+        body: Work,
+    ) -> CargoResult<Job> {
+        let work = match self.phase {
+            WritePhase::Invalidated { unit } => Work::new(move |state| unit.run(state, body)),
+            WritePhase::AwaitingLock { key, mutation } => {
+                // Release the planning lock before enqueueing so writers cannot
+                // deadlock waiting for each other's shared locks. The job takes
+                // exclusive access and downgrades after publishing its outputs.
+                lock_manager.unlock(&key)?;
+                Work::new(move |state| {
+                    UnitWriteClaim::acquire(state, &key, mutation)?
+                        .invalidate()?
+                        .run(state, body)?;
+                    state.downgrade_to_shared(&key)
+                })
+            }
+        };
+        Ok(Job::new_dirty(work, self.reason))
+    }
+
+    /// Prepares to replace the unit's files, invalidating the fingerprint
+    /// immediately if the build holds the directory lock.
+    pub(in crate::compiler::fingerprint) fn prepare(
+        build_runner: &BuildRunner<'_, '_>,
+        unit: &Unit,
+        preparation: UnitPreparation<'_>,
+        locking: UnitLocking,
+        reason: DirtyReason,
+        fingerprint_publisher: UnitFingerprintPublisher,
+    ) -> CargoResult<Self> {
+        let output_mutation = match preparation {
+            UnitPreparation::Compilation {
+                message_cache_path, ..
+            } => Some(UnitOutputMutation::new(
+                build_runner,
+                unit,
+                message_cache_path,
+            )),
+            // Build script runs keep their outputs and cache no diagnostics.
+            UnitPreparation::BuildScriptRun => None,
+        };
+        let mutation = UnitMutation {
+            fingerprint_publisher,
+            output_mutation,
+        };
+        let phase = mutation.begin_write(locking)?;
+        Ok(Self { reason, phase })
+    }
+}
+
+/// Everything that a dirty unit changes on disk, from invalidating its
+/// previous build to publishing its new fingerprint.
+struct UnitMutation {
+    fingerprint_publisher: UnitFingerprintPublisher,
+    output_mutation: Option<UnitOutputMutation>,
+}
+
+impl UnitMutation {
+    /// Starts rebuilding a dirty unit.
+    ///
+    /// Under [`UnitLocking::Directory`] the unit is invalidated immediately.
+    /// Under [`UnitLocking::PerUnit`] its files stay untouched until the job
+    /// acquires the lock exclusively, see [`UnitWriteClaim::acquire`].
+    fn begin_write(self, locking: UnitLocking) -> CargoResult<WritePhase> {
+        match locking {
+            UnitLocking::Directory => {
+                let claim = UnitWriteClaim { mutation: self };
+                Ok(WritePhase::Invalidated {
+                    unit: claim.invalidate()?,
+                })
+            }
+            UnitLocking::PerUnit { key } => Ok(WritePhase::AwaitingLock {
+                key,
+                mutation: self,
+            }),
+        }
+    }
+}
+
+/// Permission to invalidate a unit under the build directory or unit lock policy.
+///
+/// The caller retains any lock. Dropping an unused claim changes no files.
+#[must_use]
+struct UnitWriteClaim {
+    mutation: UnitMutation,
+}
+
+impl UnitWriteClaim {
+    /// Blocks until the unit lock is held exclusively.
+    fn acquire(
+        state: &JobState<'_, '_>,
+        key: &LockKey,
+        mutation: UnitMutation,
+    ) -> CargoResult<Self> {
+        state.lock_exclusive(key)?;
+        Ok(Self { mutation })
+    }
+
+    /// Invalidates the previous fingerprint of the unit.
+    ///
+    /// No file of the previous build is changed before this succeeds.
+    fn invalidate(self) -> CargoResult<InvalidatedUnit> {
+        let UnitMutation {
+            fingerprint_publisher,
+            output_mutation,
+        } = self.mutation;
+        // An interrupted build can leave incomplete outputs newer than
+        // their inputs. Invalidate the current hash even if planning saw
+        // none, since another build may have published one meanwhile.
+        // An empty file lets the next build explain why the unit is dirty.
+        let path = &fingerprint_publisher.hash_path;
+        match OpenOptions::new().write(true).truncate(true).open(path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to write `{}`", path.display()));
+            }
+        }
+        Ok(InvalidatedUnit {
+            fingerprint_publisher,
+            output_mutation,
+        })
+    }
+}
+
+/// A unit whose previous fingerprint has been invalidated, so that its files
+/// may be replaced.
+#[must_use]
+struct InvalidatedUnit {
+    fingerprint_publisher: UnitFingerprintPublisher,
+    output_mutation: Option<UnitOutputMutation>,
+}
+
+impl InvalidatedUnit {
+    /// Removes the stale files of the unit, runs `body`, and then publishes
+    /// the new outputs and fingerprint.
+    fn run(self, state: &JobState<'_, '_>, body: Work) -> CargoResult<()> {
+        let storage_publisher = match self.output_mutation {
+            Some(output_mutation) => output_mutation.remove()?,
+            None => None,
+        };
+
+        body.call(state)?;
+
+        let storage_outcome = storage_publisher
+            .map(UnitStoragePublisher::publish)
+            .transpose()?;
+        self.fingerprint_publisher.publish()?;
+
+        // The stored output only becomes part of the build once the unit it
+        // belongs to is published.
+        if let Some(storage_outcome) = storage_outcome {
+            storage_outcome.register(state);
+        }
+        Ok(())
+    }
+}
+
+/// Writes the new fingerprint of a dirty unit once the unit has been rebuilt.
+#[must_use]
+pub(in crate::compiler::fingerprint) struct UnitFingerprintPublisher {
+    /// The short fingerprint hash file, which is invalidated before the unit
+    /// is rebuilt.
+    hash_path: PathBuf,
+    fingerprint: Arc<Fingerprint>,
+    /// Adjusts the fingerprint once the unit has run, before it is written.
+    update: Option<UnitFingerprintUpdate>,
+}
+
+impl UnitFingerprintPublisher {
+    pub(in crate::compiler::fingerprint) fn new(
+        hash_path: PathBuf,
+        fingerprint: Arc<Fingerprint>,
+        update: Option<UnitFingerprintUpdate>,
+    ) -> Self {
+        Self {
+            hash_path,
+            fingerprint,
+            update,
+        }
+    }
+
+    fn publish(self) -> CargoResult<()> {
+        if let Some(update) = self.update {
+            update(&self.fingerprint)?;
+        }
+        write_fingerprint(&self.hash_path, &self.fingerprint)
+    }
+}
+
+/// The files of a previous build that a dirty compiler or rustdoc unit
+/// removes before it runs.
+struct UnitOutputMutation {
+    /// The cached diagnostics of the previous build.
+    ///
+    /// The new build creates this file only if it emits any messages, so
+    /// the old one must be removed even if the new build never writes one.
+    message_cache_path: PathBuf,
+    storage_mutation: Option<UnitStorageMutation>,
+}
+
+impl UnitOutputMutation {
+    fn new(build_runner: &BuildRunner<'_, '_>, unit: &Unit, message_cache_path: &Path) -> Self {
+        Self {
+            message_cache_path: message_cache_path.to_path_buf(),
+            storage_mutation: UnitStorageMutation::for_unit(build_runner, unit),
+        }
+    }
+
+    /// Removes stale outputs and returns the publisher for any replacements
+    /// that will be stored in shared storage.
+    fn remove(self) -> CargoResult<Option<UnitStoragePublisher>> {
+        remove_stale_file(&self.message_cache_path)?;
+        self.storage_mutation
+            .map(UnitStorageMutation::remove)
+            .transpose()
+    }
+}
+
+#[cfg(test)]
+impl TestUnit {
+    pub(in crate::compiler) fn dirty_job(
+        &self,
+        locking: UnitLocking,
+        outputs: TestUnitOutputs,
+        body: Work,
+    ) -> CargoResult<Job> {
+        let mutation = UnitMutation::for_test(self, outputs);
+        let dirty = DirtyUnit {
+            reason: DirtyReason::FreshBuild,
+            phase: mutation.begin_write(locking)?,
+        };
+        dirty.into_job(&LockManager::new(), body)
+    }
+
+    fn invalidate(&self, outputs: TestUnitOutputs) -> InvalidatedUnit {
+        let mutation = UnitMutation::for_test(self, outputs);
+        match mutation.begin_write(UnitLocking::Directory).unwrap() {
+            WritePhase::Invalidated { unit } => unit,
+            WritePhase::AwaitingLock { .. } => panic!("directory locking awaits a lock"),
+        }
+    }
+}
+
+#[cfg(test)]
+impl UnitMutation {
+    fn for_test(unit: &TestUnit, outputs: TestUnitOutputs) -> Self {
+        Self::for_test_with_update(unit, outputs, None)
+    }
+
+    fn for_test_with_update(
+        unit: &TestUnit,
+        outputs: TestUnitOutputs,
+        update: Option<UnitFingerprintUpdate>,
+    ) -> Self {
+        let output_mutation = match outputs {
+            TestUnitOutputs::BuildScriptRun => None,
+            outputs => Some(UnitOutputMutation {
+                message_cache_path: unit.message_cache_path.clone(),
+                storage_mutation: UnitStorageMutation::for_test(unit, outputs),
+            }),
+        };
+        let fingerprint = Arc::new(Fingerprint {
+            rustc: 1,
+            ..Fingerprint::new()
+        });
+        Self {
+            fingerprint_publisher: UnitFingerprintPublisher::new(
+                unit.hash_path.clone(),
+                fingerprint,
+                update,
+            ),
+            output_mutation,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::super::test_support::storage;
+    use super::*;
+    use crate::compiler::fingerprint::LocalFingerprint;
+    use crate::util;
+
+    #[test]
+    fn directory_locking_invalidates_without_removing() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = TestUnit::new(dir.path());
+        unit.seed_previous_build();
+
+        let invalidated = unit.invalidate(TestUnitOutputs::Stored(storage(dir.path())));
+        assert_eq!(fs::read_to_string(&unit.hash_path).unwrap(), "");
+        assert!(unit.message_cache_path.exists());
+        assert!(unit.output_hash_path.exists());
+
+        drop(invalidated);
+        assert_eq!(fs::read_to_string(&unit.hash_path).unwrap(), "");
+        assert!(unit.message_cache_path.exists());
+        assert!(unit.output_hash_path.exists());
+    }
+
+    #[test]
+    fn failed_fingerprint_update_skips_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = TestUnit::new(dir.path());
+        let json_path = unit.hash_path.with_extension("json");
+        fs::write(&unit.hash_path, "").unwrap();
+        fs::write(&json_path, "{\"old\": true}").unwrap();
+
+        let update: UnitFingerprintUpdate =
+            Box::new(|_| Err(anyhow::format_err!("distinctive update failure")));
+        let mutation = UnitMutation::for_test_with_update(
+            &unit,
+            TestUnitOutputs::BuildScriptRun,
+            Some(update),
+        );
+        let err = mutation.fingerprint_publisher.publish().err().unwrap();
+        assert_eq!(err.to_string(), "distinctive update failure");
+        assert_eq!(fs::read_to_string(&unit.hash_path).unwrap(), "");
+        assert_eq!(fs::read_to_string(&json_path).unwrap(), "{\"old\": true}");
+    }
+
+    #[test]
+    fn failed_invalidation_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = TestUnit::new(dir.path());
+        unit.seed_previous_build();
+        fs::remove_file(&unit.hash_path).unwrap();
+        fs::create_dir(&unit.hash_path).unwrap();
+
+        let mutation = UnitMutation::for_test(&unit, TestUnitOutputs::Stored(storage(dir.path())));
+        let err = mutation
+            .begin_write(UnitLocking::Directory)
+            .err()
+            .expect("invalidating a directory must fail");
+        assert_eq!(
+            err.to_string(),
+            format!("failed to write `{}`", unit.hash_path.display())
+        );
+        assert!(unit.message_cache_path.exists());
+        assert!(unit.output_hash_path.exists());
+    }
+
+    #[test]
+    fn fingerprint_update_applies_before_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = TestUnit::new(dir.path());
+
+        let update: UnitFingerprintUpdate = Box::new(|fingerprint| {
+            *fingerprint.local.lock().unwrap() =
+                vec![LocalFingerprint::Precalculated("updated".to_string())];
+            Ok(())
+        });
+        let mutation = UnitMutation::for_test_with_update(
+            &unit,
+            TestUnitOutputs::BuildScriptRun,
+            Some(update),
+        );
+        let fingerprint = Arc::clone(&mutation.fingerprint_publisher.fingerprint);
+        mutation.fingerprint_publisher.publish().unwrap();
+
+        let json = fs::read_to_string(unit.hash_path.with_extension("json")).unwrap();
+        assert!(json.contains("updated"));
+        assert_eq!(
+            fs::read_to_string(&unit.hash_path).unwrap(),
+            util::to_hex(util::hash_u64(&*fingerprint))
+        );
+    }
+
+    #[test]
+    fn invalidation_after_first_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = TestUnit::new(dir.path());
+        let mutation = UnitMutation::for_test(&unit, TestUnitOutputs::Diagnostics);
+        assert!(!unit.hash_path.exists());
+
+        // Another build publishes between preparation and admission.
+        fs::write(&unit.hash_path, "1234567890abcdef").unwrap();
+        let _ = UnitWriteClaim { mutation }.invalidate().unwrap();
+        assert!(fs::read(&unit.hash_path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalidation_without_previous_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = TestUnit::new(dir.path());
+
+        let invalidated = unit.invalidate(TestUnitOutputs::Diagnostics);
+        assert!(!unit.hash_path.exists());
+        let publisher = invalidated.output_mutation.unwrap().remove().unwrap();
+        assert!(publisher.is_none());
+    }
+
+    #[test]
+    fn removal_depends_on_unit_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = TestUnit::new(dir.path());
+
+        unit.seed_previous_build();
+        let invalidated = unit.invalidate(TestUnitOutputs::BuildScriptRun);
+        assert!(invalidated.output_mutation.is_none());
+
+        let invalidated = unit.invalidate(TestUnitOutputs::Diagnostics);
+        let publisher = invalidated.output_mutation.unwrap().remove().unwrap();
+        assert!(publisher.is_none());
+        assert!(!unit.message_cache_path.exists());
+        assert!(unit.output_hash_path.exists());
+
+        unit.seed_previous_build();
+        let invalidated = unit.invalidate(TestUnitOutputs::Stored(storage(dir.path())));
+        let publisher = invalidated.output_mutation.unwrap().remove().unwrap();
+        assert!(publisher.is_some());
+        assert!(!unit.message_cache_path.exists());
+        assert!(!unit.output_hash_path.exists());
+
+        // Dropping the publisher stores nothing.
+        drop(publisher);
+        assert!(!unit.output_hash_path.exists());
+        assert_eq!(fs::read_to_string(&unit.hash_path).unwrap(), "");
+    }
+
+    #[test]
+    fn removal_stops_at_first_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = TestUnit::new(dir.path());
+        let storage = storage(dir.path());
+
+        unit.seed_previous_build();
+        fs::remove_file(&unit.message_cache_path).unwrap();
+        fs::create_dir(&unit.message_cache_path).unwrap();
+        let invalidated = unit.invalidate(TestUnitOutputs::Stored(Arc::clone(&storage)));
+        let err = invalidated.output_mutation.unwrap().remove().err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "failed to remove file `{}`",
+                unit.message_cache_path.display()
+            )
+        );
+        assert!(unit.output_hash_path.exists());
+        assert_eq!(fs::read_to_string(&unit.hash_path).unwrap(), "");
+        fs::remove_dir(&unit.message_cache_path).unwrap();
+
+        unit.seed_previous_build();
+        fs::remove_file(&unit.output_hash_path).unwrap();
+        fs::create_dir(&unit.output_hash_path).unwrap();
+        let invalidated = unit.invalidate(TestUnitOutputs::Stored(storage));
+        let err = invalidated.output_mutation.unwrap().remove().err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "failed to remove file `{}`",
+                unit.output_hash_path.display()
+            )
+        );
+        assert!(!unit.message_cache_path.exists());
+        assert_eq!(fs::read_to_string(&unit.hash_path).unwrap(), "");
+    }
+}

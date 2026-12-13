@@ -380,6 +380,7 @@
 mod dep_info;
 mod dirty_reason;
 mod rustdoc;
+mod unit;
 
 use std::collections::hash_map::Entry;
 use std::env;
@@ -387,7 +388,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::fs::File;
 use std::hash::{self, Hash, Hasher};
-use std::io::{self};
+use std::io;
 use std::ops::Not;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -407,11 +408,10 @@ use tracing::{debug, info};
 use super::BuildContext;
 use super::BuildRunner;
 use super::FileFlavor;
-use super::Job;
 use super::Unit;
 use super::UnitIndex;
-use super::Work;
 use super::custom_build::BuildDeps;
+use super::locking::UnitLocking;
 use crate::compiler::unit_graph::UnitDep;
 use crate::context::FingerprintMethod;
 use crate::util;
@@ -428,6 +428,12 @@ pub use self::dep_info::parse_rustc_dep_info;
 pub use self::dep_info::translate_dep_info;
 pub use self::dirty_reason::DirtyReason;
 pub use self::rustdoc::RustdocFingerprint;
+use self::unit::{DirtyUnit, UnitFingerprintPublisher};
+pub(super) use self::unit::{
+    PreparedUnit, RebuildPolicy, UnitPreparation, UnitWork, prepare_fresh_storage,
+};
+#[cfg(test)]
+pub(super) use self::unit::{TestUnit, TestUnitOutputs};
 
 /// Result of comparing fingerprints between the current and previous builds.
 enum FingerprintComparison {
@@ -440,41 +446,98 @@ enum FingerprintComparison {
     },
 }
 
-/// Determines if a [`Unit`] is up-to-date, and if not prepares necessary work to
-/// update the persisted fingerprint.
+/// Adjusts a fingerprint once its unit has run, before it is written.
+type UnitFingerprintUpdate = Box<dyn FnOnce(&Fingerprint) -> CargoResult<()> + Send + 'static>;
+
+/// Prepares to recompute the `local` field of a build script run's
+/// fingerprint after the script has run.
 ///
-/// This function will inspect `Unit`, calculate a fingerprint for it, and then
-/// return an appropriate [`Job`] to run. The returned `Job` will be a noop if
-/// `unit` is considered "fresh", or if it was previously built and cached.
-/// Otherwise the `Job` returned will write out the true fingerprint to the
-/// filesystem, to be executed after the unit's work has completed.
+/// For build scripts the `local` field of the fingerprint may change
+/// while we're executing it. For example it could be in the legacy
+/// "consider everything a dependency mode" and then we switch to "deps
+/// are explicitly specified" mode.
 ///
-/// The `force` flag is a way to force the `Job` to be "dirty", or always
-/// update the fingerprint. **Beware using this flag** because it does not
-/// transitively propagate throughout the dependency graph, it only forces this
-/// one unit which is very unlikely to be what you want unless you're
-/// exclusively talking about top-level units.
-#[tracing::instrument(
-    skip(build_runner, unit),
-    fields(package_id = %unit.pkg.package_id(), target = unit.target.name())
-)]
-pub fn prepare_target(
+/// To handle this movement we need to regenerate the `local` field of a
+/// build script's fingerprint after it's executed. We do this by
+/// using the `build_script_local_fingerprints` function which returns a
+/// thunk we can invoke on a foreign thread to calculate this.
+fn prepare_fingerprint_update(
     build_runner: &mut BuildRunner<'_, '_>,
     unit: &Unit,
-    force: bool,
-) -> CargoResult<Job> {
-    let bcx = build_runner.bcx;
-    let loc = build_runner.files().fingerprint_file_path(unit, "");
+) -> CargoResult<UnitFingerprintUpdate> {
+    let build_script_outputs = Arc::clone(&build_runner.build_script_outputs);
+    let metadata = build_runner.get_run_build_script_metadata(unit);
+    let (gen_local, _overridden) = build_script_local_fingerprints(build_runner, unit)?;
+    let output_path = build_runner.build_explicit_deps[unit]
+        .build_script_output
+        .clone();
+    Ok(Box::new(move |fingerprint: &Fingerprint| {
+        let outputs = build_script_outputs.lock().unwrap();
+        let output = outputs
+            .get(metadata)
+            .expect("output must exist after running");
+        let deps = BuildDeps::new(&output_path, Some(output));
+        drop(outputs);
 
-    debug!("fingerprint at: {}", loc.display());
+        // FIXME: it's basically buggy that we pass `None` to `call_box`
+        // here. See documentation on `build_script_local_fingerprints`
+        // below for more information. Despite this just try to proceed and
+        // hobble along if it happens to return `Some`.
+        if let Some(new_local) = (gen_local)(&deps, None)? {
+            *fingerprint.local.lock().unwrap() = new_local;
+        }
+        Ok(())
+    }))
+}
+
+/// Determines if a [`Unit`] is up-to-date, and if not prepares to replace its
+/// outputs and persist its new fingerprint.
+///
+/// If the existing outputs can be reused, returns [`PreparedUnit::Fresh`].
+/// Otherwise, [`PreparedUnit::Dirty`] contains a [`DirtyUnit`] that keeps
+/// the reason for rebuilding together with the state needed to replace
+/// the outputs and fingerprint.
+///
+/// Directory locking invalidates the fingerprint here. With per-unit locking,
+/// the job invalidates it after acquiring the exclusive lock.
+///
+/// [`RebuildPolicy::Always`] in [`UnitPreparation::Compilation`] is a way to
+/// force the unit to be "dirty", or always update the fingerprint. **Beware
+/// using this policy** because it does not transitively propagate throughout the
+/// dependency graph, it only forces this one unit which is very unlikely to
+/// be what you want unless you're exclusively talking about top-level units.
+#[tracing::instrument(
+    skip(build_runner, unit, locking, preparation),
+    fields(
+        package_id = %unit.pkg.package_id(),
+        target = unit.target.name(),
+        rebuild = ?preparation.rebuild(),
+    )
+)]
+pub(super) fn prepare_unit(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+    locking: UnitLocking,
+    preparation: UnitPreparation<'_>,
+) -> CargoResult<PreparedUnit> {
+    debug_assert_eq!(
+        matches!(&preparation, UnitPreparation::BuildScriptRun),
+        unit.mode.is_run_custom_build()
+    );
+    let rebuild = preparation.rebuild();
+    let bcx = build_runner.bcx;
+    let hash_path = build_runner.files().fingerprint_file_path(unit, "");
+
+    debug!("fingerprint at: {}", hash_path.display());
 
     // Figure out if this unit is up to date. After calculating the fingerprint
     // compare it to an old version, if any, and attempt to print diagnostic
     // information about failed comparisons to aid in debugging.
     let fingerprint = calculate(build_runner, unit)?;
-    let mtime_on_use = build_runner.bcx.gctx.cli_unstable().mtime_on_use;
-    let dirty_reason = match compare_old_fingerprint(unit, &loc, &*fingerprint, mtime_on_use, force)
-    {
+    if bcx.gctx.cli_unstable().mtime_on_use {
+        touch_fingerprint(&hash_path);
+    }
+    let dirty_reason = match compare_old_fingerprint(unit, &hash_path, &fingerprint, rebuild) {
         FingerprintComparison::Fresh => None,
         FingerprintComparison::Dirty { reason } => Some(reason),
     };
@@ -498,7 +561,7 @@ pub fn prepare_target(
     }
 
     let Some(dirty_reason) = dirty_reason else {
-        return Ok(Job::new_fresh());
+        return Ok(PreparedUnit::Fresh);
     };
 
     // We're going to rebuild, so ensure the source of the crate passes all
@@ -517,78 +580,20 @@ pub fn prepare_target(
         .ok_or_else(|| internal("missing package source"))?;
     source.verify(unit.pkg.package_id())?;
 
-    // Clear out the old fingerprint file if it exists. This protects when
-    // compilation is interrupted leaving a corrupt file. For example, a
-    // project with a lib.rs and integration test (two units):
-    //
-    // 1. Build the library and integration test.
-    // 2. Make a change to lib.rs (NOT the integration test).
-    // 3. Build the integration test, hit Ctrl-C while linking. With gcc, this
-    //    will leave behind an incomplete executable (zero size, or partially
-    //    written). NOTE: The library builds successfully, it is the linking
-    //    of the integration test that we are interrupting.
-    // 4. Build the integration test again.
-    //
-    // Without the following line, then step 3 will leave a valid fingerprint
-    // on the disk. Then step 4 will think the integration test is "fresh"
-    // because:
-    //
-    // - There is a valid fingerprint hash on disk (written in step 1).
-    // - The mtime of the output file (the corrupt integration executable
-    //   written in step 3) is newer than all of its dependencies.
-    // - The mtime of the integration test fingerprint dep-info file (written
-    //   in step 1) is newer than the integration test's source files, because
-    //   we haven't modified any of its source files.
-    //
-    // But the executable is corrupt and needs to be rebuilt. Clearing the
-    // fingerprint at step 3 ensures that Cargo never mistakes a partially
-    // written output as up-to-date.
-    if loc.exists() {
-        // Truncate instead of delete so that compare_old_fingerprint will
-        // still log the reason for the fingerprint failure instead of just
-        // reporting "failed to read fingerprint" during the next build if
-        // this build fails.
-        paths::write(&loc, b"")?;
-    }
-
-    let write_fingerprint = if unit.mode.is_run_custom_build() {
-        // For build scripts the `local` field of the fingerprint may change
-        // while we're executing it. For example it could be in the legacy
-        // "consider everything a dependency mode" and then we switch to "deps
-        // are explicitly specified" mode.
-        //
-        // To handle this movement we need to regenerate the `local` field of a
-        // build script's fingerprint after it's executed. We do this by
-        // using the `build_script_local_fingerprints` function which returns a
-        // thunk we can invoke on a foreign thread to calculate this.
-        let build_script_outputs = Arc::clone(&build_runner.build_script_outputs);
-        let metadata = build_runner.get_run_build_script_metadata(unit);
-        let (gen_local, _overridden) = build_script_local_fingerprints(build_runner, unit)?;
-        let output_path = build_runner.build_explicit_deps[unit]
-            .build_script_output
-            .clone();
-        Work::new(move |_| {
-            let outputs = build_script_outputs.lock().unwrap();
-            let output = outputs
-                .get(metadata)
-                .expect("output must exist after running");
-            let deps = BuildDeps::new(&output_path, Some(output));
-
-            // FIXME: it's basically buggy that we pass `None` to `call_box`
-            // here. See documentation on `build_script_local_fingerprints`
-            // below for more information. Despite this just try to proceed and
-            // hobble along if it happens to return `Some`.
-            if let Some(new_local) = (gen_local)(&deps, None)? {
-                *fingerprint.local.lock().unwrap() = new_local;
-            }
-
-            write_fingerprint(&loc, &fingerprint)
-        })
-    } else {
-        Work::new(move |_| write_fingerprint(&loc, &fingerprint))
+    let update = match &preparation {
+        UnitPreparation::BuildScriptRun => Some(prepare_fingerprint_update(build_runner, unit)?),
+        UnitPreparation::Compilation { .. } => None,
     };
-
-    Ok(Job::new_dirty(write_fingerprint, dirty_reason))
+    let publisher = UnitFingerprintPublisher::new(hash_path, fingerprint, update);
+    let dirty = DirtyUnit::prepare(
+        build_runner,
+        unit,
+        preparation,
+        locking,
+        dirty_reason,
+        publisher,
+    )?;
+    Ok(PreparedUnit::Dirty { unit: dirty })
 }
 
 /// Dependency edge information for fingerprints. This is generated for each
@@ -1987,6 +1992,12 @@ fn write_fingerprint(loc: &Path, fingerprint: &Fingerprint) -> CargoResult<()> {
     Ok(())
 }
 
+fn touch_fingerprint(path: &Path) {
+    let time = FileTime::from_system_time(SystemTime::now());
+    debug!("mtime-on-use forcing {:?} to {}", path, time);
+    paths::set_file_time_no_err(path, time);
+}
+
 /// Prepare for work when a package starts to build
 pub fn prepare_init(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<()> {
     let new1 = build_runner.files().fingerprint_dir(unit);
@@ -2011,25 +2022,18 @@ fn build_root(build_runner: &BuildRunner<'_, '_>) -> PathBuf {
     build_runner.bcx.ws.build_dir().into_path_unlocked()
 }
 
-/// Reads the value from the old fingerprint hash file and compare.
+/// Compares the current fingerprint with the previous one.
 ///
-/// If dirty, it then restores the detailed information
-/// from the fingerprint JSON file, and provides an rich dirty reason.
+/// Cargo first checks the fingerprint hash and the unit's filesystem status.
+/// When needed, it reads the detailed fingerprint from the JSON file
+/// to explain why the unit needs rebuilding.
 fn compare_old_fingerprint(
     unit: &Unit,
-    old_hash_path: &Path,
-    new_fingerprint: &Fingerprint,
-    mtime_on_use: bool,
-    forced: bool,
+    hash_path: &Path,
+    fingerprint: &Fingerprint,
+    rebuild: RebuildPolicy,
 ) -> FingerprintComparison {
-    if mtime_on_use {
-        // update the mtime so other cleaners know we used it
-        let t = FileTime::from_system_time(SystemTime::now());
-        debug!("mtime-on-use forcing {:?} to {}", old_hash_path, t);
-        paths::set_file_time_no_err(old_hash_path, t);
-    }
-
-    let compare = _compare_old_fingerprint(old_hash_path, new_fingerprint);
+    let compare = _compare_old_fingerprint(hash_path, fingerprint);
 
     match compare.as_ref() {
         Ok(FingerprintComparison::Fresh) => {}
@@ -2050,9 +2054,11 @@ fn compare_old_fingerprint(
     }
 
     match compare {
-        Ok(FingerprintComparison::Fresh) if forced => FingerprintComparison::Dirty {
-            reason: DirtyReason::Forced,
-        },
+        Ok(FingerprintComparison::Fresh) if rebuild == RebuildPolicy::Always => {
+            FingerprintComparison::Dirty {
+                reason: DirtyReason::Forced,
+            }
+        }
         Ok(cmp) => cmp,
         Err(_) => FingerprintComparison::Dirty {
             reason: DirtyReason::FreshBuild,
@@ -2075,7 +2081,7 @@ fn _compare_old_fingerprint(
     let old_fingerprint_json = paths::read(&old_hash_path.with_extension("json"))?;
     let old_fingerprint: Fingerprint = serde_json::from_str(&old_fingerprint_json)
         .with_context(|| internal("failed to deserialize json"))?;
-    // Fingerprint can be empty after a failed rebuild (see comment in prepare_target).
+    // Fingerprint can be empty after a failed rebuild (see `UnitWriteClaim::invalidate`).
     if !old_fingerprint_short.is_empty() {
         debug_assert_eq!(
             util::to_hex(old_fingerprint.hash_u64()),

@@ -1347,3 +1347,129 @@ impl ErrorsDuringDrain {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::compiler::fingerprint::{TestUnit, TestUnitOutputs};
+    use crate::compiler::locking::{LockKey, LockManager, UnitLocking};
+    use crate::compiler::shared_storage::SharedStorage;
+
+    #[track_caller]
+    fn assert_failed_without_storage_output(messages: &[Message], expected_error: &str) {
+        match messages {
+            [Message::Finish(_, Artifact::All, Err(err))] => {
+                assert_eq!(err.to_string(), expected_error);
+            }
+            _ => panic!("expected only a failed finish message"),
+        }
+    }
+
+    /// Builds a unit whose job writes `libfoo.rlib`, after running `before_output`.
+    fn build(
+        unit: &TestUnit,
+        storage: &Arc<SharedStorage>,
+        before_output: impl FnOnce() + Send + 'static,
+    ) -> Vec<Message> {
+        let out_dir = unit.out_dir.clone();
+        let body = Work::new(move |_| {
+            before_output();
+            SharedStorage::write_test_output(out_dir.join("libfoo.rlib"), "artifact");
+            Ok(())
+        });
+        let outputs = TestUnitOutputs::Stored(Arc::clone(storage));
+        run(unit
+            .dirty_job(UnitLocking::Directory, outputs, body)
+            .unwrap())
+    }
+
+    #[test]
+    fn failed_unit_lock_preserves_published_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = TestUnit::new(dir.path());
+        unit.seed_previous_build();
+        // The manager has no entry for this key, so trying to take the
+        // exclusive lock fails before the job can touch any files.
+        let key = LockKey::for_test(dir.path().join(".lock"));
+        let error = format!("lock was not found in lock manager: {key}");
+        let outputs = TestUnitOutputs::Stored(Arc::new(SharedStorage::for_test(dir.path())));
+        let body = Work::new(|_| panic!("ran without a lock"));
+        let job = unit
+            .dirty_job(UnitLocking::PerUnit { key }, outputs, body)
+            .unwrap();
+        assert_failed_without_storage_output(&run(job), &error);
+        assert_eq!(
+            fs::read_to_string(unit.hash_path).unwrap(),
+            "0123456789abcdef"
+        );
+        assert_eq!(
+            fs::read_to_string(unit.message_cache_path).unwrap(),
+            "old diagnostics"
+        );
+        assert_eq!(
+            fs::read_to_string(unit.output_hash_path).unwrap(),
+            "old reference"
+        );
+    }
+
+    /// Runs `job` to completion and returns the messages it sent, in order.
+    fn run(job: Job) -> Vec<Message> {
+        let messages = Arc::new(Queue::new(100));
+        let state = JobState::new(
+            JobId(0),
+            Arc::clone(&messages),
+            None,
+            false,
+            Arc::new(LockManager::new()),
+            WarningHandling::Warn,
+        );
+        state.run_to_finish(job);
+        messages.try_pop_all()
+    }
+
+    #[test]
+    fn storage_registration_requires_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(SharedStorage::for_test(dir.path()));
+
+        // The fingerprint cannot be written, after the output was stored.
+        let unit = TestUnit::new(&dir.path().join("fingerprint-obstructed"));
+        let hash_path = unit.hash_path.clone();
+        let messages = build(&unit, &storage, move || fs::create_dir(&hash_path).unwrap());
+        assert_failed_without_storage_output(
+            &messages,
+            &format!("failed to write `{}`", unit.hash_path.display()),
+        );
+        let hash = fs::read_to_string(&unit.output_hash_path).unwrap();
+        assert!(storage.unit_output_exists(&hash));
+        assert!(unit.hash_path.is_dir());
+
+        // The local reference cannot be written.
+        let unit = TestUnit::new(&dir.path().join("hash-obstructed"));
+        let output_hash_path = unit.output_hash_path.clone();
+        let messages = build(&unit, &storage, move || {
+            fs::create_dir(&output_hash_path).unwrap()
+        });
+        assert_failed_without_storage_output(
+            &messages,
+            &format!("failed to write `{}`", unit.output_hash_path.display()),
+        );
+        assert!(!unit.hash_path.exists());
+
+        // A published unit reports its stored output.
+        let unit = TestUnit::new(&dir.path().join("published"));
+        fs::write(&unit.hash_path, "0123456789abcdef").unwrap();
+        let messages = build(&unit, &storage, || {});
+        let hash = fs::read_to_string(&unit.output_hash_path).unwrap();
+        match &messages[..] {
+            [
+                Message::ObjectStorageOutput(reported),
+                Message::Finish(_, Artifact::All, Ok(())),
+            ] => assert_eq!(reported, &hash),
+            _ => panic!("expected a storage output followed by a successful finish"),
+        }
+        assert_eq!(fs::read_to_string(&unit.hash_path).unwrap().len(), 16);
+    }
+}

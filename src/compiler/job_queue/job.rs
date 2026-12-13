@@ -1,7 +1,6 @@
 //! See [`Job`] and [`Work`].
 
 use std::fmt;
-use std::mem;
 
 use super::JobState;
 use crate::compiler::fingerprint::DirtyReason;
@@ -51,10 +50,10 @@ impl Work {
 }
 
 impl Job {
-    /// Creates a new job that does nothing.
-    pub fn new_fresh() -> Job {
+    /// Creates a new job for a unit that does not need rebuilding.
+    pub fn new_fresh(work: Work) -> Job {
         Job {
-            work: Work::noop(),
+            work,
             fresh: Freshness::Fresh,
         }
     }
@@ -78,18 +77,6 @@ impl Job {
     /// probably do something slow like invoke rustc.
     pub fn freshness(&self) -> &Freshness {
         &self.fresh
-    }
-
-    /// Chains the given work by putting it in front of our own unit of work.
-    pub fn before(&mut self, next: Work) {
-        let prev = mem::replace(&mut self.work, Work::noop());
-        self.work = next.then(prev);
-    }
-
-    /// Chains the given work by putting it after of our own unit of work.
-    pub fn after(&mut self, next: Work) {
-        let prev = mem::replace(&mut self.work, Work::noop());
-        self.work = prev.then(next);
     }
 }
 

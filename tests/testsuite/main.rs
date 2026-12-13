@@ -100,6 +100,7 @@ mod features;
 mod features2;
 mod features_namespaced;
 mod fetch;
+mod fine_grain_locking;
 mod fix;
 mod fix_n_times;
 mod flags_without_value;

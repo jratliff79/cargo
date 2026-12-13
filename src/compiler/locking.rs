@@ -99,6 +99,11 @@ impl LockManager {
 pub struct LockKey(PathBuf);
 
 impl LockKey {
+    #[cfg(test)]
+    pub(super) fn for_test(path: PathBuf) -> Self {
+        Self(path)
+    }
+
     fn from_unit(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Self {
         Self(build_runner.files().build_unit_lock(unit))
     }
@@ -108,4 +113,18 @@ impl Display for LockKey {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0.display())
     }
+}
+
+/// How a unit is protected from other Cargo processes while it is rebuilt.
+///
+/// This is chosen once for each unit, before its fingerprint is checked.
+#[must_use]
+pub(super) enum UnitLocking {
+    /// The build directory lock is relied upon to keep other builds out.
+    Directory,
+    /// A lock for this unit alone, which planning holds shared.
+    ///
+    /// A writer must hold this lock exclusively before it may change any of
+    /// the unit's files.
+    PerUnit { key: LockKey },
 }
