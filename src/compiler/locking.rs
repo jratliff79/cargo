@@ -128,3 +128,25 @@ pub(super) enum UnitLocking {
     /// the unit's files.
     PerUnit { key: LockKey },
 }
+
+impl UnitLocking {
+    /// Whether a fresh unit may repair its reference to shared storage.
+    ///
+    /// Under a shared unit lock other builds may be reading the unit, so its
+    /// files must stay as they are.
+    pub(super) fn fresh_storage_policy(&self) -> FreshStoragePolicy {
+        match self {
+            Self::Directory => FreshStoragePolicy::AllowRepair,
+            Self::PerUnit { .. } => FreshStoragePolicy::RegisterOnly,
+        }
+    }
+}
+
+/// What a fresh unit may do when its output directory is missing from
+/// shared storage.
+pub(super) enum FreshStoragePolicy {
+    /// Only record a valid reference to stored outputs.
+    RegisterOnly,
+    /// Store the output directory again and replace the local reference.
+    AllowRepair,
+}

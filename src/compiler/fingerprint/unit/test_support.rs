@@ -38,8 +38,10 @@ impl TestUnit {
 pub(in crate::compiler) enum TestUnitOutputs {
     /// A build script run, which keeps its outputs.
     BuildScriptRun,
-    /// A unit that caches diagnostics, but does not use shared storage.
+    /// A unit that caches diagnostics, and never uses shared storage.
     Diagnostics,
+    /// A unit that could use shared storage, which is disabled or unavailable.
+    Unstored,
     /// A unit that caches diagnostics and stores its output directory.
     Stored(Arc<SharedStorage>),
 }

@@ -11,6 +11,7 @@ use tracing::debug;
 #[cfg(test)]
 use super::test_support::{TestUnit, TestUnitOutputs};
 use crate::compiler::job_queue::JobState;
+use crate::compiler::locking::FreshStoragePolicy;
 use crate::compiler::shared_storage::SharedStorage;
 use crate::compiler::{BuildRunner, Unit, Work, remove_stale_file};
 use crate::util::errors::CargoResult;
@@ -47,7 +48,8 @@ impl UnitOutputReference {
 /// The local storage reference to remove before rebuilding a unit.
 pub(super) struct UnitStorageMutation {
     reference: UnitOutputReference,
-    dedup: UnitOutputDedup,
+    /// How to store the new output directory, if shared storage is available.
+    dedup: Option<UnitOutputDedup>,
 }
 
 impl UnitStorageMutation {
@@ -55,10 +57,11 @@ impl UnitStorageMutation {
     pub(super) fn for_test(unit: &TestUnit, outputs: TestUnitOutputs) -> Option<Self> {
         let dedup = match outputs {
             TestUnitOutputs::BuildScriptRun | TestUnitOutputs::Diagnostics => return None,
-            TestUnitOutputs::Stored(storage) => UnitOutputDedup {
+            TestUnitOutputs::Unstored => None,
+            TestUnitOutputs::Stored(storage) => Some(UnitOutputDedup {
                 out_dir: unit.out_dir.clone(),
                 storage,
-            },
+            }),
         };
         Some(Self {
             reference: UnitOutputReference::new(unit.output_hash_path.clone()),
@@ -67,23 +70,26 @@ impl UnitStorageMutation {
     }
 
     pub(super) fn for_unit(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
-        if !should_dedup_out_dir(build_runner, unit) {
+        if !may_have_storage_output(unit) {
             return None;
         }
         let files = build_runner.files();
-        let storage = files.shared_storage()?;
         Some(Self {
             reference: UnitOutputReference::new(files.output_hash_path(unit)),
-            dedup: UnitOutputDedup::new(build_runner, unit, storage),
+            dedup: files
+                .shared_storage()
+                .map(|storage| UnitOutputDedup::new(build_runner, unit, storage)),
         })
     }
 
-    pub(super) fn remove(self) -> CargoResult<UnitStoragePublisher> {
+    /// Removes the previous reference even when shared storage is disabled
+    /// for this build. Only a unit with storage can publish a replacement.
+    pub(super) fn remove(self) -> CargoResult<Option<UnitStoragePublisher>> {
         self.reference.remove()?;
-        Ok(UnitStoragePublisher {
+        Ok(self.dedup.map(|dedup| UnitStoragePublisher {
             reference: self.reference,
-            dedup: self.dedup,
-        })
+            dedup,
+        }))
     }
 }
 
@@ -122,9 +128,24 @@ pub(super) enum UnitStoragePublicationOutcome {
 
 impl UnitStoragePublisher {
     /// Creates a publisher for a fresh unit whose output directory is not in
-    /// shared storage.
-    fn for_fresh_miss(reference: UnitOutputReference, dedup: UnitOutputDedup) -> Self {
-        Self { reference, dedup }
+    /// shared storage, if `policy` allows the unit to repair that.
+    ///
+    /// `make_dedup` is only called if it does.
+    fn for_fresh_miss(
+        policy: FreshStoragePolicy,
+        reference: UnitOutputReference,
+        make_dedup: impl FnOnce() -> UnitOutputDedup,
+    ) -> Option<Self> {
+        match policy {
+            FreshStoragePolicy::RegisterOnly => {
+                debug!(path = %reference.path.display(), "skipping storage repair without exclusive directory access");
+                None
+            }
+            FreshStoragePolicy::AllowRepair => Some(Self {
+                reference,
+                dedup: make_dedup(),
+            }),
+        }
     }
 
     #[tracing::instrument(skip_all)]
@@ -162,16 +183,27 @@ impl UnitStoragePublicationOutcome {
     }
 }
 
+/// Whether the output directory of a unit can be stored in shared storage,
+/// by this build or an earlier one.
+fn may_have_storage_output(unit: &Unit) -> bool {
+    // Local units change frequently and leave behind objects unlikely to be reused.
+    !unit.is_local()
+        // Build scripts can edit files left in OUT_DIR by a previous run.
+        // With hard links, those edits would also change the stored files.
+        && !unit.mode.is_run_custom_build()
+}
+
 /// Checks whether the output directory of a fresh unit is in shared storage.
 ///
-/// A reference to a stored output directory is recorded for the build
-/// manifest. Otherwise this returns the publisher that stores the output
-/// directory once the fresh unit's work has run.
+/// A valid reference to a stored output directory is recorded for the build
+/// manifest. Otherwise, if `policy` allows it, this returns the publisher
+/// that stores the output directory once the fresh unit's work has run.
 pub(in crate::compiler) fn prepare_fresh_storage(
     build_runner: &mut BuildRunner<'_, '_>,
     unit: &Unit,
+    policy: FreshStoragePolicy,
 ) -> CargoResult<Option<UnitStoragePublisher>> {
-    if !should_dedup_out_dir(build_runner, unit) {
+    if !may_have_storage_output(unit) {
         return Ok(None);
     }
     let Some(storage) = build_runner.files().shared_storage() else {
@@ -188,17 +220,11 @@ pub(in crate::compiler) fn prepare_fresh_storage(
         return Ok(None);
     }
 
-    let dedup = UnitOutputDedup::new(build_runner, unit, storage);
-    Ok(Some(UnitStoragePublisher::for_fresh_miss(reference, dedup)))
-}
-
-fn should_dedup_out_dir(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
-    build_runner.bcx.gctx.cli_unstable().shared_object_storage
-        // Local units change frequently and leave behind objects unlikely to be reused.
-        && !unit.is_local()
-        // Build scripts can edit files left in OUT_DIR by a previous run.
-        // With hard links, those edits would also change the stored files.
-        && !unit.mode.is_run_custom_build()
+    Ok(UnitStoragePublisher::for_fresh_miss(
+        policy,
+        reference,
+        || UnitOutputDedup::new(build_runner, unit, storage),
+    ))
 }
 
 #[cfg(test)]
@@ -243,24 +269,39 @@ mod tests {
     }
 
     #[test]
-    fn fresh_repair_publication() {
+    fn fresh_miss_repairs_only_when_allowed() {
         let dir = tempfile::tempdir().unwrap();
         let unit = TestUnit::new(dir.path());
         SharedStorage::write_test_output(unit.out_dir.join("libfoo.rlib"), "artifact");
         let storage = storage(dir.path());
-        let for_fresh_miss = || {
-            let dedup = UnitOutputDedup {
-                out_dir: unit.out_dir.clone(),
-                storage: Arc::clone(&storage),
-            };
+        let reference = UnitOutputReference::new(unit.output_hash_path.clone());
+        let recipes = Mutex::new(0);
+        let for_fresh_miss = |policy| {
             UnitStoragePublisher::for_fresh_miss(
+                policy,
                 UnitOutputReference::new(unit.output_hash_path.clone()),
-                dedup,
+                || {
+                    *recipes.lock().unwrap() += 1;
+                    UnitOutputDedup {
+                        out_dir: unit.out_dir.clone(),
+                        storage: Arc::clone(&storage),
+                    }
+                },
             )
         };
 
+        // A shared reader does not even prepare to repair the miss.
+        let log = Log::default();
+        assert!(
+            log.capture(|| for_fresh_miss(FreshStoragePolicy::RegisterOnly))
+                .is_none()
+        );
+        assert_eq!(log.count("skipping storage repair"), 1);
+        assert_eq!(*recipes.lock().unwrap(), 0);
+        let publisher = for_fresh_miss(FreshStoragePolicy::AllowRepair).unwrap();
+        assert_eq!(*recipes.lock().unwrap(), 1);
+
         // The destination became unwritable after the miss was established.
-        let publisher = for_fresh_miss();
         fs::create_dir(&unit.output_hash_path).unwrap();
         let err = publisher.publish().err().unwrap();
         assert_eq!(
@@ -269,11 +310,12 @@ mod tests {
         );
         fs::remove_dir(&unit.output_hash_path).unwrap();
 
-        let UnitStoragePublicationOutcome::Published { hash } = for_fresh_miss().publish().unwrap()
-        else {
+        assert!(reference.read().unwrap().is_none());
+        let publisher = for_fresh_miss(FreshStoragePolicy::AllowRepair).unwrap();
+        let UnitStoragePublicationOutcome::Published { hash } = publisher.publish().unwrap() else {
             panic!("publication failed");
         };
-        assert_eq!(fs::read_to_string(&unit.output_hash_path).unwrap(), hash);
+        assert_eq!(reference.read().unwrap().as_ref(), Some(&hash));
         assert!(storage.unit_output_exists(&hash));
     }
 

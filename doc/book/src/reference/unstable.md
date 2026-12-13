@@ -2086,6 +2086,10 @@ option:
 shared-object-storage = true
 ```
 
+When using [fine-grain locking](#fine-grain-locking), Cargo can reuse an
+existing storage entry for a fresh unit, but it does not create a missing
+entry until the unit is rebuilt or a build runs without `-Zfine-grain-locking`.
+
 Note that some configuration options can improve or degrade the storage reduction rate.
 A notable example of this [`profile.trim-paths`](profiles.md#trim-paths) which helps by reducing the number of absolute paths in compiler outputs making more deduplication possible.
 

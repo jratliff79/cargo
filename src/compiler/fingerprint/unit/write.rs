@@ -265,9 +265,10 @@ impl UnitOutputMutation {
     /// that will be stored in shared storage.
     fn remove(self) -> CargoResult<Option<UnitStoragePublisher>> {
         remove_stale_file(&self.message_cache_path)?;
-        self.storage_mutation
-            .map(UnitStorageMutation::remove)
-            .transpose()
+        match self.storage_mutation {
+            Some(storage) => storage.remove(),
+            None => Ok(None),
+        }
     }
 }
 
@@ -461,6 +462,14 @@ mod tests {
         assert!(publisher.is_none());
         assert!(!unit.message_cache_path.exists());
         assert!(unit.output_hash_path.exists());
+
+        // A reference from an earlier build is removed even without storage.
+        unit.seed_previous_build();
+        let invalidated = unit.invalidate(TestUnitOutputs::Unstored);
+        let publisher = invalidated.output_mutation.unwrap().remove().unwrap();
+        assert!(publisher.is_none());
+        assert!(!unit.message_cache_path.exists());
+        assert!(!unit.output_hash_path.exists());
 
         unit.seed_previous_build();
         let invalidated = unit.invalidate(TestUnitOutputs::Stored(storage(dir.path())));
