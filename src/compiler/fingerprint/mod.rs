@@ -470,9 +470,7 @@ fn prepare_fingerprint_update(
     let build_script_outputs = Arc::clone(&build_runner.build_script_outputs);
     let metadata = build_runner.get_run_build_script_metadata(unit);
     let gen_local = build_script_local_fingerprints(build_runner, unit)?;
-    let output_path = build_runner.build_explicit_deps[unit]
-        .build_script_output
-        .clone();
+    let output_path = script_output_path(build_runner, unit);
     Ok(Box::new(move |fingerprint: &Fingerprint| {
         let outputs = build_script_outputs.lock().unwrap();
         let output = outputs
@@ -504,9 +502,18 @@ pub(super) fn inspect_unit(
     unit: &Unit,
     rebuild: RebuildPolicy,
 ) -> CargoResult<UnitObservation> {
+    let fingerprint = calculate(build_runner, unit)?;
+    if build_runner.locks.is_deferred(fingerprint.index) {
+        // The path is needed for eventual publication, but there is no
+        // complete observation to compare or commit during planning.
+        return Ok(UnitObservation {
+            fingerprint,
+            hash_path: build_runner.files().fingerprint_file_path(unit, ""),
+            dirty_reason: Some(DirtyReason::Forced),
+        });
+    }
     let hash_path = UnitRead::require(build_runner, unit).marker();
     debug!("fingerprint at: {}", hash_path.display());
-    let fingerprint = calculate(build_runner, unit)?;
     let dirty_reason = match compare_old_fingerprint(unit, &hash_path, &fingerprint, rebuild) {
         FingerprintComparison::Fresh => None,
         FingerprintComparison::Dirty {
@@ -1528,8 +1535,11 @@ impl StaleItem {
 /// dependencies.
 #[tracing::instrument(skip_all)]
 fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Arc<Fingerprint>> {
-    // Even a cached result is an observation of this unit's files.
-    UnitRead::require(build_runner, unit);
+    // Cached fingerprints of busy units contain only static graph facts.
+    // All other cached observations still require the original reader.
+    if !build_runner.is_busy(unit) {
+        UnitRead::require(build_runner, unit);
+    }
     // This function is slammed quite a lot, so the result is memoized.
     if let Some(s) = build_runner.fingerprints.get(unit) {
         return Ok(Arc::clone(s));
@@ -1542,33 +1552,38 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
         calculate_normal(build_runner, unit)?
     };
 
-    // After we built the initial `Fingerprint` be sure to update the
-    // `fs_status` field of it.
-    let build_root = build_root(build_runner);
-    let ws_root = build_runner.bcx.ws.root();
-    let cargo_exe = build_runner.bcx.gctx.cargo_exe()?;
-    let timestamp_file = build_runner.files().timestamp_file(unit);
-    fingerprint.check_filesystem(
-        &mut build_runner.mtime_cache,
-        &mut build_runner.checksum_cache,
-        &unit.pkg,
-        &build_root,
-        ws_root,
-        cargo_exe,
-        build_runner.bcx.gctx,
-        &timestamp_file,
-    )?;
-
-    // A replacement left unresolved by an earlier attempt must propagate
-    // before recursive callers compare their own fingerprints.
-    if fingerprint.fs_status.up_to_date() && build_runner.locks.must_rebuild(fingerprint.index) {
-        fingerprint.fs_status = FsStatus::Stale;
-    }
     if build_runner.locks.keys().is_some() {
         for dep in &fingerprint.deps {
             build_runner
                 .locks
                 .add_input(fingerprint.index, dep.fingerprint.index);
+        }
+    }
+    // A consumer's dep-info may name an input in the busy producer's
+    // output directory. Avoid probing even locally cached paths in that case.
+    if !build_runner.locks.is_deferred(fingerprint.index) {
+        // After we built the initial `Fingerprint` be sure to update the
+        // `fs_status` field of it.
+        let build_root = build_root(build_runner);
+        let ws_root = build_runner.bcx.ws.root();
+        let cargo_exe = build_runner.bcx.gctx.cargo_exe()?;
+        let timestamp_file = build_runner.files().timestamp_file(unit);
+        fingerprint.check_filesystem(
+            &mut build_runner.mtime_cache,
+            &mut build_runner.checksum_cache,
+            &unit.pkg,
+            &build_root,
+            ws_root,
+            cargo_exe,
+            build_runner.bcx.gctx,
+            &timestamp_file,
+        )?;
+
+        // A replacement left unresolved by an earlier attempt must propagate
+        // before recursive callers compare their own fingerprints.
+        if fingerprint.fs_status.up_to_date() && build_runner.locks.must_rebuild(fingerprint.index)
+        {
+            fingerprint.fs_status = FsStatus::Stale;
         }
     }
     let fingerprint = Arc::new(fingerprint);
@@ -1762,9 +1777,10 @@ pub(super) fn refresh_script(
     unit: &Unit,
 ) -> CargoResult<()> {
     super::custom_build::read_previous_run(build_runner, unit);
-    let local = script_inputs(build_runner, unit)?;
+    let local = script_inputs(build_runner, unit);
     build_runner.previous_runs.remove(unit);
-    *build_runner.fingerprints[unit].local.lock().unwrap() = local;
+    build_runner.build_explicit_deps.remove(unit);
+    *build_runner.fingerprints[unit].local.lock().unwrap() = local?;
     Ok(())
 }
 
@@ -1797,6 +1813,17 @@ See https://doc.rust-lang.org/cargo/reference/build-scripts.html#rerun-if-change
     Ok(local)
 }
 
+/// The output location is known even if the previous run was busy.
+fn script_output_path(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> PathBuf {
+    match build_runner.build_explicit_deps.get(unit) {
+        Some(deps) => deps.build_script_output.clone(),
+        None => build_runner
+            .files()
+            .build_script_run_dir(unit)
+            .join("stdout"),
+    }
+}
+
 /// Calculate a fingerprint for an "execute a build script" unit.  This is an
 /// internal helper of [`calculate`], don't call directly.
 fn calculate_run_custom_build(
@@ -1812,9 +1839,13 @@ fn calculate_run_custom_build(
     // the whole crate.
     let previous = &build_runner.previous_runs[unit];
     let overridden = matches!(previous, PreviousRun::Overridden);
-    let local = script_inputs(build_runner, unit)?;
-    let deps = &build_runner.build_explicit_deps[unit];
-    let output = deps.build_script_output.clone();
+    let local = match previous {
+        // refresh_script installs the real inputs before execution. In
+        // particular, do not infer a whole-package scan from a busy lock.
+        PreviousRun::Unavailable => Vec::new(),
+        PreviousRun::Overridden | PreviousRun::Observed(_) => script_inputs(build_runner, unit)?,
+    };
+    let output = script_output_path(build_runner, unit);
 
     // Include any dependencies of our execution, which is typically just the
     // compilation of the build script itself. (if the build script changes we

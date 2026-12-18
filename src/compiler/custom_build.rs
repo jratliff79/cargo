@@ -281,8 +281,10 @@ impl LinkArgTarget {
     }
 }
 
-/// An override supplies the build output without running the script.
+/// A busy run has unknown directives. Only a protected read can establish
+/// that a real script has no previous directives.
 pub(super) enum PreviousRun {
+    Unavailable,
     Overridden,
     Observed(CargoResult<BuildOutput>),
 }
@@ -304,8 +306,9 @@ pub fn prepare(
         build_work(build_runner, unit)?
     };
     let fresh = match previous {
-        PreviousRun::Observed(output) => reuse_work(build_runner, unit, output),
-        PreviousRun::Overridden => Work::noop(),
+        PreviousRun::Observed(output) => Some(reuse_work(build_runner, unit, output)),
+        PreviousRun::Overridden => Some(Work::noop()),
+        PreviousRun::Unavailable => None,
     };
     let prepared = fingerprint::prepare_unit(
         build_runner,
@@ -317,7 +320,7 @@ pub fn prepare(
         PreparedUnit::Fresh => Ok(Job::reuse(
             build_runner,
             build_runner.bcx.unit_to_index[unit],
-            fresh,
+            fresh.expect("cannot reuse an unobserved script"),
             None,
         )),
         PreparedUnit::Dirty { unit: dirty } => Ok(dirty.into_job(build)),
@@ -528,10 +531,6 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
     let capture_rusage = bcx.capture_rusage();
     let metadata_hash = build_runner.get_run_build_script_metadata(unit);
 
-    paths::create_dir_all(&script_dir)?;
-    paths::create_dir_all(&script_out_dir)?;
-    paths::create_dir_all(&run_files.root)?;
-
     let nightly_features_allowed = build_runner.bcx.gctx.nightly_features_allowed;
     let targets: Vec<Target> = unit.pkg.targets().to_vec();
     let msrv = unit.pkg.rust_version().cloned();
@@ -550,6 +549,8 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
     // Note that this has to do some extra work just before running the command
     // to determine extra environment variables and such.
     let dirty = Work::new(move |state| {
+        // The run directory may have been busy during planning.
+        paths::create_dir_all(&run_files.root)?;
         // Make sure that OUT_DIR exists.
         //
         // If we have an old build directory, then just move it into place,
@@ -1366,21 +1367,27 @@ pub fn build_map(build_runner: &mut BuildRunner<'_, '_>) -> CargoResult<()> {
 }
 
 /// Load previous directives and retain the same parsed output for replay.
+/// A busy run leaves its directives unknown until admission.
 /// An override has no disk inputs. A missing or invalid output supplies no
 /// directives and still carries its original error if replay is requested.
 pub(super) fn read_previous_run(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) {
-    let read = UnitRead::require(build_runner, unit);
-    let stdout = build_runner
-        .files()
-        .build_script_run_dir(unit)
-        .join("stdout");
     let metadata = build_runner.get_run_build_script_metadata(unit);
     let overridden = build_runner
         .build_script_outputs
         .lock()
         .unwrap()
         .contains_key(metadata);
-    let output = (!overridden).then(|| prev_build_output(read));
+    if !overridden && build_runner.is_busy(unit) {
+        build_runner
+            .previous_runs
+            .insert(unit.clone(), PreviousRun::Unavailable);
+        return;
+    }
+    let output = (!overridden).then(|| prev_build_output(UnitRead::require(build_runner, unit)));
+    let stdout = build_runner
+        .files()
+        .build_script_run_dir(unit)
+        .join("stdout");
     let deps = BuildDeps::new(&stdout, output.as_ref().and_then(|run| run.as_ref().ok()));
     let previous = output.map_or(PreviousRun::Overridden, PreviousRun::Observed);
     build_runner.previous_runs.insert(unit.clone(), previous);

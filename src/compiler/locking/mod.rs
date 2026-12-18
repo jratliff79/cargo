@@ -79,7 +79,11 @@ pub(super) enum Admission {
 }
 
 enum Protection {
-    Held { guard: UnitGuard },
+    Held {
+        guard: UnitGuard,
+    },
+    /// A writer prevented inspection during planning. No guard is retained.
+    Busy,
     Idle,
     Unsupported,
 }
@@ -183,6 +187,14 @@ impl Inputs {
     }
 }
 
+/// Which part of inspection could not run during planning.
+enum DeferredInspection {
+    /// A writer prevented both directory setup and fingerprint inspection.
+    Busy,
+    /// The directories are ready, but an input could not be inspected.
+    Dependency,
+}
+
 #[derive(Default)]
 pub(super) struct UnitLocks {
     attempt: Option<Arc<()>>,
@@ -190,6 +202,8 @@ pub(super) struct UnitLocks {
     groups: Vec<Group>,
     outputs: Outputs,
     inputs: Inputs,
+    /// Missing a planning observation, directly or through a fingerprint edge.
+    deferred: HashMap<UnitIndex, DeferredInspection>,
     unresolved: HashSet<UnitIndex>,
     worker_limit: Option<usize>,
     retained_writers: usize,
@@ -197,6 +211,13 @@ pub(super) struct UnitLocks {
 
 impl UnitLocks {
     pub(super) fn add_input(&mut self, consumer: UnitIndex, producer: UnitIndex) {
+        // Fingerprints are calculated dependency-first, so a single pass over
+        // the actual fingerprint edges also identifies affected consumers.
+        if self.is_deferred(producer) {
+            self.deferred
+                .entry(consumer)
+                .or_insert(DeferredInspection::Dependency);
+        }
         self.inputs
             .consumers
             .entry(producer)
@@ -223,20 +244,22 @@ impl UnitLocks {
             }
             if access == UnitAccess::Write {
                 match group.protection {
-                    Protection::Idle => match probe_unit(keys.path(key), access)? {
-                        UnitProbe::Acquired { guard } => {
-                            group.protection = Protection::Held { guard };
-                            self.retained_writers += 1;
+                    Protection::Busy | Protection::Idle => {
+                        match probe_unit(keys.path(key), access)? {
+                            UnitProbe::Acquired { guard } => {
+                                group.protection = Protection::Held { guard };
+                                self.retained_writers += 1;
+                            }
+                            UnitProbe::Skipped => bail!(
+                                "locking became unsupported for `{}`",
+                                keys.path(key).display()
+                            ),
+                            UnitProbe::Busy { blocker } => return Ok(Admission::External(blocker)),
+                            UnitProbe::Exhausted => {
+                                return Ok(Admission::Retry(RetryReason::DescriptorPressure));
+                            }
                         }
-                        UnitProbe::Skipped => bail!(
-                            "locking became unsupported for `{}`",
-                            keys.path(key).display()
-                        ),
-                        UnitProbe::Busy { blocker } => return Ok(Admission::External(blocker)),
-                        UnitProbe::Exhausted => {
-                            return Ok(Admission::Retry(RetryReason::DescriptorPressure));
-                        }
-                    },
+                    }
                     Protection::Held { ref guard } if guard.access() == UnitAccess::Read => {
                         bail!("cannot upgrade a live shared unit lock")
                     }
@@ -262,12 +285,12 @@ impl UnitLocks {
         Ok(Admission::Ready(reservation))
     }
 
-    /// A skipped input has no job to reacquire a released guard.
-    /// Unsupported keys had no guard to lose.
+    /// A skipped input has no job to repeat a missing inspection or
+    /// reacquire a released guard. Unsupported keys had no guard to lose.
     pub(super) fn can_keep_skipped_input(&self, unit: UnitIndex, provisional: &[bool]) -> bool {
-        self.keys
-            .as_ref()
-            .is_none_or(|keys| !provisional[keys.key(unit).0] || !self.holds_guard(unit))
+        self.keys.as_ref().is_none_or(|keys| {
+            self.is_readable(unit) && (!provisional[keys.key(unit).0] || !self.holds_guard(unit))
+        })
     }
 
     pub(super) fn consumers(&self, producer: UnitIndex) -> &[UnitIndex] {
@@ -325,7 +348,10 @@ impl UnitLocks {
             let protection = match probe {
                 UnitProbe::Acquired { guard } => Protection::Held { guard },
                 UnitProbe::Busy { .. } => {
-                    return Ok(Some(RetryReason::Conflict(keys.path(key).to_owned())));
+                    for &member in keys.members(key) {
+                        self.deferred.insert(member, DeferredInspection::Busy);
+                    }
+                    Protection::Busy
                 }
                 UnitProbe::Exhausted => return Ok(Some(RetryReason::DescriptorPressure)),
                 UnitProbe::Skipped => Protection::Unsupported,
@@ -342,10 +368,20 @@ impl UnitLocks {
         Ok(None)
     }
 
+    pub(super) fn is_busy(&self, unit: UnitIndex) -> bool {
+        self.keys.as_ref().is_some_and(|keys| {
+            matches!(self.groups[keys.key(unit).0].protection, Protection::Busy)
+        })
+    }
+
+    pub(super) fn is_deferred(&self, unit: UnitIndex) -> bool {
+        self.deferred.contains_key(&unit)
+    }
+
     pub(super) fn is_readable(&self, unit: UnitIndex) -> bool {
         self.keys.as_ref().is_none_or(|keys| {
             let group = &self.groups[keys.key(unit).0];
-            !matches!(group.protection, Protection::Idle)
+            !matches!(group.protection, Protection::Busy | Protection::Idle)
                 && group.owner.is_none_or(|owner| owner.unit == unit)
         })
     }
@@ -369,6 +405,12 @@ impl UnitLocks {
 
     pub(super) fn must_rebuild(&self, unit: UnitIndex) -> bool {
         self.unresolved.contains(&unit)
+    }
+
+    /// Each writer must prepare its own directories, even when another
+    /// member of the group has already acquired or released the lock.
+    pub(super) fn needs_setup(&self, unit: UnitIndex) -> bool {
+        matches!(self.deferred.get(&unit), Some(DeferredInspection::Busy))
     }
 
     pub(super) fn recover(&mut self, recovery: Recovery, layouts: usize) {

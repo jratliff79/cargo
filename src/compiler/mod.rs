@@ -262,18 +262,28 @@ fn plan<'gctx>(
                 }
             }
         }
-        // A skipped job cannot restore its observation under a writer.
-        // Restart before accepting any work or releasing any guard.
-        if bcx.build_config.compile_time_deps_only
-            && bcx.unit_to_index.iter().any(|(unit, &index)| {
-                unit.skip_non_compile_time_dep
-                    && build_runner.fingerprints.contains_key(unit)
-                    && !build_runner
+        if bcx.build_config.compile_time_deps_only {
+            // Skipped roots have no uplifted outputs, hence no final dep-info
+            // traversal. A key used only by skipped units with no fingerprint
+            // can release its speculative reader before any commands start.
+            let mut needed = vec![false; keys.len()];
+            for (unit, &index) in &bcx.unit_to_index {
+                let key = keys.key(index);
+                if !unit.skip_non_compile_time_dep {
+                    needed[key.0] = true;
+                } else if build_runner.fingerprints.contains_key(unit) {
+                    if !build_runner
                         .locks
                         .can_keep_skipped_input(index, &provisional)
-            })
-        {
-            return Ok(PlanOutcome::RetryForSkippedInput);
+                    {
+                        return Ok(PlanOutcome::RetryForSkippedInput);
+                    }
+                    needed[key.0] = true;
+                }
+            }
+            for (release, needed) in provisional.iter_mut().zip(needed) {
+                *release |= !needed;
+            }
         }
     }
 
@@ -408,8 +418,10 @@ fn inspect(
             .warn(r#"ignoring `build.fingerprint = "content"` without `-Zchecksum-freshness`"#)?;
     }
     if !unit.skip_non_compile_time_dep {
-        fingerprint::prepare_init(build_runner, unit)?;
         let index = bcx.unit_to_index[unit];
+        if !build_runner.locks.is_busy(index) {
+            fingerprint::prepare_init(build_runner, unit)?;
+        }
         let work = if unit.mode.is_doc_test() {
             PlannedWork::Doctest
         } else if unit.mode.is_run_custom_build() {

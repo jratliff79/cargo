@@ -150,8 +150,15 @@ fn add_deps_for_unit(
 pub fn output_depinfo(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<()> {
     let bcx = build_runner.bcx;
     let mut deps = BTreeSet::new();
-    let mut visited = HashSet::default();
-    let success = add_deps_for_unit(&mut deps, build_runner, unit, &mut visited).is_ok();
+    // Skipped roots and doctests have no dep-info destination. They
+    // may have no guard at all if the directory was busy at planning.
+    let success = if build_runner.locks.keys().is_some()
+        && (unit.skip_non_compile_time_dep || unit.mode.is_doc_test())
+    {
+        true
+    } else {
+        add_deps_for_unit(&mut deps, build_runner, unit, &mut HashSet::default()).is_ok()
+    };
     let basedir_string;
     let basedir = match bcx.gctx.build_config()?.dep_info_basedir.clone() {
         Some(value) => {

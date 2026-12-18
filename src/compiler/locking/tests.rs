@@ -17,6 +17,50 @@ fn admit(locks: &mut UnitLocks, unit: UnitIndex, id: JobId) -> Option<WriteReser
     reservation
 }
 
+#[cfg(not(any(target_os = "solaris", target_os = "illumos")))]
+#[test]
+fn busy_siblings_each_require_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    if !crate::util::flock::test_support::locking_supported(dir.path()) {
+        return;
+    }
+    let path = dir.path().join("lock");
+    let UnitProbe::Acquired { guard } = probe_unit(&path, UnitAccess::Write).unwrap() else {
+        panic!("expected a writer");
+    };
+    let mut locks = UnitLocks::default();
+    assert!(
+        locks
+            .inspect(aliases(path), GuardBudget::Unlimited)
+            .unwrap()
+            .is_none()
+    );
+    // A skipped input needs a usable observation even when no
+    // command in its group is scheduled to write.
+    let stable = [false; 2];
+    assert!(!locks.can_keep_skipped_input(FIRST, &stable));
+    assert!(!locks.can_keep_skipped_input(SECOND, &stable));
+    assert!(locks.can_keep_skipped_input(OTHER, &stable));
+
+    locks.add_input(SECOND, FIRST);
+    locks.add_input(OTHER, FIRST);
+    assert!(locks.is_deferred(OTHER));
+    assert!(!locks.needs_setup(OTHER));
+
+    drop(guard);
+    let id = JobId(0);
+    admit(&mut locks, FIRST, id).unwrap();
+    assert!(locks.needs_setup(FIRST));
+    let mut failure = Err(anyhow::anyhow!("failed to prepare directories"));
+    locks
+        .settle(FIRST, id, &mut failure, &mut BTreeSet::new())
+        .unwrap();
+
+    assert!(!locks.is_busy(SECOND));
+    admit(&mut locks, SECOND, JobId(1)).unwrap();
+    assert!(locks.needs_setup(SECOND));
+}
+
 #[test]
 fn descriptor_budget_charges_only_supported_keys() {
     let mut budget = GuardBudget::ByProbe {

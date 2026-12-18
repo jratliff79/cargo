@@ -1766,13 +1766,17 @@ lock, such as documentation targets in the same package, one at a time.
 Cargo keeps the locks protecting completed outputs until it finishes using
 them.
 
-If a unit is busy during inspection, Cargo can retry once with exclusive
-access to the build directory. It can also retry when builds might be
-waiting on one another, when Cargo cannot safely check a dependency with
-`--compile-time-deps`, or when there are too few file descriptors for the
-unit locks. Cargo waits for running commands to finish and releases its
-locks before retrying. Build commands may run again, and Cargo may repeat
-diagnostics and JSON messages for individual units.
+If another build is writing a unit, Cargo can continue planning and building
+independent units while it waits. Cargo may rebuild the busy unit and its
+dependents once the lock becomes available.
+
+Cargo can retry once with exclusive access to the build directory if
+concurrent builds might be waiting on one another, if Cargo cannot safely
+check a dependency with `--compile-time-deps`, or if there are too few
+file descriptors for the unit locks. Cargo waits for running commands to
+finish and releases its locks before retrying. Build commands may run
+again, and Cargo may repeat diagnostics and JSON messages for individual
+units.
 
 A low file descriptor limit can also reduce the number of jobs Cargo runs
 at once. Use `-v` to see when Cargo limits parallel jobs or retries.

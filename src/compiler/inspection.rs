@@ -8,8 +8,7 @@ use super::layout::{BuildDirAccess, BuildDirUse};
 use super::{BuildRunner, Unit, UnitIndex};
 
 /// A short borrow of the runner that owns the matching layout and keys.
-/// Inspection is all-or-nothing: the scheduler returns on a busy key
-/// before callers can borrow this view. After a release, the key must
+/// Busy keys provide no read authority. After a release, the key must
 /// have been reacquired for this unit before another read.
 pub(super) struct UnitRead<'a, 'b, 'gctx> {
     runner: &'a BuildRunner<'b, 'gctx>,

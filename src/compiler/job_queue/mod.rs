@@ -767,6 +767,10 @@ impl<'gctx> DrainState<'gctx> {
                 {
                     log.command(index);
                 }
+                if reservation.is_some() && runner.locks.needs_setup(index) {
+                    super::fingerprint::prepare_init(runner, unit)?;
+                    cargo_util::paths::create_dir_all(&runner.files().out_dir(unit))?;
+                }
                 if reservation.is_some() && unit.mode.is_run_custom_build() {
                     super::fingerprint::refresh_script(runner, unit)?;
                 }

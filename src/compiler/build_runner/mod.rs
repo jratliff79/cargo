@@ -56,7 +56,7 @@ pub struct BuildRunner<'a, 'gctx> {
     /// This is *only* populated from the output from previous runs.
     /// If the build script hasn't ever been run, then it must be run.
     pub build_explicit_deps: HashMap<Unit, BuildDeps>,
-    /// Parsed previous runs, consumed by replay or discarded when rebuilding.
+    /// Previous run observations, including scripts awaiting read access.
     pub(super) previous_runs: HashMap<Unit, custom_build::PreviousRun>,
     /// Fingerprints used to detect if a unit is out-of-date.
     pub fingerprints: HashMap<Unit, Arc<Fingerprint>>,
@@ -621,6 +621,12 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         Ok(())
     }
 
+    /// A busy planning probe leaves all setup and inspection to admission.
+    pub(super) fn is_busy(&self, unit: &Unit) -> bool {
+        // Avoid the index lookup on the directory-locked path.
+        self.locks.keys().is_some() && self.locks.is_busy(self.bcx.unit_to_index[unit])
+    }
+
     /// Prepare this context, ensuring that all filesystem directories are in
     /// place.
     #[tracing::instrument(skip_all)]
@@ -650,7 +656,11 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                     continue;
                 }
                 let out_dir = self.files().out_dir(unit);
-                paths::create_dir_all(&out_dir)?;
+                // An external writer may be replacing this directory. Leave
+                // setup to admission when planning could not take a reader.
+                if !self.is_busy(unit) {
+                    paths::create_dir_all(&out_dir)?;
+                }
                 if unit.target.is_dylib() {
                     self.compilation
                         .dylibs_path
