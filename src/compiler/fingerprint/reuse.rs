@@ -216,6 +216,10 @@ impl Reuse {
         access
     }
 
+    pub(in crate::compiler) fn is_candidate(&self, index: UnitIndex) -> bool {
+        matches!(self.pending.get(&index), Some(Plan::Candidate(_)))
+    }
+
     /// Keep only the marker and invocation time of a released observation.
     /// A forced command remains mandatory regardless of its dirty reason.
     pub(in crate::compiler) fn plan(
@@ -324,7 +328,10 @@ impl Reuse {
         runner: &mut BuildRunner<'_, '_>,
         unit: &Unit,
         probe: AdmissionProbe,
-    ) -> CargoResult<SharedProbe<Job>> {
+    ) -> CargoResult<SharedProbe<Option<Job>>> {
+        if probe == AdmissionProbe::WriteOnly {
+            return Ok(SharedProbe::Unavailable);
+        }
         let index = runner.bcx.unit_to_index[unit];
         let Some(Plan::Candidate(evidence)) = runner.reuse.pending.get(&index) else {
             return Ok(SharedProbe::Unavailable);
@@ -332,10 +339,7 @@ impl Reuse {
         // A known-stale result normally needs a writer. Avoid probing
         // twice on an uncontended rebuild. After contention, try to keep
         // a reader so that other builds can reuse the same publication.
-        if probe == AdmissionProbe::Initial
-            && evidence.has_baseline()
-            && !runner.locks.is_busy(index)
-        {
+        if probe == AdmissionProbe::Initial && evidence.has_baseline() {
             return Ok(SharedProbe::Unavailable);
         }
         match runner
@@ -360,7 +364,9 @@ impl Reuse {
         if !matches!(result, Ok(Some(_))) {
             runner.locks.return_reader(index, reader);
         }
-        result.map(|job| job.map_or(SharedProbe::Unavailable, SharedProbe::Ready))
+        // A shared miss may become a hit if a peer publishes while
+        // this job waits for a worker. An ineligible job needs no timer.
+        result.map(SharedProbe::Ready)
     }
 
     fn valid(

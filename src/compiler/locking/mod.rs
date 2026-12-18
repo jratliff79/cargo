@@ -112,7 +112,11 @@ impl WriteReservation {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum AdmissionProbe {
     Initial,
+    /// A busy candidate can try shared access even without a worker.
+    BusyAtPlanning,
     Retry,
+    /// A shared check missed while there was no available job slot.
+    WriteOnly,
 }
 
 pub(super) enum Admission {

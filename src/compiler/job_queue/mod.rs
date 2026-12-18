@@ -111,6 +111,7 @@
 
 mod job;
 mod job_state;
+mod polling;
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -136,6 +137,7 @@ use super::DirtyReason;
 use super::Unit;
 use super::UnitIndex;
 use super::custom_build::Severity;
+use super::inspection::LockKey;
 use super::locking::{Admission, AdmissionProbe, RetryReason, SharedProbe};
 use super::timings::SectionTiming;
 use super::timings::Timings;
@@ -219,12 +221,18 @@ struct DrainState<'gctx> {
     /// retrieved from the `queue`. We eagerly pull jobs off the main queue to
     /// allow us to request jobserver tokens pretty early.
     pending_queue: Vec<Pending>,
-    pending_fresh: usize,
+    /// Fresh jobs and due shared probes need no jobserver token.
+    pending_inline: usize,
+    /// Representatives of blocked keys that still need a writer probe.
+    pending_write_retries: usize,
+    /// Only a dependency completion can add new work after the initial drain.
+    queue_changed: bool,
     /// Local waiters wake only on the owning job's terminal event.
     local: HashMap<JobId, Vec<Pending>>,
-    /// All external waiters share one tick, independent of token traffic.
-    external: Vec<Pending>,
-    next_probe: Option<Instant>,
+    external: polling::Waits<Pending>,
+    /// A key can change representatives or wait for a worker before its
+    /// first lock conflict. Report each blocked key once per attempt.
+    reported_waits: HashSet<LockKey>,
     blocked_since: Option<Instant>,
     requests: TokenRequests,
     /// Synchronous replays still have pending messages but use no capacity.
@@ -420,10 +428,41 @@ struct Pending {
     unit: Unit,
     job: Job,
     priority: usize,
-    blocked_by: Option<UnitAccess>,
+    probe: AdmissionProbe,
+    wait_role: WaitRole,
 }
 
-const PROBE_INTERVAL: Duration = Duration::from_millis(10);
+/// A retry can move behind a local writer. It still deserves a shared
+/// probe when it wakes, but no longer represents the key's other waiters.
+#[derive(PartialEq, Eq)]
+enum WaitRole {
+    Independent,
+    Representative,
+}
+
+impl Pending {
+    fn can_replay(&self) -> bool {
+        !self.job.is_dirty()
+            || matches!(
+                self.probe,
+                AdmissionProbe::BusyAtPlanning | AdmissionProbe::Retry
+            )
+    }
+
+    fn enqueue(self, queue: &mut Vec<Self>) {
+        // We pop from the end. A newly due job must not overtake one
+        // already waiting with the same priority.
+        let index = queue.partition_point(|p| p.priority < self.priority);
+        queue.insert(index, self);
+    }
+
+    fn is_write_representative(&self) -> bool {
+        self.wait_role == WaitRole::Representative && self.probe == AdmissionProbe::WriteOnly
+    }
+}
+
+// Give worker messages a turn even when many deadlines expire at once.
+const PROBES_PER_TURN: usize = 16;
 const CONFLICT_GRACE: Duration = Duration::from_secs(1);
 
 enum Message {
@@ -593,10 +632,12 @@ impl<'gctx> JobQueue<'gctx> {
                 .collect(),
             tokens: Vec::new(),
             pending_queue: Vec::new(),
-            pending_fresh: 0,
+            pending_inline: 0,
+            pending_write_retries: 0,
+            queue_changed: true,
             local: HashMap::default(),
-            external: Vec::new(),
-            next_probe: None,
+            external: polling::Waits::new(),
+            reported_waits: HashSet::default(),
             blocked_since: None,
             requests: TokenRequests::Active { outstanding: 0 },
             workers: HashSet::default(),
@@ -646,8 +687,7 @@ impl<'gctx> JobQueue<'gctx> {
 
 impl<'gctx> DrainState<'gctx> {
     fn capacity(&self, runner: &BuildRunner<'_, '_>) -> bool {
-        self.workers.len() < self.tokens.len() + 1
-            && self.workers.len() < runner.locks.worker_limit()
+        self.workers.len() < self.tokens.len() + 1 && self.has_descriptor_capacity(runner)
     }
 
     /// A collision warning can describe distinct unit locks. Serialize a
@@ -686,64 +726,55 @@ impl<'gctx> DrainState<'gctx> {
         helper: &HelperThread,
         scope: &'s Scope<'s, '_>,
     ) -> Result<Option<RetryReason>, ErrorToHandle> {
-        while let Some((unit, job, priority)) = self.queue.dequeue() {
-            self.enqueue_ready(Pending {
-                unit,
-                job,
-                priority,
-                blocked_by: None,
-            });
-        }
-        if self.next_probe.is_some_and(|tick| Instant::now() >= tick) {
-            if self.capacity(runner) {
-                self.next_probe = None;
-                for pending in std::mem::take(&mut self.external) {
-                    self.enqueue_ready(pending);
-                }
-            } else if self.pending_queue.len() == self.pending_fresh {
-                // Make one due writer runnable so we request a token even
-                // if the worker using our implicit slot stays quiet.
-                let pending = self.external.pop().unwrap();
-                self.enqueue_ready(pending);
-                if self.external.is_empty() {
-                    self.next_probe = None;
-                }
+        if std::mem::take(&mut self.queue_changed) {
+            while let Some((unit, job, priority)) = self.queue.dequeue() {
+                self.enqueue_ready(
+                    runner,
+                    Pending {
+                        unit,
+                        job,
+                        priority,
+                        probe: AdmissionProbe::Initial,
+                        wait_role: WaitRole::Independent,
+                    },
+                );
             }
         }
-        while !self.pending_queue.is_empty() {
-            let mut pending = if self.capacity(runner) {
-                self.pending_queue.pop().unwrap()
-            } else if self.pending_fresh != 0 {
-                let i = self
-                    .pending_queue
-                    .iter()
-                    .rposition(|p| !p.job.is_dirty())
-                    .unwrap();
-                self.pending_queue.remove(i)
+        if self.capacity(runner) && !self.external.is_empty() {
+            let now = Instant::now();
+            let retries = self.external.runnable();
+            // Even when the oldest deadlines belong to high-priority jobs,
+            // leave room for independent work to make its first attempt.
+            let limit = if self.pending_queue.len() > retries {
+                PROBES_PER_TURN / 2
             } else {
-                break;
+                PROBES_PER_TURN
             };
+            for _ in retries..limit {
+                let Some(pending) = self.due(now) else {
+                    break;
+                };
+                self.enqueue_ready(runner, pending);
+            }
+        }
+        let mut misses = 0;
+        let mut batch_start = None;
+        while misses < PROBES_PER_TURN
+            && let Some(mut pending) = self.next_pending(runner)
+        {
             let unit = &pending.unit;
             let index = runner.bcx.unit_to_index[unit];
             let id = JobId(self.next_id);
             let dirty = pending.job.is_dirty();
-            self.pending_fresh -= usize::from(!dirty);
-            if let Some(owner) = self.conflicting_job(runner, unit) {
-                trace!(%owner, "waiting for a job with overlapping outputs");
-                self.local.entry(owner).or_default().push(pending);
-                continue;
-            }
             let mut promoted = false;
-            let admission = if dirty {
-                let probe = if pending.blocked_by.is_some() {
-                    AdmissionProbe::Retry
-                } else {
-                    AdmissionProbe::Initial
-                };
-                match super::fingerprint::Reuse::try_shared(runner, unit, probe) {
+            let admission = if let Some(owner) = self.conflicting_job(runner, unit) {
+                trace!(%owner, "waiting for a job with overlapping outputs");
+                Ok(Admission::Local(owner))
+            } else if dirty {
+                match super::fingerprint::Reuse::try_shared(runner, unit, pending.probe) {
                     Ok(SharedProbe::Local(owner)) => Ok(Admission::Local(owner)),
                     Ok(SharedProbe::External) => Ok(Admission::External(UnitAccess::Write)),
-                    Ok(SharedProbe::Ready(job)) => {
+                    Ok(SharedProbe::Ready(Some(job))) => {
                         // The probe checked both owners on this thread.
                         // Admission must succeed without another wait.
                         match runner.locks.admit(index, id, UnitAccess::Read) {
@@ -758,30 +789,83 @@ impl<'gctx> DrainState<'gctx> {
                             Err(error) => Err(error),
                         }
                     }
-                    Ok(SharedProbe::Unavailable) => {
+                    Ok(SharedProbe::Ready(None) | SharedProbe::Unavailable)
+                        if self.capacity(runner) =>
+                    {
                         runner.locks.admit(index, id, UnitAccess::Write)
+                    }
+                    Ok(SharedProbe::Ready(None)) => {
+                        // Only singleton keys can acquire a reader here.
+                        // Keep looking for a compatible peer result while
+                        // waiting for a worker to try the write lock.
+                        let key = runner.locks.keys().unwrap().key(index);
+                        let now = *batch_start.get_or_insert_with(Instant::now);
+                        trace!("waiting for a worker after a shared unit lock miss");
+                        pending.probe = AdmissionProbe::WriteOnly;
+                        pending.wait_role = WaitRole::Representative;
+                        self.external.defer_writer(key, pending, now);
+                        misses += 1;
+                        continue;
+                    }
+                    Ok(SharedProbe::Unavailable) => {
+                        // Request a token for the writer. Other due keys can
+                        // still replay without one in the rest of this turn.
+                        pending.probe = AdmissionProbe::WriteOnly;
+                        self.enqueue_ready(runner, pending);
+                        misses += 1;
+                        continue;
                     }
                     Err(err) => Err(err),
                 }
             } else {
                 runner.locks.admit(index, id, UnitAccess::Read)
             };
+            if pending.wait_role == WaitRole::Representative
+                && !matches!(admission, Ok(Admission::External(_)))
+            {
+                let key = runner.locks.keys().unwrap().key(index);
+                let mut siblings = self.external.release(key);
+                siblings.reverse();
+                if !siblings.is_empty() && matches!(admission, Ok(Admission::Ready(_))) {
+                    // The admitted job owns the key. Its siblings cannot
+                    // run yet and should not request jobserver tokens.
+                    self.local.insert(id, siblings);
+                } else {
+                    for sibling in siblings {
+                        self.enqueue_ready(runner, sibling);
+                    }
+                }
+                pending.wait_role = WaitRole::Independent;
+            }
             let reservation = match admission {
                 Ok(Admission::Local(owner)) => {
+                    if pending.probe == AdmissionProbe::WriteOnly {
+                        pending.probe = AdmissionProbe::Retry;
+                    }
                     self.local.entry(owner).or_default().push(pending);
                     continue;
                 }
                 Ok(Admission::External(blocker)) => {
-                    let notice = if pending.blocked_by.is_none() {
-                        let keys = runner.locks.keys().unwrap();
-                        Self::note_blocking(runner.bcx.gctx, unit, keys.path(keys.key(index)))
+                    misses += 1;
+                    let keys = runner.locks.keys().unwrap();
+                    let key = keys.key(index);
+                    let notice = if self.reported_waits.insert(key) {
+                        Self::note_blocking(runner.bcx.gctx, unit, keys.path(key))
                     } else {
                         Ok(())
                     };
-                    pending.blocked_by = Some(blocker);
-                    self.external.push(pending);
-                    self.next_probe
-                        .get_or_insert_with(|| Instant::now() + PROBE_INTERVAL);
+                    let activity = if self.workers.is_empty() {
+                        polling::Activity::Idle
+                    } else {
+                        polling::Activity::Working
+                    };
+                    // Align deadlines within the batch so a wakeup can
+                    // service several keys even on fast filesystems.
+                    let now = *batch_start.get_or_insert_with(Instant::now);
+                    let waiters = self.external.defer(key, blocker, activity, now);
+                    pending.probe = AdmissionProbe::Retry;
+                    pending.wait_role = WaitRole::Independent;
+                    pending.enqueue(waiters);
                     notice?;
                     continue;
                 }
@@ -791,6 +875,7 @@ impl<'gctx> DrainState<'gctx> {
             };
             self.next_id = self.next_id.checked_add(1).unwrap();
             self.blocked_since = None;
+            self.external.progress();
             let start = (|| {
                 if reservation.is_some()
                     && let Some(job) =
@@ -846,6 +931,7 @@ impl<'gctx> DrainState<'gctx> {
             if let Err(error) = start {
                 self.active.remove(&id);
                 self.workers.remove(&id);
+                self.wake_local(runner, id);
                 let mut result = Err(error);
                 runner
                     .locks
@@ -861,12 +947,47 @@ impl<'gctx> DrainState<'gctx> {
         Ok(None)
     }
 
-    fn enqueue_ready(&mut self, pending: Pending) {
-        let index = self
-            .pending_queue
-            .partition_point(|p| p.priority <= pending.priority);
-        self.pending_fresh += usize::from(!pending.job.is_dirty());
-        self.pending_queue.insert(index, pending);
+    fn due(&mut self, now: Instant) -> Option<Pending> {
+        let mut job = self.external.pop_due(now)?;
+        job.probe = AdmissionProbe::Retry;
+        job.wait_role = WaitRole::Representative;
+        Some(job)
+    }
+
+    fn enqueue_ready(&mut self, runner: &BuildRunner<'_, '_>, mut pending: Pending) {
+        if pending.wait_role == WaitRole::Independent
+            && pending.job.is_dirty()
+            && let Some(keys) = runner.locks.keys()
+        {
+            let index = runner.bcx.unit_to_index[&pending.unit];
+            let key = keys.key(index);
+            if keys.members(key).len() > 1 {
+                // A group can use only one worker. Count it once, even
+                // before any member has a slot to try the writer lock.
+                if let Some(waiters) = self.external.jobs(key) {
+                    pending.enqueue(waiters);
+                    return;
+                }
+                self.external.reserve(key);
+                pending.wait_role = WaitRole::Representative;
+            } else if pending.probe == AdmissionProbe::Initial
+                && runner.locks.is_busy(index)
+                && runner.reuse.is_candidate(index)
+            {
+                pending.probe = AdmissionProbe::BusyAtPlanning;
+            }
+        }
+        self.pending_inline += usize::from(pending.can_replay());
+        self.pending_write_retries += usize::from(pending.is_write_representative());
+        if self.external.is_empty() {
+            // Preserve ordinary dequeue order and append equal-priority jobs.
+            let index = self
+                .pending_queue
+                .partition_point(|p| p.priority <= pending.priority);
+            self.pending_queue.insert(index, pending);
+        } else {
+            pending.enqueue(&mut self.pending_queue);
+        }
     }
 
     fn handle_event(
@@ -941,12 +1062,9 @@ impl<'gctx> DrainState<'gctx> {
                         })?;
                         self.finished += 1;
                         self.workers.remove(&id);
-                        if let Some(waiters) = self.local.remove(&id) {
-                            for pending in waiters {
-                                self.enqueue_ready(pending);
-                            }
-                        }
+                        self.wake_local(build_runner, id);
                         self.blocked_since = None;
+                        self.external.progress();
                         let index = build_runner.bcx.unit_to_index[&unit];
                         build_runner.locks.settle(
                             index,
@@ -1020,7 +1138,7 @@ impl<'gctx> DrainState<'gctx> {
                             .lock()
                             .unwrap()
                             .insert(build_runner.files().metadata(&unit).unit_id());
-                        self.queue.finish(&unit, &artifact);
+                        self.queue_changed |= !self.queue.finish(&unit, &artifact).is_empty();
                     }
                     Err(error) => {
                         let show_warnings = true;
@@ -1105,6 +1223,11 @@ impl<'gctx> DrainState<'gctx> {
                 // Synchronous replay has already queued its terminal event.
                 continue;
             }
+            // A slow pass over contended locks can leave the next batch
+            // due immediately. Give other jobserver clients a chance to
+            // use spare tokens before starting another batch.
+            let workers = self.workers.len();
+            self.tokens.truncate(workers.saturating_sub(1));
             // A short wait or a stream of events can turn the queue over
             // much faster than the terminal needs to be updated.
             self.timings.record_cpu();
@@ -1116,32 +1239,52 @@ impl<'gctx> DrainState<'gctx> {
                 progress_started = true;
             }
             let admitting = running && retry.is_none();
+            if admitting
+                && !self.pending_queue.is_empty()
+                && (self.capacity(build_runner)
+                    || (self.pending_inline != 0 && self.has_descriptor_capacity(build_runner)))
+            {
+                // The last batch exhausted its probe budget. Process messages
+                // before the remaining ready work. A shared probe can
+                // still succeed without a jobserver token.
+                continue;
+            }
             if self.active.is_empty() {
                 if !admitting || self.external.is_empty() {
                     break;
                 }
                 // Only current blockers can form a cycle. A reader that
                 // gave way to a slow writer no longer counts against it.
-                if build_runner.locks.holds_writer()
-                    || self
-                        .external
-                        .iter()
-                        .any(|p| p.blocked_by == Some(UnitAccess::Read))
-                {
+                if build_runner.locks.holds_writer() || self.external.has_readers() {
                     let now = Instant::now();
                     if now.duration_since(*self.blocked_since.get_or_insert(now)) >= CONFLICT_GRACE
                     {
-                        let keys = build_runner.locks.keys().unwrap();
-                        let index = build_runner.bcx.unit_to_index[&self.external[0].unit];
-                        retry = Some(RetryReason::Conflict(keys.path(keys.key(index)).to_owned()));
-                        break;
+                        // Check each key once more before escalating, still
+                        // yielding to messages between batches.
+                        if let Some(key) = self.external.conflict() {
+                            let keys = build_runner.locks.keys().unwrap();
+                            retry = Some(RetryReason::Conflict(keys.path(key).to_owned()));
+                            break;
+                        }
+                        continue;
                     }
                 } else {
                     self.blocked_since = None;
+                    self.external.progress();
                 }
             }
 
-            let workers = self.workers.len();
+            if admitting
+                && self.capacity(build_runner)
+                && (self.external.has_writers()
+                    || self
+                        .external
+                        .deadline()
+                        .is_some_and(|tick| tick <= Instant::now()))
+            {
+                // More due jobs can use the implicit slot after messages.
+                continue;
+            }
             let demand = if admitting {
                 let ready = self.worker_demand();
                 let limit = build_runner.locks.worker_limit();
@@ -1166,15 +1309,14 @@ impl<'gctx> DrainState<'gctx> {
             };
             self.reserve_tokens(helper, demand);
             let heartbeat = Duration::from_millis(500);
-            let timeout =
-                if admitting && (self.capacity(build_runner) || self.pending_queue.is_empty()) {
-                    self.next_probe.map_or(heartbeat, |tick| {
-                        tick.saturating_duration_since(Instant::now())
-                            .min(heartbeat)
-                    })
-                } else {
-                    heartbeat
-                };
+            let timeout = if admitting && self.has_descriptor_capacity(build_runner) {
+                self.external.deadline().map_or(heartbeat, |tick| {
+                    tick.saturating_duration_since(Instant::now())
+                        .min(heartbeat)
+                })
+            } else {
+                heartbeat
+            };
             if let Some(event) = self.messages.pop(timeout) {
                 events.push(event);
             }
@@ -1564,6 +1706,7 @@ impl<'gctx> DrainState<'gctx> {
             )?;
         }
         let unblocked = self.queue.finish(unit, &artifact);
+        self.queue_changed |= !unblocked.is_empty();
         match artifact {
             Artifact::All => self.timings.unit_finished(build_runner, id, unblocked),
             Artifact::Metadata => self
@@ -1571,6 +1714,40 @@ impl<'gctx> DrainState<'gctx> {
                 .unit_rmeta_finished(build_runner, id, unblocked),
         }
         Ok(())
+    }
+
+    fn has_descriptor_capacity(&self, runner: &BuildRunner<'_, '_>) -> bool {
+        self.workers.len() < runner.locks.worker_limit()
+    }
+
+    fn next_pending(&mut self, runner: &BuildRunner<'_, '_>) -> Option<Pending> {
+        let pending = if self.capacity(runner) {
+            let Some(pending) = self.pending_queue.pop() else {
+                return self.external.pop_writer();
+            };
+            pending
+        } else {
+            // Even a synchronous hit retains the guard acquired by the probe.
+            let can_probe = self.has_descriptor_capacity(runner);
+            if self.pending_inline != 0
+                && let Some(i) = self.pending_queue.iter().rposition(|p| {
+                    if can_probe {
+                        p.can_replay()
+                    } else {
+                        !p.job.is_dirty()
+                    }
+                })
+            {
+                self.pending_queue.remove(i)
+            } else if can_probe && !self.external.is_empty() {
+                return self.due(Instant::now());
+            } else {
+                return None;
+            }
+        };
+        self.pending_inline -= usize::from(pending.can_replay());
+        self.pending_write_retries -= usize::from(pending.is_write_representative());
+        Some(pending)
     }
 
     fn note_blocking(gctx: &GlobalContext, unit: &Unit, path: &Path) -> CargoResult<()> {
@@ -1683,6 +1860,14 @@ feature resolver. Try updating to diesel 1.4.8 to fix this error.
         Ok(())
     }
 
+    fn wake_local(&mut self, runner: &BuildRunner<'_, '_>, id: JobId) {
+        if let Some(waiters) = self.local.remove(&id) {
+            for pending in waiters {
+                self.enqueue_ready(runner, pending);
+            }
+        }
+    }
+
     fn reserve_tokens(&mut self, helper: &HelperThread, demand: usize) {
         // Already running jobs still own their slots if the limit falls.
         self.tokens
@@ -1691,7 +1876,12 @@ feature resolver. Try updating to diesel 1.4.8 to fix this error.
     }
 
     fn worker_demand(&self) -> usize {
-        self.workers.len() + self.pending_queue.len() - self.pending_fresh
+        // One token can probe a batch of blocked keys. A busy
+        // key consumes no slot.
+        self.workers.len() + self.pending_queue.len()
+            - self.pending_inline
+            - self.pending_write_retries
+            + usize::from(self.pending_write_retries != 0 || self.external.has_writers())
     }
 }
 

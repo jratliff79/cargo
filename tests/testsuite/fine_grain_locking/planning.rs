@@ -335,6 +335,39 @@ fn compatible_busy_script_replays_directives_once() {
     );
 }
 
+/// An available script publication can be replayed without waiting for
+/// an independent compiler to return the only job slot.
+#[cargo_test]
+fn script_replay_needs_no_free_job_slot() {
+    if !locking_supported() {
+        return;
+    }
+    let wrapper = recording_wrapper();
+    let p = script_project();
+    let check = |controls: &WrapperControls| {
+        let mut cmd = cargo(&p, &wrapper, controls, CHECK);
+        cmd.env("WATCH", "SECOND").env("SECOND", "two");
+        cmd
+    };
+    check(&WrapperControls::new()).run();
+    let other = UnitFiles::find(&p.build_dir(), "other");
+    fs::remove_file(other.fingerprint_hash()).unwrap();
+    let writer = lock_writer(&script_dir(&p));
+
+    let controls = WrapperControls::new();
+    let mut cmd = check(&controls);
+    cmd.arg("-j1")
+        .env("WRAPPER_PAUSE", "other")
+        .env("CARGO_LOG", "cargo::compiler::fingerprint=debug");
+    let mut child = CargoProcess::spawn(cmd, &controls);
+    child.wait_for_stderr("waiting for unit lock");
+    child.wait_entered("other");
+    drop(writer);
+    child.wait_for_stderr("reusing concurrent output");
+    controls.resume("other");
+    child.wait_success();
+}
+
 /// A readable but incompatible script remains blocked by the same reader
 /// through the final conflict check. Its protected marker never changes.
 #[cargo_test]
