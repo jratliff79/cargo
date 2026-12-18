@@ -38,6 +38,8 @@ mod crate_type;
 mod custom_build;
 pub(crate) mod fingerprint;
 pub mod future_incompat;
+#[cfg(test)]
+mod inspection;
 pub(crate) mod job_queue;
 pub(crate) mod layout;
 mod links;
