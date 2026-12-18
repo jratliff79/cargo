@@ -2,6 +2,7 @@
 //! protected. A failed check retains the original command and mutation.
 
 use cargo_util::collections::HashMap;
+use cargo_util::paths;
 use tracing::debug;
 
 use super::publication::{Evidence, Marker, Observation};
@@ -20,7 +21,20 @@ use crate::util::flock::UnitAccess;
 #[derive(Default)]
 pub(in crate::compiler) struct Reuse {
     pending: HashMap<UnitIndex, Plan>,
-    finished: HashMap<UnitIndex, FsStatus>,
+    finished: HashMap<UnitIndex, FinishedInput>,
+}
+
+enum FinishedInput {
+    Local(FsStatus),
+    Reused(FsStatus),
+}
+
+impl FinishedInput {
+    fn status(&self) -> &FsStatus {
+        match self {
+            Self::Local(status) | Self::Reused(status) => status,
+        }
+    }
 }
 
 struct Candidate {
@@ -83,30 +97,40 @@ impl Reuse {
         candidate
     }
 
-    /// Propagate changes to consumers before admitting another job.
-    pub(in crate::compiler) fn complete(runner: &mut BuildRunner<'_, '_>, unit: &Unit) {
+    /// Sample pending consumers while the new input is still exclusive.
+    /// Even a future-dated consumer visible now predates the replacement.
+    /// A busy consumer needs strict ordering and an actual handoff.
+    pub(in crate::compiler) fn complete(
+        runner: &mut BuildRunner<'_, '_>,
+        unit: &Unit,
+        units: &HashMap<UnitIndex, Unit>,
+    ) -> CargoResult<()> {
         if runner.reuse.pending.is_empty() {
-            return;
+            return Ok(());
         }
         let index = runner.bcx.unit_to_index[unit];
         let Some(plan) = runner.reuse.pending.remove(&index) else {
-            return;
+            return Ok(());
         };
         if runner.locks.consumers(index).is_empty() || !runner.locks.holds_guard(index) {
-            return;
+            return Ok(());
         }
         let fingerprint = &runner.fingerprints[unit];
         // An override supplies only configuration, which is already part
         // of the hash. No new file or invocation time can invalidate a
         // consumer that still matches that configuration.
         if unit.mode.is_run_custom_build() && fingerprint.outputs.is_empty() {
-            runner
-                .reuse
-                .finished
-                .insert(index, FsStatus::UpToDate { mtime: None });
-            return;
+            runner.reuse.finished.insert(
+                index,
+                FinishedInput::Reused(FsStatus::UpToDate { mtime: None }),
+            );
+            return Ok(());
         }
-        let Plan::Accepted(candidate) = plan else {
+        let start = if let Plan::Accepted(candidate) = &plan {
+            candidate.marker.start
+        } else if runner.locks.can_share(index) {
+            paths::mtime(&runner.files().timestamp_file(unit)).ok()
+        } else {
             // No peer can have used a result that has never left our
             // exclusive control. Skip both sampling and revalidation.
             for consumer in runner.locks.consumers(index) {
@@ -114,9 +138,8 @@ impl Reuse {
                     *plan = Plan::Command;
                 }
             }
-            return;
+            return Ok(());
         };
-        let start = candidate.marker.start;
         let status = if fingerprint.outputs.is_empty() {
             FsStatus::UpToDate { mtime: None }
         } else if start.is_some() {
@@ -124,14 +147,48 @@ impl Reuse {
         } else {
             FsStatus::Stale
         };
-        runner.reuse.finished.insert(index, status);
-        if let Change::PossibleReplacement = candidate.change {
-            for consumer in runner.locks.consumers(index) {
-                if let Some(Plan::Candidate(evidence)) = runner.reuse.pending.get_mut(consumer) {
-                    evidence.replaced(start);
+        let local = match plan {
+            Plan::Accepted(candidate) => {
+                runner
+                    .reuse
+                    .finished
+                    .insert(index, FinishedInput::Reused(status));
+                if let Change::Unchanged = candidate.change {
+                    return Ok(());
                 }
+                false
+            }
+            Plan::Command | Plan::Candidate(_) => {
+                runner
+                    .reuse
+                    .finished
+                    .insert(index, FinishedInput::Local(status));
+                true
+            }
+        };
+        for consumer in runner.locks.consumers(index).to_vec() {
+            if !matches!(
+                runner.reuse.pending.get(&consumer),
+                Some(Plan::Candidate(_))
+            ) {
+                continue;
+            }
+            let observation = if local
+                && let SharedProbe::Ready(reader) = runner.locks.borrow_reader(consumer)?
+            {
+                let read = UnitRead::require(runner, &units[&consumer]);
+                let observation = Observation::read(&read);
+                runner.locks.return_reader(consumer, reader);
+                observation
+            } else {
+                Observation::Unavailable
+            };
+            if let Some(Plan::Candidate(evidence)) = runner.reuse.pending.get_mut(&consumer) {
+                evidence.replaced(start);
+                evidence.observed(observation);
             }
         }
+        Ok(())
     }
 
     fn input_access(&self, locks: &UnitLocks, fingerprint: &Fingerprint) -> InputAccess {
@@ -141,6 +198,13 @@ impl Reuse {
             // Preserve pipelining. An unfinished producer cannot validate
             // an old result, but its metadata may already allow a command.
             if self.pending.contains_key(&input) {
+                return InputAccess::Unavailable;
+            }
+            // A sibling may still need this writer, or the conversion
+            // may have retained it. No peer has seen our output yet.
+            if matches!(self.finished.get(&input), Some(FinishedInput::Local(_)))
+                && !locks.is_shared(input)
+            {
                 return InputAccess::Unavailable;
             }
             match locks.input_access(fingerprint.index, input) {
@@ -315,7 +379,11 @@ impl Reuse {
         // Never consult the planning caches after dropping their guards.
         let status = fingerprint.evaluate_filesystem(
             local,
-            |dep| self.finished.get(&dep.index).unwrap_or(&dep.fs_status),
+            |dep| {
+                self.finished
+                    .get(&dep.index)
+                    .map_or(&dep.fs_status, FinishedInput::status)
+            },
             &mut HashMap::default(),
             &mut HashMap::default(),
             &unit.pkg,

@@ -415,7 +415,8 @@ fn intervening_publication(kind: DependencyKind) {
     winner.controls.resume("p");
     winner.wait_success();
 
-    // The other writer invalidates what was published in the meantime.
+    // The waiter may have retried with directory exclusion while the
+    // winner was running. Either way it must invalidate the new files.
     loser.wait_entered("d");
     d.assert_invalid();
     assert!(!exists(&d.message_cache()));

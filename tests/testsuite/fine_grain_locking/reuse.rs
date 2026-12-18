@@ -240,12 +240,18 @@ fn first_eligible_follower_replays_both_jobs() {
         CargoProcess::spawn(command, &controls)
     };
     // Make the follower see the input writer and the old parent.
-    let mut producer = spawn("d,p");
-    producer.wait_entered("d");
-    let mut follower = spawn("p");
-    follower.wait_for_stderr("waiting for unit lock");
-    producer.controls.resume("d");
-    producer.wait_entered("p");
+    // Either build may acquire the parent first after the input is ready.
+    let mut a = spawn("d,p");
+    a.wait_entered("d");
+    let mut b = spawn("p");
+    b.wait_for_stderr("waiting for unit lock");
+    a.controls.resume("d");
+    let ca = a.controls.clone();
+    a.wait_until("one process to start the parent", || {
+        b.assert_running();
+        ca.entered("p") || b.controls.entered("p")
+    });
+    let [producer, follower] = if ca.entered("p") { [a, b] } else { [b, a] };
     let started = |unit: &UnitFiles| fs::metadata(unit.timestamp()).unwrap().modified().unwrap();
     if started(&parent) <= started(&input) {
         // Ensure the strict-order premise on coarse filesystems.
@@ -303,7 +309,7 @@ fn follower_arriving_during_parent_compilation() {
     command.env("WRAPPER_PAUSE", "p");
     let mut first = CargoProcess::spawn(command, &producer);
     first.wait_entered("p");
-    assert!(Probe::Shared.try_lock(&input.lock()).is_none());
+    let readable = Probe::Shared.try_lock(&input.lock()).is_some();
 
     let follower = WrapperControls::new();
     let mut second = CargoProcess::spawn(check(&follower), &follower);
@@ -314,7 +320,11 @@ fn follower_arriving_during_parent_compilation() {
     assert!(exit.status.success(), "{}", exit.stderr);
     assert!(!exit.stderr.contains("Retrying"), "{}", exit.stderr);
     assert_eq!(producer.invocations(), ["d", "p"]);
-    assert_eq!(follower.invocations(), ["p"], "{}", exit.stderr);
+    if readable {
+        assert!(follower.invocations().is_empty(), "{}", exit.stderr);
+    } else {
+        assert_eq!(follower.invocations(), ["p"], "{}", exit.stderr);
+    }
 }
 
 #[cargo_test]
@@ -392,7 +402,7 @@ fn busy_parent_requires_access_to_a_local_input() {
     controls.resume("d");
     build.wait_for_stderr("waiting for unit lock");
     input.assert_published();
-    assert!(Probe::Shared.try_lock(&input.lock()).is_none());
+    let shared = Probe::Shared.try_lock(&input.lock()).is_some();
     let start = fs::metadata(input.timestamp()).unwrap().modified().unwrap();
     fs::set_times(
         parent.timestamp(),
@@ -406,7 +416,11 @@ fn busy_parent_requires_access_to_a_local_input() {
     assert!(!exit.stderr.contains("Retrying"), "{}", exit.stderr);
     let mut commands = controls.invocations();
     commands.sort();
-    assert_eq!(commands, ["d", "other", "p"]);
+    if shared {
+        assert_eq!(commands, ["d", "other"]);
+    } else {
+        assert_eq!(commands, ["d", "other", "p"]);
+    }
 }
 
 #[cargo_test(nightly, reason = "rustdoc JSON output is unstable")]

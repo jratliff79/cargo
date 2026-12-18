@@ -85,7 +85,7 @@ use self::output_sbom::build_sbom;
 use self::trim_paths::trim_paths_args;
 use self::trim_paths::trim_paths_args_rustdoc;
 use self::unit_graph::UnitDep;
-use crate::compiler::fingerprint::{PreparedUnit, RebuildPolicy, UnitPreparation};
+use crate::compiler::fingerprint::{BuildWork, PreparedUnit, RebuildPolicy, UnitPreparation};
 use crate::compiler::future_incompat::FutureIncompatReport;
 use crate::compiler::timings::SectionTiming;
 use crate::context::FingerprintMethod;
@@ -346,7 +346,13 @@ fn plan<'gctx>(
                         } else {
                             rustc(build_runner, &unit, exec, output_options)?
                         };
-                        dirty.into_job(work.then(link_targets(build_runner, &unit, false)?))
+                        Job::build(
+                            dirty,
+                            BuildWork {
+                                command: work,
+                                link_targets: Some(link_targets(build_runner, &unit, false)?),
+                            },
+                        )
                     }
                 }
             }

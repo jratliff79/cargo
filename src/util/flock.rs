@@ -495,17 +495,70 @@ pub(crate) enum UnitAccess {
 pub(crate) struct UnitGuard {
     file: File,
     access: UnitAccess,
+    // The mount and implementation stay pinned by this open file.
+    downgrade: std::sync::OnceLock<bool>,
 }
 
 impl UnitGuard {
     pub(crate) fn access(&self) -> UnitAccess {
         self.access
     }
+
+    pub(crate) fn can_downgrade(&self) -> bool {
+        self.access == UnitAccess::Write
+            && *self
+                .downgrade
+                .get_or_init(|| supports_downgrade(&self.file))
+    }
+
+    fn downgrade_with(
+        mut self,
+        convert: impl FnOnce(&File) -> Result<(), TryLockError>,
+    ) -> io::Result<Self> {
+        match convert(&self.file) {
+            Ok(()) => self.access = UnitAccess::Read,
+            // No other writer can conflict with an exclusive holder.
+            // Contention would mean that protection was interrupted.
+            Err(TryLockError::WouldBlock) => return Err(io::ErrorKind::WouldBlock.into()),
+            // The reviewed implementations allocate replacement state
+            // before changing the lock. A failed request retains the writer.
+            Err(TryLockError::Error(err)) => tracing::trace!(?err, "retaining unit writer"),
+        }
+        Ok(self)
+    }
+
+    fn new(file: File, access: UnitAccess) -> Self {
+        Self {
+            file,
+            access,
+            downgrade: Default::default(),
+        }
+    }
+
+    /// Downgrade only when the conversion keeps competing writers excluded.
+    /// Otherwise retain the writer. The returned guard records the actual access.
+    pub(crate) fn try_downgrade(self) -> io::Result<Self> {
+        #[expect(clippy::disallowed_methods, reason = "subprocess tests only")]
+        if cfg!(debug_assertions)
+            && std::env::var_os("__CARGO_TEST_UNIT_LOCK_DOWNGRADE_CONFLICT").is_some()
+        {
+            return self.downgrade_with(|_| Err(TryLockError::WouldBlock));
+        }
+        if self.can_downgrade() {
+            self.downgrade_with(|file| try_unit_lock(file, UnitAccess::Read))
+        } else {
+            Ok(self)
+        }
+    }
 }
 
 impl Drop for UnitGuard {
     fn drop(&mut self) {
-        if let Err(e) = unlock(&self.file) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let result = unit_flock(&self.file, libc::LOCK_UN);
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        let result = unlock(&self.file);
+        if let Err(e) = result {
             tracing::warn!("failed to release unit lock: {e:?}");
         }
     }
@@ -557,23 +610,18 @@ pub(crate) fn probe_unit(path: &Path, access: UnitAccess) -> CargoResult<UnitPro
         Err(err) => return Err(err),
     };
     let mount = LockMount::for_path(path);
-    let attempt = try_acquire_on_mount(path, mount, &|| match access {
-        UnitAccess::Read => imp::try_lock_shared(&file),
-        UnitAccess::Write => imp::try_lock_exclusive(&file),
-    })?;
+    let attempt = try_acquire_on_mount(path, mount, &|| try_unit_lock(&file, access))?;
     Ok(match attempt {
         LockAttempt::Acquired => UnitProbe::Acquired {
-            guard: UnitGuard { file, access },
+            guard: UnitGuard::new(file, access),
         },
         LockAttempt::Skipped { .. } => UnitProbe::Skipped,
         LockAttempt::WouldBlock => {
             let blocker = if access == UnitAccess::Write {
-                match try_acquire_on_mount(path, mount, &|| imp::try_lock_shared(&file))? {
+                match try_acquire_on_mount(path, mount, &|| try_unit_lock(&file, UnitAccess::Read))?
+                {
                     LockAttempt::Acquired => {
-                        drop(UnitGuard {
-                            file,
-                            access: UnitAccess::Read,
-                        });
+                        drop(UnitGuard::new(file, UnitAccess::Read));
                         UnitAccess::Read
                     }
                     LockAttempt::Skipped { .. } => return Ok(UnitProbe::Skipped),
@@ -601,6 +649,116 @@ fn process_exhausted(err: &anyhow::Error) -> bool {
         let _ = error;
         false
     }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn flock_filesystem(file: &File) -> Option<u32> {
+    use std::mem::MaybeUninit;
+    use std::os::fd::AsRawFd;
+
+    // A filesystem's regular file operations need not apply to special
+    // files opened through the same mount.
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut stat = MaybeUninit::uninit();
+    // SAFETY: the descriptor stays open and fstatfs64 initializes stat on success.
+    unsafe {
+        if libc::fstatfs64(file.as_raw_fd(), stat.as_mut_ptr()) != 0 {
+            return None;
+        }
+        Some(stat.assume_init().f_type as u32)
+    }
+}
+
+/// The generic Linux flock implementation replaces the lock under
+/// flc_lock. A filesystem can override it, so check the open descriptor
+/// and limit conversion to the implementations we know.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn supports_downgrade(file: &File) -> bool {
+    use std::ffi::CStr;
+    use std::mem::MaybeUninit;
+    use std::sync::LazyLock;
+
+    static SUPPORTED: LazyLock<bool> = LazyLock::new(|| {
+        let mut name = MaybeUninit::uninit();
+        // SAFETY: uname initializes the structure, including a NUL-terminated
+        // release string, on success.
+        unsafe {
+            if libc::uname(name.as_mut_ptr()) != 0 {
+                return false;
+            }
+            let name = name.assume_init();
+            CStr::from_ptr(name.release.as_ptr())
+                .to_str()
+                .is_ok_and(supports_flock_release)
+        }
+    });
+    *SUPPORTED && flock_filesystem(file).is_some_and(supports_flock_filesystem)
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn supports_downgrade(_file: &File) -> bool {
+    false
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn supports_flock_filesystem(kind: u32) -> bool {
+    // ext2, ext3 and ext4 use the same magic number.
+    const XFS_SUPER_MAGIC: u32 = 0x58465342;
+    [
+        libc::EXT4_SUPER_MAGIC as u32,
+        libc::BTRFS_SUPER_MAGIC as u32,
+        libc::TMPFS_MAGIC as u32,
+        XFS_SUPER_MAGIC,
+    ]
+    .contains(&kind)
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn supports_flock_release(release: &str) -> bool {
+    // Prerelease kernels can predate the reviewed version. Packaging can
+    // include the candidate number in a longer component (e.g. 060800rc4).
+    let version = match release.split_once(['-', '+']) {
+        Some((version, suffix)) => {
+            let suffix = suffix.to_ascii_lowercase();
+            if !suffix.starts_with(|c: char| c.is_ascii_alphanumeric())
+                || !suffix
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-._+".contains(&c))
+                || suffix.split(['-', '.', '_', '+']).any(|part| {
+                    // A development kernel can still identify itself by
+                    // the last release during the next merge window.
+                    part.starts_with("rc")
+                        || part.starts_with("next")
+                        || part.strip_prefix('g').is_some_and(|hash| {
+                            !hash.is_empty() && hash.bytes().all(|c| c.is_ascii_hexdigit())
+                        })
+                })
+                || suffix.as_bytes().windows(4).any(|s| {
+                    s[0].is_ascii_digit() && s[1..].starts_with(b"rc") && s[3].is_ascii_digit()
+                })
+            {
+                return false;
+            }
+            version
+        }
+        None => release,
+    };
+    let component = |s: &str| {
+        if s.len() > 1 && s.starts_with('0') || !s.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u32>().ok()
+    };
+    let mut parts = version.splitn(3, '.');
+    let major = parts.next().and_then(component);
+    let minor = parts.next().and_then(component);
+    parts.next().and_then(component).is_some()
+        && matches!(
+            (major, minor),
+            (Some(5), Some(10..=19)) | (Some(6), Some(0..=19)) | (Some(7), Some(0..=3))
+        )
 }
 
 fn try_acquire(
@@ -649,6 +807,29 @@ fn try_acquire_on_mount(
         }
 
         Err(TryLockError::WouldBlock) => Ok(LockAttempt::WouldBlock),
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn try_unit_lock(file: &File, access: UnitAccess) -> Result<(), TryLockError> {
+    let operation = match access {
+        UnitAccess::Read => libc::LOCK_SH,
+        UnitAccess::Write => libc::LOCK_EX,
+    };
+    unit_flock(file, operation | libc::LOCK_NB).map_err(|err| {
+        if err.kind() == io::ErrorKind::WouldBlock {
+            TryLockError::WouldBlock
+        } else {
+            TryLockError::Error(err)
+        }
+    })
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn try_unit_lock(file: &File, access: UnitAccess) -> Result<(), TryLockError> {
+    match access {
+        UnitAccess::Read => try_lock_shared(file),
+        UnitAccess::Write => try_lock_exclusive(file),
     }
 }
 
@@ -737,6 +918,20 @@ fn error_unsupported(err: &std::io::Error) -> bool {
     match err.raw_os_error() {
         Some(code) if code == ERROR_INVALID_FUNCTION as i32 => true,
         _ => err.kind() == std::io::ErrorKind::Unsupported,
+    }
+}
+
+// Keep acquisition, conversion and release on the same primitive. The
+// standard library does not specify locking an already locked descriptor.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn unit_flock(file: &File, operation: libc::c_int) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: file keeps the descriptor open for the duration of the call.
+    if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -1085,6 +1280,41 @@ mod tests {
         file.metadata().unwrap();
     }
 
+    #[test]
+    fn downgrade_cannot_retain_a_contended_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        if !test_support::locking_supported(dir.path()) {
+            return;
+        }
+        let path = dir.path().join("lock");
+        let writer = || {
+            let UnitProbe::Acquired { guard } = probe_unit(&path, UnitAccess::Write).unwrap()
+            else {
+                panic!("expected exclusive unit access");
+            };
+            guard
+        };
+        let guard = writer()
+            .downgrade_with(|_| Err(TryLockError::Error(io::ErrorKind::Unsupported.into())))
+            .unwrap();
+        assert_eq!(guard.access(), UnitAccess::Write);
+        let error = guard
+            .downgrade_with(|_| Err(TryLockError::WouldBlock))
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        drop(writer());
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn downgrade_requires_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = tempfile::tempfile_in(dir.path()).unwrap();
+        assert!(flock_filesystem(&file).is_some());
+        assert!(flock_filesystem(&File::open(dir.path()).unwrap()).is_none());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn dropping_skipped_file_does_not_unlock() {
@@ -1113,6 +1343,73 @@ mod tests {
             assert!(dir.try_open_ro_shared_create("lock").unwrap().is_some());
         }
     }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn flock_filesystem_allowlist() {
+        let supported = supports_flock_filesystem;
+        for kind in [0xef53, 0x9123683e, 0x01021994, 0x58465342] {
+            assert!(supported(kind), "{kind:#x}");
+        }
+        for kind in [
+            0,
+            libc::NFS_SUPER_MAGIC as u32,
+            libc::FUSE_SUPER_MAGIC as u32,
+            libc::OVERLAYFS_SUPER_MAGIC as u32,
+        ] {
+            assert!(!supported(kind), "{kind:#x}");
+        }
+        assert!(!supported(0x2fc12fc1));
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn flock_release_ranges() {
+        for release in [
+            "5.10.0",
+            "5.14.0-427.13.1.el9_4.x86_64",
+            "5.19.17",
+            "6.0.0",
+            "6.8.0-45-generic",
+            "6.12.38+deb13-amd64",
+            "6.12.38+deb13-sparc64",
+            "6.18.42-local",
+            "7.3.7",
+        ] {
+            assert!(supports_flock_release(release), "{release}");
+        }
+        for release in [
+            "",
+            "5.9.0",
+            "5.20.1",
+            "6.10",
+            "6..2",
+            "7.3.",
+            "7.3.0-rc1",
+            "7.3.0-00123-gabcdef0",
+            "6.18.0-0.rc2.1",
+            "6.8.0-060800rc4-generic",
+            "6.12.0-RC3",
+            "6.12.38+rc3",
+            "6.12.38+",
+            "6.17.0-next-20250714",
+            "6.12.0-linux-next",
+            "6.12.1- ",
+            "6.12.1-",
+            "6.12.1--",
+            "6.6.87.2-microsoft-standard-WSL2",
+            "6.12.4294967296",
+            "06.12.1",
+            "6.012.1",
+            "+6.12.1",
+            "7.3.1x",
+            "7.4.0",
+            "8.0.0",
+        ] {
+            assert!(!supports_flock_release(release), "{release}");
+        }
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     fn lock_errors_keep_process_exhaustion_distinct() {
@@ -1146,5 +1443,40 @@ mod tests {
         assert!(!process_exhausted(
             &io::Error::from_raw_os_error(libc::ENFILE).into()
         ));
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn unit_writer_downgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        if !test_support::locking_supported(dir.path()) {
+            return;
+        }
+        let path = dir.path().join("unit");
+        let UnitProbe::Acquired { guard } = probe_unit(&path, UnitAccess::Write).unwrap() else {
+            panic!("expected exclusive unit access");
+        };
+        let reader = File::open(&path).unwrap();
+        let writer = File::options().read(true).write(true).open(&path).unwrap();
+        let blocked = |result| assert!(matches!(result, Err(TryLockError::WouldBlock)));
+        blocked(imp::try_lock_shared(&reader));
+        blocked(imp::try_lock_exclusive(&writer));
+
+        let guard = guard.try_downgrade().unwrap();
+        let access = guard.access();
+        assert_eq!(access == UnitAccess::Read, supports_downgrade(&guard.file));
+        match access {
+            UnitAccess::Read => {
+                imp::try_lock_shared(&reader).unwrap();
+                imp::unlock(&reader).unwrap();
+            }
+            UnitAccess::Write => {
+                eprintln!("unit lock downgrade unavailable here, testing retained writer");
+                blocked(imp::try_lock_shared(&reader));
+            }
+        }
+        blocked(imp::try_lock_exclusive(&writer));
+        drop(guard);
+        imp::try_lock_exclusive(&writer).unwrap();
     }
 }

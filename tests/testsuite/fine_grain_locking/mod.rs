@@ -22,6 +22,8 @@ mod layout;
 mod planning;
 mod recovery;
 mod reuse;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod sharing;
 mod storage;
 mod write;
 
@@ -576,6 +578,13 @@ fn build_recording_wrapper() -> PathBuf {
                         .map(|w| w[1].to_str().unwrap().to_string())
                         // Skip the probe for target information.
                         .filter(|name| name != "___");
+                    let run = || std::process::Command::new(&args[0])
+                        .args(&args[1..])
+                        .status()
+                        .unwrap();
+                    let compiled = std::env::var("WRAPPER_PAUSE_AFTER")
+                        .is_ok_and(|name| crate_name.as_ref() == Some(&name))
+                        .then(run);
                     let fail_after = std::env::var("WRAPPER_FAIL_AFTER")
                         .is_ok_and(|name| crate_name.as_ref() == Some(&name));
                     if let (Some(name), Some(dir)) = (crate_name, std::env::var_os("WRAPPER_DIR")) {
@@ -610,10 +619,7 @@ fn build_recording_wrapper() -> PathBuf {
                             std::process::exit(1);
                         }
                     }
-                    let status = std::process::Command::new(&args[0])
-                        .args(&args[1..])
-                        .status()
-                        .unwrap();
+                    let status = compiled.unwrap_or_else(run);
                     if fail_after && status.success() {
                         eprintln!("wrapper failed after compilation");
                         std::process::exit(1);
@@ -804,6 +810,7 @@ fn read_optional(path: &Path) -> Option<Vec<u8>> {
 ///   `WRAPPER_DIR/<crate>.abort` or `WRAPPER_DIR/cancel` appears instead, or
 ///   it waits too long, it creates `WRAPPER_DIR/<crate>.stopped` and fails
 ///   without running rustc.
+/// * `WRAPPER_PAUSE_AFTER` delays a selected pause until rustc has finished.
 /// * For the crate named by `WRAPPER_FAIL`, it fails before running rustc.
 ///   `WRAPPER_FAIL_AFTER` instead fails after forwarding the compiler output.
 fn recording_wrapper() -> PathBuf {

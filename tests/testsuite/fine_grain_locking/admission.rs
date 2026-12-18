@@ -116,6 +116,7 @@ fn failed_unit_after_rmeta_lock_while_peer_runs() {
         .next()
         .unwrap()
         .unwrap();
+    assert!(Probe::Shared.try_lock(&lock).is_none());
     assert!(Probe::Exclusive.try_lock(&lock).is_none());
     build.assert_running();
     controls.resume("slow");

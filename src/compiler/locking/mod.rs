@@ -7,9 +7,9 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use anyhow::{bail, ensure};
+use anyhow::{Context as _, bail, ensure};
 use cargo_util::collections::{HashMap, HashSet};
 
 use super::UnitIndex;
@@ -49,10 +49,47 @@ pub(crate) struct Recovery {
     pub(super) unresolved: HashSet<UnitIndex>,
 }
 
+/// A worker may have started on early metadata when an input is shared.
+/// Order its last input read against the conversion, so even a worker
+/// finishing during a failed conversion cannot publish a successful result.
+#[derive(Debug, Default)]
+pub(super) struct Attempt {
+    protection: Mutex<InputProtection>,
+}
+
+#[derive(Debug, Default)]
+enum InputProtection {
+    #[default]
+    Held,
+    Lost,
+}
+
+impl Attempt {
+    pub(super) fn check_inputs(&self) -> CargoResult<()> {
+        ensure!(
+            matches!(*self.protection.lock().unwrap(), InputProtection::Held),
+            "cannot publish outputs after losing a unit lock"
+        );
+        Ok(())
+    }
+
+    fn share(
+        &self,
+        guard: UnitGuard,
+        convert: impl FnOnce(UnitGuard) -> std::io::Result<UnitGuard>,
+    ) -> std::io::Result<UnitGuard> {
+        let mut protection = self.protection.lock().unwrap();
+        if let InputProtection::Lost = *protection {
+            return Ok(guard);
+        }
+        convert(guard).inspect_err(|_| *protection = InputProtection::Lost)
+    }
+}
+
 /// A plan identifies a job, but conveys no permission to write. The allocation
 /// remains live while any job can still refer to this attempt.
 pub(super) struct Identity {
-    attempt: Arc<()>,
+    attempt: Arc<Attempt>,
     unit: UnitIndex,
     key: LockKey,
 }
@@ -60,14 +97,14 @@ pub(super) struct Identity {
 pub(super) struct WriteReservation(Identity);
 
 impl WriteReservation {
-    pub(super) fn check(self, expected: Identity) -> CargoResult<()> {
+    pub(super) fn check(self, expected: Identity) -> CargoResult<Arc<Attempt>> {
         ensure!(
             Arc::ptr_eq(&self.0.attempt, &expected.attempt)
                 && self.0.unit == expected.unit
                 && self.0.key == expected.key,
             "unit write reservation does not match the pending job"
         );
-        Ok(())
+        Ok(self.0.attempt)
     }
 }
 
@@ -137,6 +174,7 @@ struct Group {
     protection: Protection,
     owner: Option<Owner>,
     exposed: bool,
+    remaining: usize,
 }
 
 /// Several jobs may replace the same local output reference even under
@@ -231,7 +269,7 @@ enum DeferredInspection {
 
 #[derive(Default)]
 pub(super) struct UnitLocks {
-    attempt: Option<Arc<()>>,
+    attempt: Option<Arc<Attempt>>,
     keys: Option<UnitKeys>,
     groups: Vec<Group>,
     outputs: Outputs,
@@ -328,10 +366,9 @@ impl UnitLocks {
             return Ok(SharedProbe::Local(owner.id));
         }
         match group.protection {
-            Protection::Held { ref guard } => match guard.access() {
-                UnitAccess::Write => Ok(SharedProbe::Ready(Reader::Retained)),
-                UnitAccess::Read => unreachable!("provisional unit retained a reader"),
-            },
+            // Either a retained writer or an already shared guard protects
+            // the observation. Returning the loan leaves that guard intact.
+            Protection::Held { .. } => Ok(SharedProbe::Ready(Reader::Retained)),
             Protection::Unsupported => Ok(SharedProbe::Unavailable),
             Protection::Idle | Protection::Busy => {
                 match probe_unit(keys.path(key), UnitAccess::Read)? {
@@ -360,6 +397,15 @@ impl UnitLocks {
     pub(super) fn can_keep_skipped_input(&self, unit: UnitIndex, provisional: &[bool]) -> bool {
         self.keys.as_ref().is_none_or(|keys| {
             self.is_readable(unit) && (!provisional[keys.key(unit).0] || !self.holds_guard(unit))
+        })
+    }
+
+    pub(super) fn can_share(&self, unit: UnitIndex) -> bool {
+        self.keys.as_ref().is_some_and(|keys| {
+            matches!(
+                &self.groups[keys.key(unit).0].protection,
+                Protection::Held { guard } if guard.can_downgrade()
+            )
         })
     }
 
@@ -457,10 +503,11 @@ impl UnitLocks {
                 protection,
                 owner: None,
                 exposed: false,
+                remaining: keys.members(key).len(),
             });
         }
         self.worker_limit = budget.slots().map(worker_capacity);
-        self.attempt = Some(Arc::new(()));
+        self.attempt = Some(Arc::default());
         self.keys = Some(keys);
         Ok(None)
     }
@@ -480,6 +527,12 @@ impl UnitLocks {
             let group = &self.groups[keys.key(unit).0];
             !matches!(group.protection, Protection::Busy | Protection::Idle)
                 && group.owner.is_none_or(|owner| owner.unit == unit)
+        })
+    }
+
+    pub(super) fn is_shared(&self, unit: UnitIndex) -> bool {
+        self.keys.as_ref().is_some_and(|keys| {
+            self.groups[keys.key(unit).0].protection.access() == Some(UnitAccess::Read)
         })
     }
 
@@ -602,6 +655,51 @@ impl UnitLocks {
         }
         if let Some(hash) = self.outputs.settle(unit, id, result)? {
             manifest.insert(hash);
+        }
+        Ok(())
+    }
+
+    /// Called after a successful publication and any dependent observations.
+    /// The last sibling can share the key, even if early consumers are running.
+    pub(super) fn share_completed(&mut self, unit: UnitIndex) -> CargoResult<()> {
+        self.share_completed_with(unit, UnitGuard::try_downgrade)
+    }
+
+    fn share_completed_with(
+        &mut self,
+        unit: UnitIndex,
+        share: impl FnOnce(UnitGuard) -> std::io::Result<UnitGuard>,
+    ) -> CargoResult<()> {
+        let Some(keys) = &self.keys else {
+            return Ok(());
+        };
+        let key = keys.key(unit);
+        let group = &mut self.groups[key.0];
+        group.remaining -= 1;
+        if group.remaining == 0 {
+            group.protection = match std::mem::replace(&mut group.protection, Protection::Idle) {
+                Protection::Held { guard } if guard.access() == UnitAccess::Write => {
+                    self.retained_writers -= 1;
+                    let guard = self
+                        .attempt
+                        .as_ref()
+                        .unwrap()
+                        .share(guard, share)
+                        .with_context(|| {
+                            format!(
+                                "lost exclusive access while sharing unit lock `{}`",
+                                keys.path(key).display()
+                            )
+                        })?;
+                    let access = guard.access();
+                    if access == UnitAccess::Write {
+                        self.retained_writers += 1;
+                    }
+                    tracing::trace!(?access, "completed unit lock {}", keys.path(key).display());
+                    Protection::Held { guard }
+                }
+                previous => previous,
+            };
         }
         Ok(())
     }

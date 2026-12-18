@@ -20,11 +20,11 @@ use super::UnitPreparation;
 use super::storage::{UnitStorageMutation, UnitStoragePublisher};
 #[cfg(test)]
 use super::test_support::{TestUnit, TestUnitOutputs};
-#[cfg(test)]
-use crate::compiler::UnitIndex;
 use crate::compiler::job_queue::JobState;
-use crate::compiler::locking::{Identity, WriteReservation};
-use crate::compiler::{BuildRunner, Job, Unit, Work, remove_stale_file};
+use crate::compiler::locking::{Attempt, Identity, WriteReservation};
+use crate::compiler::{BuildRunner, Unit, Work, remove_stale_file};
+#[cfg(test)]
+use crate::compiler::{Job, UnitIndex};
 use crate::util::errors::CargoResult;
 
 /// A unit that needs rebuilding and the state required to replace its files.
@@ -52,15 +52,11 @@ impl DirtyUnit {
         match (self.phase, reservation) {
             (WritePhase::Invalidated { unit }, None) => Ok(unit),
             (WritePhase::AwaitingLock { identity, mutation }, Some(reservation)) => {
-                reservation.check(identity)?;
-                UnitWriteClaim { mutation }.invalidate()
+                let attempt = reservation.check(identity)?;
+                UnitWriteClaim { mutation }.invalidate(Some(attempt))
             }
             _ => anyhow::bail!("missing or unexpected unit write reservation"),
         }
-    }
-
-    pub(in crate::compiler) fn into_job(self, body: Work) -> Job {
-        Job::build(self, BuildWork(body))
     }
 
     /// Prepares to replace the unit's files, invalidating the fingerprint
@@ -108,7 +104,7 @@ impl UnitMutation {
     fn prepare(self, identity: Option<Identity>) -> CargoResult<WritePhase> {
         match identity {
             None => Ok(WritePhase::Invalidated {
-                unit: UnitWriteClaim { mutation: self }.invalidate()?,
+                unit: UnitWriteClaim { mutation: self }.invalidate(None)?,
             }),
             Some(identity) => Ok(WritePhase::AwaitingLock {
                 identity,
@@ -118,12 +114,20 @@ impl UnitMutation {
     }
 }
 
+/// Linking or announcing compiler outputs must wait until the command
+/// has finished reading its inputs under protection.
 #[must_use]
-pub(in crate::compiler) struct BuildWork(Work);
+pub(in crate::compiler) struct BuildWork {
+    pub(in crate::compiler) command: Work,
+    pub(in crate::compiler) link_targets: Option<Work>,
+}
 
 impl BuildWork {
-    fn execute(self, state: &JobState<'_, '_>) -> CargoResult<()> {
-        self.0.call(state)
+    pub(in crate::compiler) fn command_only(command: Work) -> Self {
+        Self {
+            command,
+            link_targets: None,
+        }
     }
 }
 
@@ -139,7 +143,7 @@ impl UnitWriteClaim {
     /// Invalidates the previous fingerprint of the unit.
     ///
     /// No file of the previous build is changed before this succeeds.
-    fn invalidate(self) -> CargoResult<InvalidatedUnit> {
+    fn invalidate(self, attempt: Option<Arc<Attempt>>) -> CargoResult<InvalidatedUnit> {
         let UnitMutation {
             fingerprint_publisher,
             output_mutation,
@@ -157,6 +161,7 @@ impl UnitWriteClaim {
             }
         }
         Ok(InvalidatedUnit {
+            attempt,
             fingerprint_publisher,
             output_mutation,
         })
@@ -167,6 +172,7 @@ impl UnitWriteClaim {
 /// may be replaced.
 #[must_use]
 pub(in crate::compiler) struct InvalidatedUnit {
+    attempt: Option<Arc<Attempt>>,
     fingerprint_publisher: UnitFingerprintPublisher,
     output_mutation: Option<UnitOutputMutation>,
 }
@@ -184,7 +190,13 @@ impl InvalidatedUnit {
             None => None,
         };
 
-        body.execute(state)?;
+        body.command.call(state)?;
+        if let Some(attempt) = self.attempt {
+            attempt.check_inputs()?;
+        }
+        if let Some(link_targets) = body.link_targets {
+            link_targets.call(state)?;
+        }
         let hash = match storage_publisher {
             Some(publisher) => publisher.store()?,
             None => None,
@@ -269,7 +281,7 @@ impl TestUnit {
             reason: DirtyReason::FreshBuild,
             phase: mutation.prepare(None)?,
         };
-        Ok(dirty.into_job(body))
+        Ok(Job::build(dirty, BuildWork::command_only(body)))
     }
 
     fn invalidate(&self, outputs: TestUnitOutputs) -> InvalidatedUnit {
@@ -470,7 +482,7 @@ mod tests {
 
         // Another build publishes between preparation and admission.
         fs::write(&unit.hash_path, "1234567890abcdef").unwrap();
-        let _ = UnitWriteClaim { mutation }.invalidate().unwrap();
+        let _ = UnitWriteClaim { mutation }.invalidate(None).unwrap();
         assert!(fs::read(&unit.hash_path).unwrap().is_empty());
     }
 

@@ -48,7 +48,7 @@ use super::{BuildRunner, Job, Unit, Work, fingerprint, get_dynamic_search_path};
 use crate::compiler::CompileMode;
 use crate::compiler::artifact;
 use crate::compiler::build_runner::UnitHash;
-use crate::compiler::fingerprint::{PreparedUnit, UnitPreparation};
+use crate::compiler::fingerprint::{BuildWork, PreparedUnit, UnitPreparation};
 use crate::compiler::inspection::UnitRead;
 use crate::compiler::job_queue::JobState;
 use crate::util::errors::CargoResult;
@@ -319,7 +319,9 @@ pub fn prepare(
             fresh.expect("cannot reuse an unobserved script"),
             None,
         )),
-        PreparedUnit::Dirty { unit: dirty } => Ok(dirty.into_job(build)),
+        PreparedUnit::Dirty { unit: dirty } => {
+            Ok(Job::build(dirty, BuildWork::command_only(build)))
+        }
     }
 }
 

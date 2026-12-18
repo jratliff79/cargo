@@ -341,6 +341,8 @@ enum QueueErrorKind {
     General,
     /// Report each individual job failure, including setup and admission.
     Job,
+    /// Even independent jobs may rely on an input that is no longer protected.
+    ProtectionLost,
 }
 
 impl<E> From<E> for ErrorToHandle
@@ -953,7 +955,17 @@ impl<'gctx> DrainState<'gctx> {
                             &mut self.object_storage_outputs,
                         )?;
                         if result.is_ok() {
-                            super::fingerprint::Reuse::complete(build_runner, &unit);
+                            super::fingerprint::Reuse::complete(
+                                build_runner,
+                                &unit,
+                                &self.index_to_unit,
+                            )?;
+                            build_runner.locks.share_completed(index).map_err(|error| {
+                                ErrorToHandle {
+                                    error,
+                                    kind: QueueErrorKind::ProtectionLost,
+                                }
+                            })?;
                         }
                         // An error could add an entry for a `Unit`
                         // with 0 warnings but having fixable
@@ -1059,6 +1071,7 @@ impl<'gctx> DrainState<'gctx> {
     ) -> DrainOutcome {
         trace!("queue: {:#?}", self.queue);
         let mut errors = ErrorsDuringDrain { count: 0 };
+        let mut keep_going = build_runner.bcx.build_config.keep_going;
         let mut retry = None;
         let mut events = Vec::new();
         let mut progress_started = false;
@@ -1069,12 +1082,14 @@ impl<'gctx> DrainState<'gctx> {
             events.extend(self.messages.try_pop_all());
             for event in events.drain(..) {
                 if let Err(err) = self.handle_event(build_runner, event) {
+                    if err.kind == QueueErrorKind::ProtectionLost {
+                        keep_going = false;
+                    }
                     self.handle_error(&mut build_runner.bcx.gctx.shell(), &mut errors, err);
                 }
             }
 
-            let running =
-                retry.is_none() && (errors.count == 0 || build_runner.bcx.build_config.keep_going);
+            let running = retry.is_none() && (errors.count == 0 || keep_going);
             if running {
                 match self.dispatch(build_runner, helper, scope) {
                     Ok(reason) => retry = reason,

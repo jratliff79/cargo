@@ -176,6 +176,94 @@ fn failed_writer_releases_only_before_exposure() {
 }
 
 #[test]
+fn failed_conversion_leaves_no_claim_of_protection() {
+    let dir = tempfile::tempdir().unwrap();
+    if !crate::util::flock::test_support::locking_supported(dir.path()) {
+        return;
+    }
+    let path = dir.path().join("lock");
+    let keys = UnitKeys::from_paths(std::iter::once(path.clone()));
+    let mut locks = UnitLocks::default();
+    assert!(
+        locks
+            .inspect(keys, GuardBudget::Unlimited)
+            .unwrap()
+            .is_none()
+    );
+    locks.release(LockKey(0));
+    let id = JobId(0);
+    admit(&mut locks, FIRST, id).unwrap();
+    locks
+        .settle(FIRST, id, &mut Ok(None), &mut BTreeSet::new())
+        .unwrap();
+    let err = locks
+        .share_completed_with(FIRST, |_| Err(std::io::ErrorKind::WouldBlock.into()))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains(&path.display().to_string()),
+        "{err:#}"
+    );
+    assert!(!locks.holds_writer());
+    assert!(!locks.is_readable(FIRST));
+
+    assert!(matches!(
+        probe_unit(&path, UnitAccess::Write).unwrap(),
+        UnitProbe::Acquired { .. }
+    ));
+}
+
+#[cfg(not(any(target_os = "solaris", target_os = "illumos")))]
+#[test]
+fn last_successful_member_settles_the_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    if !crate::util::flock::test_support::locking_supported(dir.path()) {
+        return;
+    }
+    let path = dir.path().join("lock");
+    for count in [1, 2] {
+        let keys = UnitKeys::from_paths(std::iter::repeat_n(path.clone(), count));
+        let mut locks = UnitLocks::default();
+        assert!(
+            locks
+                .inspect(keys, GuardBudget::Unlimited)
+                .unwrap()
+                .is_none()
+        );
+        locks.release(LockKey(0));
+        let mut manifest = BTreeSet::new();
+        for index in 0..count {
+            let unit = UnitIndex(index as u64);
+            let id = JobId(index as u32);
+            admit(&mut locks, unit, id).unwrap();
+            locks
+                .settle(unit, id, &mut Ok(None), &mut manifest)
+                .unwrap();
+            locks.share_completed(unit).unwrap();
+            let SharedProbe::Ready(loan @ Reader::Retained) = locks.borrow_reader(unit).unwrap()
+            else {
+                panic!("expected to borrow retained access")
+            };
+            locks.return_reader(unit, loan);
+            let reader = probe_unit(&path, UnitAccess::Read).unwrap();
+            let held = matches!(
+                reader,
+                UnitProbe::Busy {
+                    blocker: UnitAccess::Write
+                }
+            );
+            if index + 1 < count {
+                assert!(held);
+            }
+            assert_eq!(locks.retained_writers, usize::from(held));
+            assert!(matches!(
+                probe_unit(&path, UnitAccess::Write).unwrap(),
+                UnitProbe::Busy { .. }
+            ));
+        }
+    }
+}
+
+#[test]
 fn mixed_doc_key_has_one_owner() {
     let dir = tempfile::tempdir().unwrap();
     if !crate::util::flock::test_support::locking_supported(dir.path()) {
@@ -216,6 +304,8 @@ fn mixed_doc_key_has_one_owner() {
     locks
         .settle(FIRST, JobId(1), &mut Ok(None), &mut manifest)
         .unwrap();
+    locks.share_completed(FIRST).unwrap();
+    assert!(locks.holds_writer());
     admit(&mut locks, SECOND, JobId(2)).unwrap();
     assert_eq!(locks.retained_writers, 1);
     assert!(!locks.is_readable(FIRST));
@@ -301,7 +391,7 @@ fn reservation_matches_attempt_unit_and_key() {
     for id in 0..3 {
         let mut expected = locks.identity(FIRST).unwrap();
         match id {
-            0 => expected.attempt = Arc::new(()),
+            0 => expected.attempt = Arc::default(),
             1 => expected.unit = SECOND,
             _ => expected.key.0 += 1,
         }

@@ -1766,6 +1766,11 @@ lock, such as documentation targets in the same package, one at a time.
 Cargo keeps the locks protecting completed outputs until it finishes using
 them.
 
+On Linux with glibc, once every unit sharing a lock has finished
+successfully, Cargo can let other builds read the outputs while their
+dependents are still running. Cargo keeps exclusive access on other
+platforms and on unsupported kernels or filesystems.
+
 If another build is writing a unit, Cargo can continue planning and building
 independent units while it waits. Once the lock becomes available, Cargo
 can reuse the other build's output if it is fresh and accounts for changes

@@ -410,6 +410,19 @@ fn retained_writer_retries_behind_a_peer_writer() {
         cmd
     };
     check(&WrapperControls::new(), "old").run();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        // A FIFO supports locks on Linux but keeps this writer ineligible
+        // for sharing even on an otherwise supported filesystem.
+        let lock = UnitFiles::find(&p.build_dir(), "d").lock();
+        fs::remove_file(&lock).unwrap();
+        let path = std::ffi::CString::new(lock.as_os_str().as_bytes()).unwrap();
+        // SAFETY: path is NUL-terminated and lives through the call.
+        let result = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    }
     let parent = UnitFiles::find(&p.build_dir(), "p");
     let controls = WrapperControls::new();
     let mut cmd = check(&controls, "new");
