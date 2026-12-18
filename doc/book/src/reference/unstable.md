@@ -1771,6 +1771,10 @@ successfully, Cargo can let other builds read the outputs while their
 dependents are still running. Cargo keeps exclusive access on other
 platforms and on unsupported kernels or filesystems.
 
+When building or checking multiple targets, Cargo can release a unit's
+lock after its last use. On any platform, another build can then replace
+that unit's outputs before the rest of the command finishes.
+
 If another build is writing a unit, Cargo can continue planning and building
 independent units while it waits. Once the lock becomes available, Cargo
 can reuse the other build's output if it is fresh and accounts for changes

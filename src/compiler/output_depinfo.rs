@@ -150,11 +150,24 @@ fn add_deps_for_unit(
 pub fn output_depinfo(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<()> {
     let bcx = build_runner.bcx;
     let mut deps = BTreeSet::new();
-    // Skipped roots and doctests have no dep-info destination. They
-    // may have no guard at all if the directory was busy at planning.
+    // Skipped roots, doctests and released roots have no dep-info
+    // destination. Their inputs may already be in use by another writer.
+    // All other roots still require protection for recursive reads.
     let success = if build_runner.locks.keys().is_some()
-        && (unit.skip_non_compile_time_dep || unit.mode.is_doc_test())
+        && (unit.skip_non_compile_time_dep
+            || unit.mode.is_doc_test()
+            || build_runner.locks.is_released(bcx.unit_to_index[unit]))
     {
+        if build_runner
+            .outputs(unit)?
+            .iter()
+            .any(|output| output.hardlink.is_some())
+        {
+            return Err(internal(format!(
+                "missing protection for dep-info of `{}`",
+                unit.pkg
+            )));
+        }
         true
     } else {
         add_deps_for_unit(&mut deps, build_runner, unit, &mut HashSet::default()).is_ok()

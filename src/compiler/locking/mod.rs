@@ -22,8 +22,10 @@ use crate::util::flock::{UnitAccess, UnitGuard, UnitProbe, probe_unit};
 mod budget;
 #[cfg(test)]
 mod tests;
+mod uses;
 pub(super) use self::budget::GuardBudget;
 use self::budget::{DESCRIPTORS_PER_WORKER, worker_capacity, worker_slots};
+pub(super) use self::uses::UnitUses;
 
 #[derive(Debug)]
 pub(crate) enum RetryReason {
@@ -157,6 +159,8 @@ enum Protection {
     Busy,
     Idle,
     Unsupported,
+    /// No remaining job or finalization step may access this key.
+    Released,
 }
 
 impl Protection {
@@ -321,30 +325,33 @@ impl UnitLocks {
             if let Some(owner) = group.owner {
                 return Ok(Admission::Local(owner.id));
             }
-            if access == UnitAccess::Write {
-                match group.protection {
-                    Protection::Busy | Protection::Idle => {
-                        match probe_unit(keys.path(key), access)? {
-                            UnitProbe::Acquired { guard } => {
-                                self.vacant_keys -= 1;
-                                group.protection = Protection::Held { guard };
-                                self.retained_writers += 1;
-                            }
-                            UnitProbe::Skipped => bail!(
-                                "locking became unsupported for `{}`",
-                                keys.path(key).display()
-                            ),
-                            UnitProbe::Busy { blocker } => return Ok(Admission::External(blocker)),
-                            UnitProbe::Exhausted => {
-                                return Ok(Admission::Retry(RetryReason::DescriptorPressure));
-                            }
-                        }
+            match group.protection {
+                Protection::Released => bail!(
+                    "unit admission after the last use of `{}`",
+                    keys.path(key).display()
+                ),
+                _ if access == UnitAccess::Read => {}
+                Protection::Busy | Protection::Idle => match probe_unit(keys.path(key), access)? {
+                    UnitProbe::Acquired { guard } => {
+                        self.vacant_keys -= 1;
+                        group.protection = Protection::Held { guard };
+                        self.retained_writers += 1;
                     }
-                    Protection::Held { ref guard } if guard.access() == UnitAccess::Read => {
-                        bail!("cannot upgrade a live shared unit lock")
+                    UnitProbe::Skipped => bail!(
+                        "locking became unsupported for `{}`",
+                        keys.path(key).display()
+                    ),
+                    UnitProbe::Busy { blocker } => return Ok(Admission::External(blocker)),
+                    UnitProbe::Exhausted => {
+                        return Ok(Admission::Retry(RetryReason::DescriptorPressure));
                     }
-                    Protection::Held { .. } | Protection::Unsupported => {}
+                },
+                Protection::Held { ref guard } if guard.access() == UnitAccess::Read => {
+                    bail!("cannot upgrade a live shared unit lock")
                 }
+                Protection::Held { .. } | Protection::Unsupported => {}
+            }
+            if access == UnitAccess::Write {
                 reservation = Some(WriteReservation(Identity {
                     attempt: self.attempt.as_ref().unwrap().clone(),
                     unit,
@@ -377,7 +384,7 @@ impl UnitLocks {
             // Either a retained writer or an already shared guard protects
             // the observation. Returning the loan leaves that guard intact.
             Protection::Held { .. } => Ok(SharedProbe::Ready(Reader::Retained)),
-            Protection::Unsupported => Ok(SharedProbe::Unavailable),
+            Protection::Unsupported | Protection::Released => Ok(SharedProbe::Unavailable),
             Protection::Idle | Protection::Busy => {
                 match probe_unit(keys.path(key), UnitAccess::Read)? {
                     UnitProbe::Acquired { guard } => {
@@ -536,8 +543,19 @@ impl UnitLocks {
     pub(super) fn is_readable(&self, unit: UnitIndex) -> bool {
         self.keys.as_ref().is_none_or(|keys| {
             let group = &self.groups[keys.key(unit).0];
-            !matches!(group.protection, Protection::Busy | Protection::Idle)
-                && group.owner.is_none_or(|owner| owner.unit == unit)
+            matches!(
+                group.protection,
+                Protection::Held { .. } | Protection::Unsupported
+            ) && group.owner.is_none_or(|owner| owner.unit == unit)
+        })
+    }
+
+    pub(super) fn is_released(&self, unit: UnitIndex) -> bool {
+        self.keys.as_ref().is_some_and(|keys| {
+            matches!(
+                self.groups[keys.key(unit).0].protection,
+                Protection::Released
+            )
         })
     }
 
@@ -604,6 +622,17 @@ impl UnitLocks {
         self.inputs
             .provisional
             .extend(self.keys.as_ref().unwrap().members(key));
+    }
+
+    fn release_finished(&mut self, key: LockKey) {
+        self.drop_guard(key);
+        // Even a best-effort root must skip recursive reads if its
+        // dependencies have been released.
+        self.groups[key.0].protection = Protection::Released;
+        tracing::trace!(
+            "completed unit lock {} (released after last use)",
+            self.keys.as_ref().unwrap().path(key).display()
+        );
     }
 
     pub(super) fn replacing(&mut self, unit: UnitIndex) {

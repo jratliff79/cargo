@@ -27,10 +27,24 @@ fn conflicting_readers_make_progress() {
             "Cargo.toml",
             r#"
             [workspace]
-            members = ["left", "right"]
+            members = ["left", "right", "parent"]
             resolver = "2"
         "#,
         )
+        // Neither reader is finished until their common consumer runs.
+        .file(
+            "parent/Cargo.toml",
+            r#"
+            [package]
+            name = "parent"
+            version = "1.0.0"
+            edition = "2021"
+            [dependencies]
+            left = { path = "../left" }
+            right = { path = "../right" }
+        "#,
+        )
+        .file("parent/src/lib.rs", "")
         .file("left/Cargo.toml", &basic_manifest("left", "1.0.0"))
         .file("left/src/lib.rs", r#"pub const X: &str = env!("LEFT");"#)
         .file("right/Cargo.toml", &basic_manifest("right", "1.0.0"))
@@ -660,12 +674,14 @@ fn skipped_root_is_also_a_compiler_dependency() {
         .build();
     let wrapper = recording_wrapper();
     let check = |controls: &WrapperControls| {
-        cargo(
+        let mut cmd = cargo(
             &p,
             &wrapper,
             controls,
             "build --workspace --compile-time-deps -Zunstable-options -Zfine-grain-locking -v",
-        )
+        );
+        cmd.env("CARGO_LOG", "cargo::compiler::locking=trace");
+        cmd
     };
     let run = |cmd, controls: &WrapperControls| {
         let exit = CargoProcess::spawn(cmd, controls).wait();
@@ -674,6 +690,11 @@ fn skipped_root_is_also_a_compiler_dependency() {
         // The skipped root has no observation to restore, even though
         // the macro dependency is a writer under the same key.
         assert!(!exit.stderr.contains("Retrying"), "{}", exit.stderr);
+        assert!(
+            !exit.stderr.contains("(released after last use)"),
+            "{}",
+            exit.stderr
+        );
     };
     let controls = WrapperControls::new();
     run(check(&controls), &controls);

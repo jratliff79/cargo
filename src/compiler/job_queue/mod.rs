@@ -138,7 +138,7 @@ use super::Unit;
 use super::UnitIndex;
 use super::custom_build::Severity;
 use super::inspection::LockKey;
-use super::locking::{Admission, AdmissionProbe, RetryReason, SharedProbe};
+use super::locking::{Admission, AdmissionProbe, RetryReason, SharedProbe, UnitUses};
 use super::timings::SectionTiming;
 use super::timings::Timings;
 use crate::compiler::descriptive_pkg_name;
@@ -207,6 +207,8 @@ struct DrainState<'gctx> {
 
     /// Map from unit index to unit, for looking up dependency information.
     index_to_unit: HashMap<UnitIndex, Unit>,
+    /// Outstanding jobs, consumers and finalization reads per unit lock.
+    uses: UnitUses,
 
     /// Tokens that are currently owned by this Cargo, and may be "associated"
     /// with a rustc process. They may also be unused, though if so will be
@@ -630,6 +632,7 @@ impl<'gctx> JobQueue<'gctx> {
                 .iter()
                 .map(|(unit, &index)| (index, unit.clone()))
                 .collect(),
+            uses: UnitUses::new(build_runner)?,
             tokens: Vec::new(),
             pending_queue: Vec::new(),
             pending_inline: 0,
@@ -1054,6 +1057,7 @@ impl<'gctx> DrainState<'gctx> {
                 self.print.print(&msg)?;
             }
             Message::Finish(id, artifact, mut result) => {
+                let mut published = None;
                 let unit = match artifact {
                     // If `id` has completely finished we remove it
                     // from the `active` map ...
@@ -1080,12 +1084,7 @@ impl<'gctx> DrainState<'gctx> {
                                 &unit,
                                 &self.index_to_unit,
                             )?;
-                            build_runner.locks.share_completed(index).map_err(|error| {
-                                ErrorToHandle {
-                                    error,
-                                    kind: QueueErrorKind::ProtectionLost,
-                                }
-                            })?;
+                            published = Some(index);
                         }
                         // An error could add an entry for a `Unit`
                         // with 0 warnings but having fixable
@@ -1132,8 +1131,26 @@ impl<'gctx> DrainState<'gctx> {
                     }
                 };
                 debug!("end ({:?}): {:?}", unit, result);
+                if result.is_ok() {
+                    self.finish(id, &unit, artifact, build_runner)?;
+                }
+                if let Some(index) = published {
+                    // Release unused writers before considering a downgrade.
+                    // A denied warning prevents release but the completed
+                    // publication can still be shared.
+                    if result.is_ok() {
+                        self.uses.complete(build_runner, &self.index_to_unit, index);
+                    }
+                    build_runner
+                        .locks
+                        .share_completed(index)
+                        .map_err(|error| ErrorToHandle {
+                            error,
+                            kind: QueueErrorKind::ProtectionLost,
+                        })?;
+                }
                 match result {
-                    Ok(_) => self.finish(id, &unit, artifact, build_runner)?,
+                    Ok(_) => {}
                     Err(_) if build_runner.bcx.unit_can_fail_for_docscraping(&unit) => {
                         build_runner
                             .failed_scrape_units
@@ -1182,7 +1199,7 @@ impl<'gctx> DrainState<'gctx> {
     }
 
     /// Drain worker traffic through the last terminal message, even when a
-    /// retry has been requested. The caller still owns every physical guard.
+    /// retry has been requested. Unfinished branches keep their guards.
     fn drain_the_queue<'s>(
         mut self,
         build_runner: &mut BuildRunner<'_, '_>,

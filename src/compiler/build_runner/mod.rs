@@ -38,6 +38,27 @@ use self::compilation_files::CompilationFiles;
 
 pub use self::compilation_files::{Metadata, OutputFile, UnitHash};
 
+/// A root whose output is collected in the final compilation result.
+pub(super) enum CollectedOutput {
+    Test,
+    Binary,
+    Cdylib,
+}
+
+impl CollectedOutput {
+    pub(super) fn for_unit(unit: &Unit) -> Option<Self> {
+        if unit.mode == CompileMode::Test {
+            Some(Self::Test)
+        } else if unit.target.is_executable() {
+            Some(Self::Binary)
+        } else if unit.target.is_cdylib() {
+            Some(Self::Cdylib)
+        } else {
+            None
+        }
+    }
+}
+
 enum CommandPreparation {
     Eager,
     Deferred,
@@ -365,8 +386,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         self.compile(&exec)
     }
 
-    /// Collect the result before reporting success, while all the attempt's
-    /// protection is still live.
+    /// Collect the result before reporting success, with all late inputs protected.
     pub(super) fn finalize(&mut self) -> CargoResult<()> {
         // Add `OUT_DIR` to env vars if unit has a build script.
         let units_with_build_script = &self
@@ -503,7 +523,11 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     }
 
     fn collect_tests_and_executables(&mut self, unit: &Unit) -> CargoResult<()> {
-        for output in self.outputs(unit)?.iter() {
+        let outputs = self.outputs(unit)?;
+        let Some(kind) = CollectedOutput::for_unit(unit) else {
+            return Ok(());
+        };
+        for output in outputs.iter() {
             if matches!(
                 output.flavor,
                 FileFlavor::DebugInfo
@@ -514,22 +538,22 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                 continue;
             }
 
-            let bindst = output.bin_dst();
-
-            if unit.mode == CompileMode::Test {
-                self.compilation
+            match kind {
+                CollectedOutput::Test => self
+                    .compilation
                     .tests
-                    .push(self.unit_output(unit, &output.path)?);
-            } else if unit.target.is_executable() {
-                self.compilation
+                    .push(self.unit_output(unit, &output.path)?),
+                CollectedOutput::Binary => self
+                    .compilation
                     .binaries
-                    .push(self.unit_output(unit, bindst)?);
-            } else if unit.target.is_cdylib()
-                && !self.compilation.cdylibs.iter().any(|uo| uo.unit == *unit)
-            {
-                self.compilation
-                    .cdylibs
-                    .push(self.unit_output(unit, bindst)?);
+                    .push(self.unit_output(unit, output.bin_dst())?),
+                CollectedOutput::Cdylib => {
+                    if !self.compilation.cdylibs.iter().any(|uo| uo.unit == *unit) {
+                        self.compilation
+                            .cdylibs
+                            .push(self.unit_output(unit, output.bin_dst())?);
+                    }
+                }
             }
         }
         Ok(())

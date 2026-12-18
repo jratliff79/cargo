@@ -256,6 +256,58 @@ fn failed_writer_releases_only_before_exposure() {
 }
 
 #[test]
+fn dropping_guards_returns_each_descriptor_once() {
+    let dir = tempfile::tempdir().unwrap();
+    if !crate::util::flock::test_support::locking_supported(dir.path()) {
+        return;
+    }
+    let mut locks = UnitLocks::default();
+    let keys = aliases(dir.path().join("lock"));
+    assert!(
+        locks
+            .inspect(keys, GuardBudget::Unlimited)
+            .unwrap()
+            .is_none()
+    );
+    locks.release(LockKey(0));
+    let id = JobId(0);
+    admit(&mut locks, FIRST, id).unwrap();
+    locks
+        .settle(FIRST, id, &mut Ok(None), &mut BTreeSet::new())
+        .unwrap();
+    assert!(locks.holds_writer());
+    assert_eq!(locks.vacant_keys, 0);
+    locks.drop_guard(LockKey(0));
+    assert!(!locks.holds_writer());
+    assert_eq!(locks.vacant_keys, 1);
+    locks.drop_guard(LockKey(1));
+    assert_eq!(locks.vacant_keys, 2);
+    locks.drop_guard(LockKey(0));
+    assert_eq!(locks.vacant_keys, 2);
+}
+
+#[test]
+fn even_unsupported_keys_have_a_last_use() {
+    let mut locks = UnitLocks {
+        keys: Some(UnitKeys::from_paths(std::iter::once("input".into()))),
+        groups: vec![Group {
+            protection: Protection::Unsupported,
+            owner: None,
+            exposed: true,
+            remaining: 1,
+        }],
+        ..UnitLocks::default()
+    };
+    assert!(locks.is_readable(FIRST));
+    locks.release_finished(LockKey(0));
+    locks.share_completed(FIRST).unwrap();
+    assert_eq!(locks.vacant_keys, 0);
+    assert!(locks.is_released(FIRST));
+    assert!(!locks.is_readable(FIRST));
+    assert!(locks.admit(FIRST, JobId(0), UnitAccess::Write).is_err());
+}
+
+#[test]
 fn failed_conversion_leaves_no_claim_of_protection() {
     let dir = tempfile::tempdir().unwrap();
     if !crate::util::flock::test_support::locking_supported(dir.path()) {

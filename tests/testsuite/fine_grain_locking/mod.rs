@@ -19,6 +19,7 @@ mod admission;
 mod executor;
 mod inspection;
 mod layout;
+mod lifetime;
 mod planning;
 mod polling;
 mod preparation;
@@ -246,7 +247,7 @@ impl CargoProcess {
             let stderr = fs::read(&stderr_path).unwrap();
             String::from_utf8_lossy(&stderr)
                 .lines()
-                .any(|line| line.contains(needle))
+                .any(|line| log_contains(line, needle))
         });
     }
 
