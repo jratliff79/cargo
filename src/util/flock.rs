@@ -694,7 +694,10 @@ fn supports_downgrade(file: &File) -> bool {
                 .is_ok_and(supports_flock_release)
         }
     });
-    *SUPPORTED && flock_filesystem(file).is_some_and(supports_flock_filesystem)
+    *SUPPORTED
+        && flock_filesystem(file).is_some_and(|kind| {
+            supports_flock_filesystem(kind, || std::fs::read_to_string("/sys/module/zfs/version"))
+        })
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
@@ -703,7 +706,14 @@ fn supports_downgrade(_file: &File) -> bool {
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn supports_flock_filesystem(kind: u32) -> bool {
+fn supports_flock_filesystem(kind: u32, zfs_version: impl FnOnce() -> io::Result<String>) -> bool {
+    // OpenZFS ships separately from the kernel. Its regular files use
+    // generic flock on these releases. Check while the mount is pinned.
+    const ZFS_SUPER_MAGIC: u32 = 0x2fc12fc1;
+    if kind == ZFS_SUPER_MAGIC {
+        return zfs_version().is_ok_and(|version| supports_zfs_release(&version));
+    }
+
     // ext2, ext3 and ext4 use the same magic number.
     const XFS_SUPER_MAGIC: u32 = 0x58465342;
     [
@@ -759,6 +769,18 @@ fn supports_flock_release(release: &str) -> bool {
             (major, minor),
             (Some(5), Some(10..=19)) | (Some(6), Some(0..=19)) | (Some(7), Some(0..=3))
         )
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn supports_zfs_release(release: &str) -> bool {
+    // Accept the numeric packaging revision, but not a prerelease.
+    let mut parts = release.trim().splitn(2, '-');
+    matches!(
+        parts.next(),
+        Some("2.4.0" | "2.4.1" | "2.4.2" | "2.4.3" | "2.4.4" | "2.4.5")
+    ) && parts
+        .next()
+        .is_none_or(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn try_acquire(
@@ -1347,7 +1369,7 @@ mod tests {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn flock_filesystem_allowlist() {
-        let supported = supports_flock_filesystem;
+        let supported = |kind| supports_flock_filesystem(kind, || panic!("unexpected ZFS query"));
         for kind in [0xef53, 0x9123683e, 0x01021994, 0x58465342] {
             assert!(supported(kind), "{kind:#x}");
         }
@@ -1359,7 +1381,15 @@ mod tests {
         ] {
             assert!(!supported(kind), "{kind:#x}");
         }
-        assert!(!supported(0x2fc12fc1));
+        assert!(supports_flock_filesystem(0x2fc12fc1, || Ok(
+            "2.4.5-1".to_owned()
+        )));
+        assert!(!supports_flock_filesystem(0x2fc12fc1, || Ok(
+            "2.3.0".to_owned()
+        )));
+        assert!(!supports_flock_filesystem(0x2fc12fc1, || Err(
+            io::ErrorKind::NotFound.into()
+        )));
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -1478,5 +1508,27 @@ mod tests {
         blocked(imp::try_lock_exclusive(&writer));
         drop(guard);
         imp::try_lock_exclusive(&writer).unwrap();
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn zfs_release_ranges() {
+        for release in ["2.4.0", "2.4.3-1", "2.4.5-1\n"] {
+            assert!(supports_zfs_release(release), "{release}");
+        }
+        for release in [
+            "",
+            "2.3.8",
+            "2.4",
+            "2.4.5rc1",
+            "2.4.5-rc1",
+            "2.4.5-0ubuntu1",
+            "2.4.5-",
+            "2.4.6",
+            "2.4.50",
+            "2.5.0",
+        ] {
+            assert!(!supports_zfs_release(release), "{release}");
+        }
     }
 }
