@@ -901,21 +901,23 @@ impl<'gctx> DrainState<'gctx> {
                     super::fingerprint::prepare_init(runner, unit)?;
                     cargo_util::paths::create_dir_all(&runner.files().out_dir(unit))?;
                 }
+                let prepared = pending.job.resolve_command(|command| {
+                    command.prepare(runner, unit).with_context(|| {
+                        let name = descriptive_pkg_name(&unit.pkg.name(), &unit.target, &unit.mode);
+                        format!("failed to prepare {name}")
+                    })
+                })?;
+                let reason = prepared.dirty_reason();
                 // Overlap token acquisition for ready commands with replay.
                 // This turn ends as soon as the cached job finishes.
-                if !pending.job.is_dirty() {
+                if reason.is_none() {
                     self.reserve_tokens(
                         helper,
                         self.worker_demand().min(runner.locks.worker_limit()),
                     );
                 }
-                self.note_working_on(
-                    runner.bcx.gctx,
-                    runner.bcx.ws.root(),
-                    unit,
-                    pending.job.dirty_reason(),
-                )?;
-                if pending.job.is_dirty() {
+                self.note_working_on(runner.bcx.gctx, runner.bcx.ws.root(), unit, reason)?;
+                if reason.is_some() {
                     runner.locks.replacing(index);
                 } else if promoted && runner.locks.needs_reference(index) {
                     let storage = super::fingerprint::prepare_fresh_storage(runner, unit)?;
@@ -925,7 +927,7 @@ impl<'gctx> DrainState<'gctx> {
                             .reused(index, hash, &mut self.object_storage_outputs);
                     }
                 }
-                let job = pending.job.admit(reservation)?;
+                let job = prepared.admit(reservation)?;
                 self.run(id, unit, job, runner, scope)
             })();
             if let Err(error) = start {
@@ -1931,6 +1933,13 @@ mod tests {
         run(unit.dirty_job(outputs, body).unwrap())
     }
 
+    fn ready(job: Job) -> ReadyJob {
+        job.resolve_command(|_| unreachable!())
+            .unwrap()
+            .admit(None)
+            .unwrap()
+    }
+
     /// Runs `job` to completion and returns the messages it sent, in order.
     fn run(job: Job) -> Vec<Message> {
         let messages = Arc::new(Queue::new(100));
@@ -1941,7 +1950,7 @@ mod tests {
             false,
             WarningHandling::Warn,
         );
-        state.run_to_finish(job.admit(None).unwrap());
+        state.run_to_finish(ready(job));
         messages.try_pop_all()
     }
 
@@ -1959,7 +1968,7 @@ mod tests {
         let messages = Arc::new(Queue::new(1));
         let state = JobState::new(id, messages.clone(), None, true, WarningHandling::Warn);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            state.run_to_finish(job.admit(None).unwrap());
+            state.run_to_finish(ready(job));
         }));
         assert!(result.is_err());
         assert!(matches!(
@@ -2007,7 +2016,7 @@ mod tests {
                     .unwrap();
                 let messages = Arc::new(Queue::new(100));
                 let state = JobState::new(id, messages.clone(), None, false, WarningHandling::Warn);
-                state.run_to_finish(job.admit(None).unwrap());
+                state.run_to_finish(ready(job));
                 let mut messages = messages.try_pop_all();
                 let [Message::Finish(actual, Artifact::All, result)] = &mut messages[..] else {
                     panic!("expected a single terminal message");

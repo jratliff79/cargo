@@ -47,8 +47,8 @@ use crate::compiler::unit_dependencies::build_unit_dependencies;
 use crate::compiler::unit_graph::{self, UnitDep, UnitGraph};
 use crate::compiler::{BuildConfig, BuildContext, BuildRunner, Compilation};
 use crate::compiler::{CompileKind, CompileTarget, RustcTargetData, Unit};
-use crate::compiler::{DefaultExecutor, Executor, UnitInterner};
 use crate::compiler::{DepKindSet, UnitIndex};
+use crate::compiler::{Executor, UnitInterner};
 use crate::compiler::{TargetInfo, apply_env_config, standard_lib};
 use crate::context::{GlobalContext, WarningHandling};
 use crate::drop_println;
@@ -132,20 +132,27 @@ impl CompileOptions {
 
 /// Compiles!
 ///
-/// This uses the [`DefaultExecutor`]. To use a custom [`Executor`], see [`compile_with_exec`].
+/// This uses the [`DefaultExecutor`](crate::compiler::DefaultExecutor). To use a custom [`Executor`], see [`compile_with_exec`].
 pub fn compile<'a>(ws: &Workspace<'a>, options: &CompileOptions) -> CargoResult<Compilation<'a>> {
-    let exec: Arc<dyn Executor> = Arc::new(DefaultExecutor);
-    compile_with_exec(ws, options, &exec)
+    compile_with_diagnostics(ws, options, None)
 }
 
 /// Like [`compile`] but allows specifying a custom [`Executor`]
 /// that will be able to intercept build calls and add custom logic.
 ///
-/// [`compile`] uses [`DefaultExecutor`] which just passes calls through.
+/// [`compile`] uses [`DefaultExecutor`](crate::compiler::DefaultExecutor) which just passes calls through.
 pub fn compile_with_exec<'a>(
     ws: &Workspace<'a>,
     options: &CompileOptions,
     exec: &Arc<dyn Executor>,
+) -> CargoResult<Compilation<'a>> {
+    compile_with_diagnostics(ws, options, Some(exec))
+}
+
+fn compile_with_diagnostics<'a>(
+    ws: &Workspace<'a>,
+    options: &CompileOptions,
+    exec: Option<&Arc<dyn Executor>>,
 ) -> CargoResult<Compilation<'a>> {
     let parse_pass_output = crate::diagnostics::passes::emit_parse_diagnostics(
         ws,
@@ -165,7 +172,7 @@ pub fn compile_with_exec<'a>(
 fn compile_ws<'a>(
     ws: &Workspace<'a>,
     options: &CompileOptions,
-    exec: &Arc<dyn Executor>,
+    exec: Option<&Arc<dyn Executor>>,
 ) -> CargoResult<Compilation<'a>> {
     let interner = UnitInterner::new();
     let logger = BuildLogger::maybe_new(ws, &options.build_config)?;
@@ -204,11 +211,13 @@ fn compile_ws<'a>(
         return Compilation::new(&bcx);
     }
     crate::workspace::gc::auto_gc(bcx.gctx);
-    let build_runner = BuildRunner::new(&bcx)?;
+    let runner = BuildRunner::new(&bcx)?;
     if options.build_config.dry_run {
-        build_runner.dry_run()
+        runner.dry_run()
+    } else if let Some(exec) = exec {
+        runner.compile(exec)
     } else {
-        build_runner.compile(exec)
+        runner.compile_default()
     }
 }
 

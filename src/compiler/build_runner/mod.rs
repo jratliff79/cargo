@@ -26,7 +26,7 @@ use crate::compiler::compilation::{self, UnitOutput};
 use crate::compiler::inspection::UnitKeys;
 use crate::compiler::layout::BuildDirAccess;
 use crate::compiler::locking::{GuardBudget, Recovery, RetryReason, UnitLocks};
-use crate::compiler::{self, Unit, UserIntent, artifact};
+use crate::compiler::{self, Unit, UnitIndex, UserIntent, artifact};
 use crate::util::cache_lock::CacheLockMode;
 use crate::util::errors::CargoResult;
 use crate::workspace::PackageId;
@@ -38,6 +38,11 @@ use self::compilation_files::CompilationFiles;
 
 pub use self::compilation_files::{Metadata, OutputFile, UnitHash};
 
+enum CommandPreparation {
+    Eager,
+    Deferred,
+}
+
 /// Collection of all the stuff that is needed to perform a build.
 ///
 /// Different from the [`BuildContext`], `Context` is a _mutable_ state used
@@ -48,6 +53,9 @@ pub struct BuildRunner<'a, 'gctx> {
     /// Mostly static information about the build task.
     pub bcx: &'a BuildContext<'a, 'gctx>,
     build_dir_use: BuildDirUse,
+    /// Only the built-in executor can postpone command construction without
+    /// changing when clients see their initialization callbacks.
+    command_preparation: CommandPreparation,
     /// A large collection of information about the result of the entire compilation.
     pub compilation: Compilation<'gctx>,
     /// Output from build scripts, updated after each build script runs.
@@ -137,6 +145,14 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         self.build_dir_use
     }
 
+    /// A caller-supplied executor and a mandatory command both require
+    /// eager preparation. A key without lock support cannot be promoted.
+    pub(super) fn can_defer_command(&self, index: UnitIndex) -> bool {
+        matches!(self.command_preparation, CommandPreparation::Deferred)
+            && self.reuse.is_candidate(index)
+            && (self.locks.is_busy(index) || self.locks.holds_guard(index))
+    }
+
     /// A fix server and its compiler wrapper are consumed by one build.
     fn default_build_dir_use(bcx: &BuildContext<'_, '_>) -> BuildDirUse {
         if bcx.build_config.primary_unit_rustc.is_some()
@@ -182,6 +198,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         Ok(Self {
             bcx,
             build_dir_use,
+            command_preparation: CommandPreparation::Eager,
             compilation: Compilation::new(bcx)?,
             build_script_outputs: Arc::new(Mutex::new(BuildScriptOutputs::default())),
             build_explicit_deps: HashMap::default(),
@@ -338,6 +355,14 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         Ok(BuildAttemptOutcome::Complete {
             compilation: self.compilation,
         })
+    }
+
+    pub(crate) fn compile_default(mut self) -> CargoResult<Compilation<'gctx>> {
+        let exec: Arc<dyn Executor> = Arc::new(super::DefaultExecutor);
+        if self.build_dir_use == BuildDirUse::FineGrained {
+            self.command_preparation = CommandPreparation::Deferred;
+        }
+        self.compile(&exec)
     }
 
     /// Collect the result before reporting success, while all the attempt's

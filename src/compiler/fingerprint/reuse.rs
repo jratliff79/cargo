@@ -1,5 +1,5 @@
 //! Recheck a provisional unit while its files and finished inputs are
-//! protected. A failed check retains the original command and mutation.
+//! protected. A failed check leaves the pending build and its mutation intact.
 
 use cargo_util::collections::HashMap;
 use cargo_util::paths;

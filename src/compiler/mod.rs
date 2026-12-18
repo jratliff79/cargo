@@ -189,6 +189,45 @@ impl Executor for DefaultExecutor {
     }
 }
 
+/// Inputs needed only if a provisional unit misses at dispatch.
+enum DeferredCommand {
+    Compile {
+        exec: Arc<dyn Executor>,
+        message_cache_path: PathBuf,
+    },
+    RunScript,
+}
+
+impl DeferredCommand {
+    fn prepare(self, runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<BuildWork> {
+        match self {
+            Self::Compile {
+                exec,
+                message_cache_path,
+            } => compile_work(runner, unit, exec, message_cache_path),
+            Self::RunScript => custom_build::build_work(runner, unit).map(BuildWork::command_only),
+        }
+    }
+}
+
+fn compile_work(
+    runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+    exec: Arc<dyn Executor>,
+    message_cache_path: PathBuf,
+) -> CargoResult<BuildWork> {
+    let options = OutputOptions::for_dirty(runner, message_cache_path);
+    let work = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
+        rustdoc(runner, unit, options)?
+    } else {
+        rustc(runner, unit, exec, options)?
+    };
+    Ok(BuildWork {
+        command: work,
+        link_targets: Some(link_targets(runner, unit, false)?),
+    })
+}
+
 /// The scheduler can start only after all groups have settled.
 enum PlanOutcome {
     Ready,
@@ -339,20 +378,22 @@ fn plan<'gctx>(
                         Job::reuse(build_runner, index, work, repair)
                     }
                     PreparedUnit::Dirty { unit: dirty } => {
-                        let output_options =
-                            OutputOptions::for_dirty(build_runner, message_cache_path);
-                        let work = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
-                            rustdoc(build_runner, &unit, output_options)?
+                        warn_if_no_linkable_target(build_runner, &unit)?;
+                        let exec = Arc::clone(exec);
+                        if build_runner.can_defer_command(index) {
+                            Job::build_deferred(
+                                dirty,
+                                DeferredCommand::Compile {
+                                    exec,
+                                    message_cache_path,
+                                },
+                            )
                         } else {
-                            rustc(build_runner, &unit, exec, output_options)?
-                        };
-                        Job::build(
-                            dirty,
-                            BuildWork {
-                                command: work,
-                                link_targets: Some(link_targets(build_runner, &unit, false)?),
-                            },
-                        )
+                            Job::build(
+                                dirty,
+                                compile_work(build_runner, &unit, exec, message_cache_path)?,
+                            )
+                        }
                     }
                 }
             }
@@ -512,9 +553,10 @@ fn make_failed_scrape_diagnostic(
 fn rustc(
     build_runner: &mut BuildRunner<'_, '_>,
     unit: &Unit,
-    exec: &Arc<dyn Executor>,
+    exec: Arc<dyn Executor>,
     mut output_options: OutputOptions,
 ) -> CargoResult<Work> {
+    debug!("preparing rustc command for {}", unit.pkg);
     let mut rustc = prepare_rustc(build_runner, unit)?;
 
     let name = unit.pkg.name();
@@ -546,7 +588,6 @@ fn rustc(
     let capture_rusage = build_runner.bcx.capture_rusage();
 
     exec.init(build_runner, unit);
-    let exec = exec.clone();
 
     let root_output = build_runner.files().host_dest().map(|v| v.to_path_buf());
     let build_dir = build_runner.bcx.ws.build_dir().into_path_unlocked();
@@ -974,7 +1015,7 @@ where
 }
 
 /// Prepares flags and environments we can compute for a `rustc` invocation
-/// before the job queue starts compiling any unit.
+/// before the command runs.
 ///
 /// This builds a static view of the invocation. Flags depending on the
 /// completion of other units will be added later in runtime, such as flags
@@ -1057,7 +1098,7 @@ fn prepare_rustc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
 }
 
 /// Prepares flags and environments we can compute for a `rustdoc` invocation
-/// before the job queue starts compiling any unit.
+/// before the command runs.
 ///
 /// This builds a static view of the invocation. Flags depending on the
 /// completion of other units will be added later in runtime, such as flags
@@ -1207,6 +1248,7 @@ fn rustdoc(
     unit: &Unit,
     mut output_options: OutputOptions,
 ) -> CargoResult<Work> {
+    debug!("preparing rustdoc command for {}", unit.pkg);
     let mut rustdoc = prepare_rustdoc(build_runner, unit)?;
 
     let crate_name = unit.target.crate_name();
@@ -1820,36 +1862,11 @@ fn build_deps_args(
     build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
 ) -> CargoResult<()> {
-    let bcx = build_runner.bcx;
-
     for arg in lib_search_paths(build_runner, unit)? {
         cmd.arg(arg);
     }
 
     let deps = build_runner.unit_deps(unit);
-
-    // If there is not one linkable target but should, rustc fails later
-    // on if there is an `extern crate` for it. This may turn into a hard
-    // error in the future (see PR #4797).
-    if !deps
-        .iter()
-        .any(|dep| !dep.unit.mode.is_doc() && dep.unit.target.is_linkable())
-    {
-        if let Some(dep) = deps.iter().find(|dep| {
-            !dep.unit.mode.is_doc() && dep.unit.target.is_lib() && !dep.unit.artifact.is_true()
-        }) {
-            let dep_name = dep.unit.target.crate_name();
-            let name = unit.target.crate_name();
-            bcx.gctx.shell().print_report(&[
-                Level::WARNING.secondary_title(format!("the package `{dep_name}` provides no linkable target"))
-                    .elements([
-                        Level::NOTE.message(format!("this might cause `{name}` to fail compilation")),
-                        Level::NOTE.message("this warning might turn into a hard error in the future"),
-                        Level::HELP.message(format!("consider adding 'dylib' or 'rlib' to key 'crate-type' in `{dep_name}`'s Cargo.toml"))
-                    ])
-            ], false)?;
-        }
-    }
 
     let mut unstable_opts = false;
 
@@ -2835,4 +2852,35 @@ fn rustdoc_dep_info_loc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Path
     let mut loc = build_runner.files().fingerprint_file_path(unit, "");
     loc.set_extension("d");
     loc
+}
+
+/// Report a missing linkable target during planning, even if a dependency
+/// fails before the command can be prepared.
+fn warn_if_no_linkable_target(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<()> {
+    let deps = build_runner.unit_deps(unit);
+    if !deps
+        .iter()
+        .any(|dep| !dep.unit.mode.is_doc() && dep.unit.target.is_linkable())
+        && let Some(dep) = deps.iter().find(|dep| {
+            !dep.unit.mode.is_doc() && dep.unit.target.is_lib() && !dep.unit.artifact.is_true()
+        })
+    {
+        let dep_name = dep.unit.target.crate_name();
+        let name = unit.target.crate_name();
+        let warning = Level::WARNING
+            .secondary_title(format!("the package `{dep_name}` provides no linkable target"))
+            .elements([
+                Level::NOTE.message(format!("this might cause `{name}` to fail compilation")),
+                Level::NOTE.message("this warning might turn into a hard error in the future"),
+                Level::HELP.message(format!(
+                    "consider adding 'dylib' or 'rlib' to key 'crate-type' in `{dep_name}`'s Cargo.toml"
+                )),
+            ]);
+        build_runner
+            .bcx
+            .gctx
+            .shell()
+            .print_report(&[warning], false)?;
+    }
+    Ok(())
 }

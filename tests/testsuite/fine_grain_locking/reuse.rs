@@ -143,14 +143,24 @@ fn new_doc_target_preserves_its_fresh_siblings() {
         .build();
     let doc = |targets: &str| {
         let controls = WrapperControls::new();
-        cargo_doc(
+        let mut cmd = cargo_doc(
             &p,
             &controls,
             &format!("doc --no-deps --lib {targets} -Zfine-grain-locking"),
-        )
-        .masquerade_as_nightly_cargo(&["fine-grain-locking"])
-        .run();
-        controls.invocations()
+        );
+        cmd.masquerade_as_nightly_cargo(&["fine-grain-locking"])
+            .env("CARGO_LOG", "cargo::compiler=debug");
+        let CargoExit { status, stderr } = CargoProcess::spawn(cmd, &controls).wait();
+        assert!(status.success(), "{stderr}");
+        let invocations = controls.invocations();
+        // The library and the first binary can be replayed even when
+        // documenting the second binary requires their shared lock.
+        assert_eq!(
+            stderr.matches("preparing rustdoc command").count(),
+            invocations.len(),
+            "{stderr}"
+        );
+        invocations
     };
     doc("--bin first");
     assert_eq!(doc("--bins"), ["second"]);

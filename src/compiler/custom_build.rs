@@ -297,13 +297,18 @@ pub fn prepare(
     observation: fingerprint::UnitObservation,
 ) -> CargoResult<Job> {
     let previous = build_runner.previous_runs.remove(unit).unwrap();
+    let index = build_runner.bcx.unit_to_index[unit];
     let build = if matches!(previous, PreviousRun::Overridden) {
-        Work::noop()
+        Some(Work::noop())
     } else {
         if let Some(deps) = unit.pkg.manifest().metabuild() {
             prepare_metabuild(build_runner, build_script_unit(build_runner, unit), deps)?;
         }
-        build_work(build_runner, unit)?
+        if build_runner.can_defer_command(index) {
+            None
+        } else {
+            Some(build_work(build_runner, unit)?)
+        }
     };
     let fresh = replay(build_runner, unit, previous);
     let prepared = fingerprint::prepare_unit(
@@ -315,13 +320,17 @@ pub fn prepare(
     match prepared {
         PreparedUnit::Fresh => Ok(Job::reuse(
             build_runner,
-            build_runner.bcx.unit_to_index[unit],
+            index,
             fresh.expect("cannot reuse an unobserved script"),
             None,
         )),
-        PreparedUnit::Dirty { unit: dirty } => {
-            Ok(Job::build(dirty, BuildWork::command_only(build)))
-        }
+        PreparedUnit::Dirty { unit: dirty } => match build {
+            Some(work) => Ok(Job::build(dirty, BuildWork::command_only(work))),
+            None => Ok(Job::build_deferred(
+                dirty,
+                super::DeferredCommand::RunScript,
+            )),
+        },
     }
 }
 
@@ -362,7 +371,8 @@ fn build_script_unit<'a>(build_runner: &'a BuildRunner<'_, '_>, unit: &Unit) -> 
 }
 
 /// Prepares work to run the build script.
-fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Work> {
+pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Work> {
+    tracing::debug!("preparing build script command for {}", unit.pkg);
     assert!(unit.mode.is_run_custom_build());
     let bcx = &build_runner.bcx;
     let dependencies = build_runner.unit_deps(unit);

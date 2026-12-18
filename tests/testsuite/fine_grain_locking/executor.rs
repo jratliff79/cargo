@@ -81,6 +81,20 @@ impl Recorder {
     }
 }
 
+#[cargo_test]
+fn custom_executor_initializes_before_any_command_runs() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            &format!("{}\n[workspace]", basic_manifest("foo", "0.1.0")),
+        )
+        .file("src/lib.rs", "")
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    let events = Recorder::default().compile(&p, UserIntent::Build);
+    assert_eq!(events, ["init lib", "init bin", "exec lib", "exec bin"]);
+}
+
 /// The peer publishes only after the follower has planned a dirty job.
 /// A forced job must still run when the new result would otherwise match.
 #[cargo_test]

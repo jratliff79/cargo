@@ -7,19 +7,25 @@ use crate::compiler::fingerprint::{
     BuildWork, DirtyReason, DirtyUnit, InvalidatedUnit, UnitStoragePublisher,
 };
 use crate::compiler::locking::{Identity, WriteReservation};
-use crate::compiler::{BuildRunner, UnitIndex};
+use crate::compiler::{BuildRunner, DeferredCommand, UnitIndex};
 use crate::util::CargoResult;
 
 /// Planned work awaiting admission by the scheduler.
 #[must_use]
 pub struct Job {
-    action: Action,
+    action: Action<PlannedCommand>,
 }
 
-enum Action {
+#[must_use]
+pub(super) enum Action<W> {
     Noop,
     Reuse { unit: ValidatedUnit },
-    Build { unit: DirtyUnit, work: BuildWork },
+    Build { unit: DirtyUnit, work: W },
+}
+
+enum PlannedCommand {
+    Prepared(BuildWork),
+    Deferred(DeferredCommand),
 }
 
 #[must_use]
@@ -108,21 +114,42 @@ impl Work {
     }
 }
 
-impl Job {
+impl Action<BuildWork> {
     pub(super) fn admit(self, reservation: Option<WriteReservation>) -> CargoResult<ReadyJob> {
-        Ok(match self.action {
-            Action::Noop => ReadyJob::Noop,
-            Action::Reuse { unit } => ReadyJob::Reuse { unit },
-            Action::Build { unit, work } => ReadyJob::Build {
+        Ok(match self {
+            Self::Noop => ReadyJob::Noop,
+            Self::Reuse { unit } => ReadyJob::Reuse { unit },
+            Self::Build { unit, work } => ReadyJob::Build {
                 unit: unit.admit(reservation)?,
                 work,
             },
         })
     }
 
+    pub(super) fn dirty_reason(&self) -> Option<&DirtyReason> {
+        match self {
+            Self::Noop | Self::Reuse { .. } => None,
+            Self::Build { unit, .. } => Some(unit.reason()),
+        }
+    }
+}
+
+impl Job {
     pub(in crate::compiler) fn build(unit: DirtyUnit, work: BuildWork) -> Job {
         Job {
-            action: Action::Build { unit, work },
+            action: Action::Build {
+                unit,
+                work: PlannedCommand::Prepared(work),
+            },
+        }
+    }
+
+    pub(in crate::compiler) fn build_deferred(unit: DirtyUnit, command: DeferredCommand) -> Job {
+        Job {
+            action: Action::Build {
+                unit,
+                work: PlannedCommand::Deferred(command),
+            },
         }
     }
 
@@ -133,21 +160,33 @@ impl Job {
         Ok(())
     }
 
-    pub(super) fn dirty_reason(&self) -> Option<&DirtyReason> {
-        match &self.action {
-            Action::Noop | Action::Reuse { .. } => None,
-            Action::Build { unit, .. } => Some(unit.reason()),
-        }
-    }
-
     pub(super) fn is_dirty(&self) -> bool {
-        self.dirty_reason().is_some()
+        matches!(self.action, Action::Build { .. })
     }
 
     pub(in crate::compiler) fn noop() -> Job {
         Job {
             action: Action::Noop,
         }
+    }
+
+    /// Resolve a deferred command before announcing the job or
+    /// invalidating its previous fingerprint.
+    pub(super) fn resolve_command(
+        self,
+        prepare: impl FnOnce(DeferredCommand) -> CargoResult<BuildWork>,
+    ) -> CargoResult<Action<BuildWork>> {
+        Ok(match self.action {
+            Action::Noop => Action::Noop,
+            Action::Reuse { unit } => Action::Reuse { unit },
+            Action::Build { unit, work } => {
+                let work = match work {
+                    PlannedCommand::Prepared(work) => work,
+                    PlannedCommand::Deferred(command) => prepare(command)?,
+                };
+                Action::Build { unit, work }
+            }
+        })
     }
 
     pub(in crate::compiler) fn reuse(

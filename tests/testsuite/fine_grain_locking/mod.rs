@@ -21,6 +21,7 @@ mod inspection;
 mod layout;
 mod planning;
 mod polling;
+mod preparation;
 mod recovery;
 mod reuse;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

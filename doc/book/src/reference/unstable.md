@@ -1780,6 +1780,10 @@ and its dependency when Cargo first checks them. Even if that build has
 finished writing both, Cargo may have to rebuild the unit with identical
 inputs.
 
+Cargo can postpone setting up a command until it knows the unit needs
+rebuilding. A setup error can therefore surface after other commands
+have run, even on a clean build.
+
 Cargo can retry once with exclusive access to the build directory if
 concurrent builds might be waiting on one another, if Cargo cannot safely
 check a dependency with `--compile-time-deps`, or if there are too few
