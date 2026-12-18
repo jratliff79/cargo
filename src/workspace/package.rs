@@ -372,19 +372,24 @@ impl<'a, 'gctx> Downloads<'a, 'gctx> {
         let mut futures: FuturesUnordered<_> =
             ids.into_iter().map(|id| self.get_package(id)).collect();
 
-        // Wait for downloads to complete, or the timer to expire.
-        // This ensure that we call the tick function at a fast
-        // enough rate to give the user progress updates.
         let mut out = Vec::new();
         loop {
-            futures::select! {
+            // Poll packages first so cached packages don't start a timer thread.
+            let update = async {
+                if self.progress.borrow().is_enabled() {
+                    futures_timer::Delay::new(Duration::from_millis(200)).await
+                } else {
+                    std::future::pending().await
+                }
+            };
+            futures::select_biased! {
                 pkg = futures.try_next() => {
                     match pkg? {
                         Some(pkg) => out.push(pkg),
                         None => break,
                     }
                 },
-                _ = futures_timer::Delay::new(Duration::from_millis(200)).fuse() => {
+                _ = update.fuse() => {
                     self.tick(WhyTick::DownloadUpdate)?;
                 },
             }
