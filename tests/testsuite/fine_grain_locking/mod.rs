@@ -489,6 +489,35 @@ enum DependencyKind {
     Registry,
 }
 
+/// Check one analysis record per unit in a graph with distinct target names.
+fn assert_fingerprint_log(expected: serde_json::Value) {
+    let log = fs::read_to_string(paths::log_file(0)).unwrap();
+    let mut targets = std::collections::BTreeMap::new();
+    let mut statuses = serde_json::json!({});
+    for line in log.lines() {
+        let msg: serde_json::Value = serde_json::from_str(line).unwrap();
+        let Some(index) = msg["index"].as_u64() else {
+            continue;
+        };
+        match msg["reason"].as_str().unwrap() {
+            "unit-registered" => {
+                targets.insert(index, msg["target"]["name"].as_str().unwrap().to_owned());
+            }
+            "unit-fingerprint" => {
+                let name = &targets[&index];
+                assert!(
+                    statuses[name].is_null(),
+                    "duplicate record for {name}\n{log}"
+                );
+                statuses[name] = msg["status"].clone();
+            }
+            "unit-started" => assert!(!statuses[&targets[&index]].is_null(), "{log}"),
+            _ => {}
+        }
+    }
+    assert_eq!(statuses, expected, "{log}");
+}
+
 /// The unit outputs registered by each build manifest recorded since the
 /// build index was last cleared.
 fn build_manifests() -> Vec<Vec<String>> {
@@ -544,6 +573,8 @@ fn build_recording_wrapper() -> PathBuf {
                         .map(|w| w[1].to_str().unwrap().to_string())
                         // Skip the probe for target information.
                         .filter(|name| name != "___");
+                    let fail_after = std::env::var("WRAPPER_FAIL_AFTER")
+                        .is_ok_and(|name| crate_name.as_ref() == Some(&name));
                     if let (Some(name), Some(dir)) = (crate_name, std::env::var_os("WRAPPER_DIR")) {
                         let dir = Path::new(&dir);
                         let mut log = std::fs::OpenOptions::new()
@@ -580,6 +611,10 @@ fn build_recording_wrapper() -> PathBuf {
                         .args(&args[1..])
                         .status()
                         .unwrap();
+                    if fail_after && status.success() {
+                        eprintln!("wrapper failed after compilation");
+                        std::process::exit(1);
+                    }
                     std::process::exit(status.code().unwrap_or(1));
                 }
             "#,
@@ -651,6 +686,17 @@ fn locking_supported() -> bool {
         eprintln!("file locking is unavailable in {}", root.display());
     }
     supported
+}
+
+/// Cargo can log mixed separators on Windows, while glob returns native paths.
+fn log_contains(log: &str, needle: &str) -> bool {
+    if cfg!(windows) && needle.contains(['/', '\\']) {
+        use snapbox::filter::normalize_paths;
+
+        normalize_paths(log).contains(&normalize_paths(needle))
+    } else {
+        log.contains(needle)
+    }
 }
 
 /// Returns the message of the panic in `f`.
@@ -756,6 +802,7 @@ fn read_optional(path: &Path) -> Option<Vec<u8>> {
 ///   it waits too long, it creates `WRAPPER_DIR/<crate>.stopped` and fails
 ///   without running rustc.
 /// * For the crate named by `WRAPPER_FAIL`, it fails before running rustc.
+///   `WRAPPER_FAIL_AFTER` instead fails after forwarding the compiler output.
 fn recording_wrapper() -> PathBuf {
     static WRAPPER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     WRAPPER.get_or_init(build_recording_wrapper).clone()

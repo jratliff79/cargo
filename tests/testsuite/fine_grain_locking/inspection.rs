@@ -85,6 +85,40 @@ fn forced_rebuild_skips_touch() {
     }
 }
 
+#[cargo_test]
+fn recursive_busy_input_has_no_reads() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            d = { path = "d" }
+        "#,
+        )
+        .file("src/lib.rs", "")
+        .file("src/main.rs", "fn main() {}")
+        .file(
+            "d/Cargo.toml",
+            &cargo_test_support::basic_manifest("d", "0.1.0"),
+        )
+        .file("d/src/lib.rs", "")
+        .build();
+    check(&p, &["-Zfine-grain-locking"]);
+    let pattern = p.build_dir().join("debug/build/d/*/fingerprint/lib-d");
+    let path = glob::glob(pattern.to_str().unwrap())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let log = while_writing(&p, path.parent().unwrap().parent().unwrap(), || {});
+    assert_eq!(log.matches("mtime-on-use forcing").count(), 3, "{log}");
+}
+
 /// Sharing a build directory does not by itself require serializing rustdoc.
 #[cargo_test]
 fn independent_doc_targets_run_in_parallel() {
@@ -128,6 +162,117 @@ fn replay_uses_previous_build_script_observation() {
         );
         assert!(!log.contains("Compiling foo"), "{log}");
     }
+}
+
+#[cargo_test]
+fn script_snapshot_requires_run_guard() {
+    use std::fs;
+    let p = project()
+        .file("src/lib.rs", "pub const VALUE: &str = env!(\"VALUE\");")
+        .file(
+            "build.rs",
+            r#"
+            fn main() {
+                println!("cargo:rerun-if-changed=build.rs");
+                println!("cargo:rustc-env=VALUE=one");
+            }
+        "#,
+        )
+        .build();
+    check(&p, &["-Zfine-grain-locking"]);
+    let pattern = p.build_dir().join("debug/build/foo/*/run/stdout");
+    let stdout = glob::glob(pattern.to_str().unwrap())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let run = stdout.parent().unwrap();
+    let saved = run.join("stdout.saved");
+    fs::rename(&stdout, &saved).unwrap();
+    let log = while_writing(&p, run.parent().unwrap(), || {
+        fs::rename(&saved, &stdout).unwrap()
+    });
+    assert_eq!(
+        log.matches("reading previous build script output").count(),
+        1,
+        "{log}"
+    );
+    assert!(!log.contains("Compiling foo"), "{log}");
+}
+
+#[cargo_test]
+fn shared_output_paths_are_classified() {
+    Package::new("d", "1.0.0")
+        .file("src/lib.rs", "pub fn api() {}")
+        .file("src/bin/tool.rs", "fn main() {}")
+        .publish();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            d = "1"
+        "#,
+        )
+        .file("src/lib.rs", "")
+        .build();
+    let doc = || {
+        let output = p.cargo("doc -p d --no-deps --lib --bins -Zfine-grain-locking -Zshared-object-storage -Zmtime-on-use")
+            .masquerade_as_nightly_cargo(&["fine-grain-locking", "shared-object-storage", "mtime-on-use"])
+            .env("CARGO_LOG", "cargo::compiler::fingerprint=debug")
+            .build_command()
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        stderr
+    };
+    doc();
+    let marker = |name: &str| {
+        let pattern = p
+            .build_dir()
+            .join(format!("debug/build/d/*/fingerprint/{name}"));
+        glob::glob(pattern.to_str().unwrap())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+    };
+    let lib = marker("doc-lib-d");
+    let bin = marker("doc-bin-tool");
+    let check = marker("lib-d");
+    let unit_dir = |path: &std::path::Path| path.parent().unwrap().parent().unwrap().to_owned();
+    let dir = unit_dir(&lib);
+    assert_ne!(dir, unit_dir(&check));
+    assert_ne!(lib, bin);
+    for path in ["out", "fingerprint/output-hash", ".lock"] {
+        assert_eq!(dir.join(path), unit_dir(&bin).join(path));
+        assert!(dir.join(path).exists(), "{path}");
+    }
+    let lookup_count = |log: &str| {
+        log.lines()
+            .filter(|line| {
+                line.contains("checking unit output reference")
+                    && log_contains(line, dir.to_str().unwrap())
+            })
+            .count()
+    };
+    let warm = doc();
+    assert_eq!(lookup_count(&warm), 1, "{warm}");
+    std::fs::remove_file(bin).unwrap();
+    let mixed = doc();
+    assert_eq!(lookup_count(&mixed), 0, "{mixed}");
+    assert!(
+        !mixed
+            .lines()
+            .any(|line| line.contains("mtime-on-use forcing") && line.contains("doc-lib-d")),
+        "{mixed}"
+    );
 }
 
 #[cargo_test]
@@ -184,4 +329,35 @@ fn touch_only_accepted_fingerprint() {
         assert_eq!(touches(&enabled), 0);
         assert_eq!(touches(&enabled), 1);
     }
+}
+
+/// A peer is updating a unit between our planning probe and exclusive
+/// directory recovery. Finish the peer's publication only on seeing the
+/// retry, so an unprotected read would see the incomplete installation.
+fn while_writing(p: &Project, dir: &Path, publish: impl FnOnce()) -> String {
+    let directory = UnitReader::lock(&p.build_dir().join("debug/.cargo-build-lock"));
+    let unit = Probe::Exclusive.try_lock(&dir.join(".lock")).unwrap();
+    let controls = WrapperControls::new();
+    let mut cmd = p.cargo("check -v -Zfine-grain-locking -Zmtime-on-use");
+    cmd.masquerade_as_nightly_cargo(&["fine-grain-locking", "mtime-on-use"])
+        .env(
+            "CARGO_LOG",
+            "cargo::compiler::custom_build=debug,cargo::compiler::fingerprint=debug",
+        );
+    let mut child = CargoProcess::spawn(cmd, &controls);
+    child.wait_for_stderr("Retrying");
+    let stderr = child.stderr();
+    assert!(
+        !stderr.contains("reading previous build script output"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("fingerprint at:"), "{stderr}");
+    assert!(!stderr.contains("mtime-on-use forcing"), "{stderr}");
+
+    publish();
+    drop(unit);
+    drop(directory);
+    let CargoExit { status, stderr } = child.wait();
+    assert!(status.success(), "{stderr}");
+    stderr
 }
