@@ -194,13 +194,13 @@ impl Executor for DefaultExecutor {
 /// Note that **no actual work is executed as part of this**, that's all done
 /// next as part of [`JobQueue::execute`] function which will run everything
 /// in order with proper parallelism.
-#[tracing::instrument(skip(build_runner, jobs, exec))]
+#[tracing::instrument(skip(build_runner, jobs, exec, forced))]
 fn compile<'gctx>(
     build_runner: &mut BuildRunner<'_, 'gctx>,
     jobs: &mut JobQueue<'gctx>,
     unit: &Unit,
     exec: &Arc<dyn Executor>,
-    force_rebuild: bool,
+    forced: &HashSet<Unit>,
 ) -> CargoResult<()> {
     if !build_runner.compiled.insert(unit.clone()) {
         return Ok(());
@@ -245,7 +245,7 @@ fn compile<'gctx>(
             // We run these targets later, so this is just a no-op for now.
             Job::new_fresh(Work::noop())
         } else {
-            let rebuild = if exec.force_rebuild(unit) || force_rebuild {
+            let rebuild = if exec.force_rebuild(unit) || forced.contains(unit) {
                 RebuildPolicy::Always
             } else {
                 RebuildPolicy::IfStale
@@ -293,7 +293,7 @@ fn compile<'gctx>(
     // Be sure to compile all dependencies of this target as well.
     let deps = Vec::from(build_runner.unit_deps(unit)); // Create vec due to mutable borrow.
     for dep in deps {
-        compile(build_runner, jobs, &dep.unit, exec, false)?;
+        compile(build_runner, jobs, &dep.unit, exec, forced)?;
     }
 
     Ok(())

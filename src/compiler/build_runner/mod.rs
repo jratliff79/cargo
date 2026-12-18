@@ -117,6 +117,21 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         self.build_dir_use
     }
 
+    /// A fix server and its compiler wrapper are consumed by one build.
+    fn default_build_dir_use(bcx: &BuildContext<'_, '_>) -> BuildDirUse {
+        if bcx.build_config.primary_unit_rustc.is_some()
+            || bcx
+                .build_config
+                .rustfix_diagnostic_server
+                .borrow()
+                .is_some()
+        {
+            BuildDirUse::Exclusive
+        } else {
+            BuildDirUse::from_gctx(bcx.gctx)
+        }
+    }
+
     pub fn new(bcx: &'a BuildContext<'a, 'gctx>) -> CargoResult<Self> {
         // Load up the jobserver that we'll use to manage our parallelism. This
         // is the same as the GNU make implementation of a jobserver, and
@@ -138,7 +153,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
 
         Ok(Self {
             bcx,
-            build_dir_use: BuildDirUse::from_gctx(bcx.gctx),
+            build_dir_use: Self::default_build_dir_use(bcx),
             compilation: Compilation::new(bcx)?,
             build_script_outputs: Arc::new(Mutex::new(BuildScriptOutputs::default())),
             build_explicit_deps: HashMap::default(),
@@ -213,9 +228,13 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             RustdocFingerprint::check_rustdoc_fingerprint(&self)?
         }
 
+        // A root may first be visited as a dependency of another root.
+        let mut forced = HashSet::default();
+        if self.bcx.build_config.force_rebuild {
+            forced.extend(self.bcx.roots.iter().cloned());
+        }
         for unit in &self.bcx.roots {
-            let force_rebuild = self.bcx.build_config.force_rebuild;
-            super::compile(&mut self, &mut queue, unit, exec, force_rebuild)?;
+            super::compile(&mut self, &mut queue, unit, exec, &forced)?;
         }
 
         // Now that we've got the full job queue and we've done all our

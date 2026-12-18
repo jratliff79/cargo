@@ -18,6 +18,7 @@ use cargo_test_support::{Execs, Project, basic_manifest, paths, project, str};
 mod admission;
 mod inspection;
 mod layout;
+mod recovery;
 mod storage;
 mod write;
 
