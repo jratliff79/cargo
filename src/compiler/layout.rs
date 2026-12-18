@@ -320,6 +320,11 @@ impl Layout {
     pub fn build_dir(&self) -> &BuildDirLayout {
         &self.build_dir
     }
+
+    #[cfg(test)]
+    pub(super) fn skip_build_lock_for_test(&mut self, skipped: SkippedLock) {
+        self.build_dir.access = BuildDirAccess::Skipped { skipped };
+    }
 }
 
 /// Orders two directories so that one that contains the other comes first.

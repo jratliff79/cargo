@@ -30,6 +30,8 @@ use crate::util::errors::CargoResult;
 use crate::workspace::PackageId;
 
 mod compilation_files;
+#[cfg(test)]
+mod tests;
 use self::compilation_files::CompilationFiles;
 
 pub use self::compilation_files::{Metadata, OutputFile, UnitHash};

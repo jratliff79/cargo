@@ -82,6 +82,9 @@ fn dirty_hash_write_failure_rebuilds() {
 
 #[cargo_test]
 fn failed_storage_repair_keeps_fresh_unit() {
+    if !locking_supported() {
+        return;
+    }
     let p = registry_project();
     let wrapper = recording_wrapper();
     let check = |controls: &WrapperControls| {
@@ -126,6 +129,9 @@ fn failed_storage_repair_keeps_fresh_unit() {
 
 #[cargo_test]
 fn fresh_storage_hit_does_not_repair_under_shared() {
+    if !locking_supported() {
+        return;
+    }
     let p = registry_project();
     let wrapper = recording_wrapper();
     let check = |locking: Locking| {
@@ -175,6 +181,7 @@ fn fresh_storage_hit_does_not_repair_under_shared() {
 
 #[cargo_test]
 fn storage_toggle_forgets_old_hash() {
+    let supported = locking_supported();
     let wrapper = recording_wrapper();
     for locking in [Locking::Directory, Locking::PerUnit] {
         for without_storage in [WithoutStorage::NotRequested, WithoutStorage::Unavailable] {
@@ -216,14 +223,13 @@ fn storage_toggle_forgets_old_hash() {
             check(&controls, "new").arg("-Zshared-object-storage").run();
             assert!(controls.invocations().is_empty(), "{context}");
             match locking {
-                // An exclusive build stores the new output.
-                Locking::Directory => {
+                // Only an acquired exclusive guard permits a repair.
+                Locking::Directory if supported => {
                     let new_hash = reference_to_existing_object(&bar);
                     assert_ne!(new_hash, old_hash, "{context}");
                     assert_eq!(build_manifests(), [[new_hash]], "{context}");
                 }
-                // A shared reader leaves the unit alone.
-                Locking::PerUnit => {
+                Locking::Directory | Locking::PerUnit => {
                     assert!(!exists(&bar.output_hash()), "{context}");
                     assert_eq!(build_manifests(), [Vec::<String>::new()], "{context}");
                 }

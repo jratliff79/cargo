@@ -757,7 +757,13 @@ pub(crate) mod test_support {
     pub(crate) fn context(root: &Path) -> GlobalContext {
         let mut gctx = GlobalContext::new(Shell::new(), root.to_owned(), root.join("home"));
         gctx.set_search_stop_path(root);
-        gctx.set_env(Default::default());
+        // Workspace fixtures need the selected compiler, but must not
+        // inherit Cargo configuration or build directory overrides.
+        let mut env = cargo_util::collections::HashMap::default();
+        if let Ok(rustc) = gctx.get_env("RUSTC") {
+            env.insert("RUSTC".to_string(), rustc.to_owned());
+        }
+        gctx.set_env(env);
         gctx
     }
 

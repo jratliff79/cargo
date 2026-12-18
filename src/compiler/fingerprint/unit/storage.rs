@@ -11,10 +11,19 @@ use tracing::debug;
 #[cfg(test)]
 use super::test_support::{TestUnit, TestUnitOutputs};
 use crate::compiler::job_queue::JobState;
-use crate::compiler::locking::FreshStoragePolicy;
+use crate::compiler::layout::BuildDirAccess;
 use crate::compiler::shared_storage::SharedStorage;
 use crate::compiler::{BuildRunner, Unit, Work, remove_stale_file};
 use crate::util::errors::CargoResult;
+
+/// What a fresh unit may do when its output directory is missing from
+/// shared storage.
+enum FreshStoragePolicy {
+    /// Only record a valid reference to stored outputs.
+    RegisterOnly,
+    /// Store the output directory again and replace the local reference.
+    AllowRepair,
+}
 
 /// A local file containing the hash of a stored output directory.
 struct UnitOutputReference {
@@ -196,12 +205,11 @@ fn may_have_storage_output(unit: &Unit) -> bool {
 /// Checks whether the output directory of a fresh unit is in shared storage.
 ///
 /// A valid reference to a stored output directory is recorded for the build
-/// manifest. Otherwise, if `policy` allows it, this returns the publisher
-/// that stores the output directory once the fresh unit's work has run.
+/// manifest. Only the exclusive build directory holder can replace files
+/// and write a new reference after the fresh unit's work has run.
 pub(in crate::compiler) fn prepare_fresh_storage(
     build_runner: &mut BuildRunner<'_, '_>,
     unit: &Unit,
-    policy: FreshStoragePolicy,
 ) -> CargoResult<Option<UnitStoragePublisher>> {
     if !may_have_storage_output(unit) {
         return Ok(None);
@@ -220,6 +228,14 @@ pub(in crate::compiler) fn prepare_fresh_storage(
         return Ok(None);
     }
 
+    // A skipped exclusive request still permits ordinary compilation, but
+    // cannot protect a repair against readers of these fresh outputs.
+    let policy = match build_runner.files().layout(unit.kind).build_dir().access() {
+        BuildDirAccess::Exclusive { .. } => FreshStoragePolicy::AllowRepair,
+        BuildDirAccess::Shared { .. } | BuildDirAccess::Skipped { .. } => {
+            FreshStoragePolicy::RegisterOnly
+        }
+    };
     Ok(UnitStoragePublisher::for_fresh_miss(
         policy,
         reference,

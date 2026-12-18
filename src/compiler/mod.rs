@@ -248,7 +248,6 @@ fn compile<'gctx>(
             } else {
                 RebuildPolicy::IfStale
             };
-            let policy = locking.fresh_storage_policy();
             let message_cache_path = build_runner.files().message_cache_path(unit);
             let preparation = UnitPreparation::Compilation {
                 rebuild,
@@ -267,8 +266,7 @@ fn compile<'gctx>(
                     );
                     // Need to link targets on both the dirty and fresh.
                     let work = work.then(link_targets(build_runner, unit, true)?);
-                    let work = match fingerprint::prepare_fresh_storage(build_runner, unit, policy)?
-                    {
+                    let work = match fingerprint::prepare_fresh_storage(build_runner, unit)? {
                         Some(storage_repair) => storage_repair.repair_after(work),
                         None => work,
                     };
