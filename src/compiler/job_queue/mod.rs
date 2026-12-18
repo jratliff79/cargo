@@ -207,7 +207,13 @@ struct DrainState<'gctx> {
     /// The list of jobs that we have not yet started executing, but have
     /// retrieved from the `queue`. We eagerly pull jobs off the main queue to
     /// allow us to request jobserver tokens pretty early.
-    pending_queue: Vec<(Unit, Job, usize)>,
+    pending_queue: Vec<Pending>,
+    pending_fresh: usize,
+    /// Local waiters wake only on the owning job's terminal event.
+    local: HashMap<JobId, Vec<Pending>>,
+    requests: TokenRequests,
+    /// Synchronous replays still have pending messages but use no capacity.
+    workers: HashSet<JobId>,
     print: DiagnosticPrinter<'gctx>,
 
     /// How many jobs we've finished
@@ -215,6 +221,35 @@ struct DrainState<'gctx> {
     per_package_future_incompat_reports: Vec<FutureIncompatReportPackage>,
 
     object_storage_outputs: BTreeSet<String>,
+}
+
+/// Stop asking for tokens after an acquisition error. With `--keep-going`
+/// independent jobs can still use the implicit slot and any tokens in hand.
+enum TokenRequests {
+    Active { outstanding: usize },
+    Failed,
+}
+
+impl TokenRequests {
+    fn receive(&mut self, result: io::Result<Acquired>) -> CargoResult<Acquired> {
+        let token = result
+            .inspect_err(|_| *self = Self::Failed)
+            .context("failed to acquire jobserver token")?;
+        if let Self::Active { outstanding } = self {
+            *outstanding -= 1;
+        }
+        Ok(token)
+    }
+
+    fn request(&mut self, helper: &HelperThread, available: usize, demand: usize) {
+        if let Self::Active { outstanding } = self {
+            while available + *outstanding < demand {
+                trace!("requesting jobserver token");
+                helper.request_token();
+                *outstanding += 1;
+            }
+        }
+    }
 }
 
 /// Count of warnings, used to print a summary after the job succeeds
@@ -358,6 +393,12 @@ enum Artifact {
     /// but the compilation is typically also producing an rlib. We can start
     /// our step, however, before the full rlib is available.
     Metadata,
+}
+
+struct Pending {
+    unit: Unit,
+    job: Job,
+    priority: usize,
 }
 
 enum Message {
@@ -525,6 +566,10 @@ impl<'gctx> JobQueue<'gctx> {
                 .collect(),
             tokens: Vec::new(),
             pending_queue: Vec::new(),
+            pending_fresh: 0,
+            local: HashMap::default(),
+            requests: TokenRequests::Active { outstanding: 0 },
+            workers: HashSet::default(),
             print: DiagnosticPrinter::new(
                 build_runner.bcx.gctx,
                 &build_runner.bcx.rustc().workspace_wrapper,
@@ -566,58 +611,99 @@ impl<'gctx> JobQueue<'gctx> {
 }
 
 impl<'gctx> DrainState<'gctx> {
-    fn spawn_work_if_possible<'s>(
+    fn capacity(&self) -> bool {
+        self.workers.len() < self.tokens.len() + 1
+    }
+
+    /// A collision warning can describe distinct unit locks. Serialize a
+    /// replacement with the other writer and any live consumers of its files.
+    fn conflicting_job(&self, runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<JobId> {
+        if runner.collisions.is_empty() {
+            return None;
+        }
+        let overlaps = |writer: &Unit, reader: &Unit| {
+            let Some(paths) = runner.collisions.get(writer) else {
+                return false;
+            };
+            let overlaps_unit = |other: &Unit| {
+                runner
+                    .collisions
+                    .get(other)
+                    .is_some_and(|outputs| !paths.is_disjoint(outputs))
+            };
+            overlaps_unit(reader)
+                || runner
+                    .unit_deps(reader)
+                    .iter()
+                    .any(|dep| overlaps_unit(&dep.unit))
+        };
+        self.active.iter().find_map(|(&id, active)| {
+            (overlaps(unit, active) || overlaps(active, unit)).then_some(id)
+        })
+    }
+
+    fn dispatch<'s>(
         &mut self,
-        build_runner: &mut BuildRunner<'_, '_>,
-        jobserver_helper: &HelperThread,
+        runner: &mut BuildRunner<'_, '_>,
+        helper: &HelperThread,
         scope: &'s Scope<'s, '_>,
     ) -> CargoResult<()> {
-        // Dequeue as much work as we can, learning about everything
-        // possible that can run. Note that this is also the point where we
-        // start requesting job tokens. Each job after the first needs to
-        // request a token.
         while let Some((unit, job, priority)) = self.queue.dequeue() {
-            // We want to keep the pieces of work in the `pending_queue` sorted
-            // by their priorities, and insert the current job at its correctly
-            // sorted position: following the lower priority jobs, and the ones
-            // with the same priority (since they were dequeued before the
-            // current one, we also keep that relation).
-            let idx = self
-                .pending_queue
-                .partition_point(|&(_, _, p)| p <= priority);
-            self.pending_queue.insert(idx, (unit, job, priority));
-            if self.active.len() + self.pending_queue.len() > 1 {
-                jobserver_helper.request_token();
+            self.enqueue_ready(Pending {
+                unit,
+                job,
+                priority,
+            });
+        }
+        while !self.pending_queue.is_empty() {
+            let pending = if self.capacity() {
+                self.pending_queue.pop().unwrap()
+            } else if self.pending_fresh != 0 {
+                let i = self
+                    .pending_queue
+                    .iter()
+                    .rposition(|p| p.job.freshness().is_fresh())
+                    .unwrap();
+                self.pending_queue.remove(i)
+            } else {
+                break;
+            };
+            let unit = &pending.unit;
+            let fresh = pending.job.freshness().is_fresh();
+            self.pending_fresh -= usize::from(fresh);
+            if let Some(owner) = self.conflicting_job(runner, unit) {
+                trace!(%owner, "waiting for a job with overlapping outputs");
+                self.local.entry(owner).or_default().push(pending);
+                continue;
+            }
+            *self.counts.get_mut(&unit.pkg.package_id()).unwrap() -= 1;
+            // Overlap token acquisition for ready commands with replay.
+            // This turn ends as soon as the cached job finishes.
+            if fresh {
+                self.reserve_tokens(helper, self.worker_demand());
+            }
+            self.note_working_on(
+                runner.bcx.gctx,
+                runner.bcx.ws.root(),
+                unit,
+                pending.job.freshness(),
+            )?;
+            self.run(unit, pending.job, runner, scope);
+            // Replay prints diagnostics inline. Process its warning counts
+            // and terminal message before printing the next unit's output.
+            if fresh {
+                break;
             }
         }
-
-        // Now that we've learned of all possible work that we can execute
-        // try to spawn it so long as we've got a jobserver token which says
-        // we're able to perform some parallel work.
-        // The `pending_queue` is sorted in ascending priority order, and we
-        // remove items from its end to schedule the highest priority items
-        // sooner.
-        while self.has_extra_tokens() && !self.pending_queue.is_empty() {
-            let (unit, job, _) = self.pending_queue.pop().unwrap();
-            *self.counts.get_mut(&unit.pkg.package_id()).unwrap() -= 1;
-            // Print out some nice progress information.
-            // NOTE: An error here will drop the job without starting it.
-            // That should be OK, since we want to exit as soon as
-            // possible during an error.
-            self.note_working_on(
-                build_runner.bcx.gctx,
-                build_runner.bcx.ws.root(),
-                &unit,
-                job.freshness(),
-            )?;
-            self.run(&unit, job, build_runner, scope);
-        }
-
         Ok(())
     }
 
-    fn has_extra_tokens(&self) -> bool {
-        self.active.len() < self.tokens.len() + 1
+    fn enqueue_ready(&mut self, pending: Pending) {
+        let index = self
+            .pending_queue
+            .partition_point(|p| p.priority <= pending.priority);
+        self.pending_fresh += usize::from(pending.job.freshness().is_fresh());
+        self.pending_queue.insert(index, pending);
     }
 
     fn handle_event(
@@ -689,6 +775,12 @@ impl<'gctx> DrainState<'gctx> {
                         trace!("end: {:?}", id);
                         self.finished += 1;
                         let unit = self.active.remove(&id).unwrap();
+                        self.workers.remove(&id);
+                        if let Some(waiters) = self.local.remove(&id) {
+                            for pending in waiters {
+                                self.enqueue_ready(pending);
+                            }
+                        }
                         // An error could add an entry for a `Unit`
                         // with 0 warnings but having fixable
                         // warnings be disallowed
@@ -765,8 +857,7 @@ impl<'gctx> DrainState<'gctx> {
                     .record_unused_externs_for_unit(unit, unused_externs);
             }
             Message::Token(acquired_token) => {
-                let token = acquired_token.context("failed to acquire jobserver token")?;
-                self.tokens.push(token);
+                self.tokens.push(self.requests.receive(acquired_token)?);
             }
             Message::SectionTiming(id, section) => {
                 self.timings.unit_section_timing(build_runner, id, &section);
@@ -794,7 +885,6 @@ impl<'gctx> DrainState<'gctx> {
         if events.is_empty() {
             loop {
                 self.tick_progress();
-                self.tokens.truncate(self.active.len() - 1);
                 match self.messages.pop(Duration::from_millis(500)) {
                     Some(message) => {
                         events.push(message);
@@ -837,23 +927,25 @@ impl<'gctx> DrainState<'gctx> {
         // must be handled in such a way that the loop is still allowed to
         // drain event messages.
         loop {
-            if errors.count == 0 || build_runner.bcx.build_config.keep_going {
-                if let Err(e) = self.spawn_work_if_possible(build_runner, jobserver_helper, scope) {
+            let running = errors.count == 0 || build_runner.bcx.build_config.keep_going;
+            if running {
+                if let Err(e) = self.dispatch(build_runner, jobserver_helper, scope) {
                     self.handle_error(&mut build_runner.bcx.gctx.shell(), &mut errors, e);
+                    continue;
                 }
             }
-
-            // If after all that we're not actually running anything then we're
-            // done!
             if self.active.is_empty() {
                 break;
             }
-
-            // And finally, before we block waiting for the next event, drop any
-            // excess tokens we may have accidentally acquired. Due to how our
-            // jobserver interface is architected we may acquire a token that we
-            // don't actually use, and if this happens just relinquish it back
-            // to the jobserver itself.
+            if self.active.len() == self.workers.len() {
+                let workers = self.workers.len();
+                let demand = if running {
+                    self.worker_demand()
+                } else {
+                    workers
+                };
+                self.reserve_tokens(jobserver_helper, demand);
+            }
             for event in self.wait_for_events() {
                 if let Err(event_err) = self.handle_event(build_runner, event) {
                     self.handle_error(&mut build_runner.bcx.gctx.shell(), &mut errors, event_err);
@@ -1057,6 +1149,7 @@ impl<'gctx> DrainState<'gctx> {
                 doit(Some(&self.diag_dedupe));
             }
             false => {
+                self.workers.insert(id);
                 scope.spawn(move || doit(None));
             }
         }
@@ -1335,6 +1428,17 @@ feature resolver. Try updating to diesel 1.4.8 to fix this error.
 ",
         )?;
         Ok(())
+    }
+
+    fn reserve_tokens(&mut self, helper: &HelperThread, demand: usize) {
+        // Already running jobs still own their slots if the limit falls.
+        self.tokens
+            .truncate(demand.max(self.workers.len()).saturating_sub(1));
+        self.requests.request(helper, self.tokens.len() + 1, demand);
+    }
+
+    fn worker_demand(&self) -> usize {
+        self.workers.len() + self.pending_queue.len() - self.pending_fresh
     }
 }
 
