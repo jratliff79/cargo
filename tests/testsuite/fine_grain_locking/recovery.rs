@@ -77,7 +77,70 @@ fn conflicting_readers_make_progress() {
     assert!(b.compiled("right"));
 }
 
-/// Limit the number of active workers without falling back to directory exclusion.
+/// Once the writer defers, make its next probe hit EMFILE. Keeping only
+/// stdin, stdout and stderr available also prevents the exclusive retry
+/// from opening its files. This must be a hard error after a single retry.
+#[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
+#[cargo_test]
+fn descriptor_pressure_after_inspection() {
+    if !locking_supported() {
+        return;
+    }
+    let p = project()
+        .file("src/lib.rs", r#"pub const S: &str = env!("VALUE");"#)
+        .build();
+    let check = |value: &str| {
+        let mut cmd = p.cargo("check -v -Zfine-grain-locking");
+        cmd.masquerade_as_nightly_cargo(&["fine-grain-locking"])
+            .env("VALUE", value);
+        cmd
+    };
+    check("old").run();
+    let unit = UnitFiles::find(&p.build_dir(), "foo");
+    let before = unit.snapshot();
+    // A reader would let the conflict deadline race the limit change.
+    // Waiting on a lone writer cannot form a cycle.
+    let directory = UnitReader::lock(&p.build_dir().join("debug/.cargo-build-lock"));
+    let writer = Probe::Exclusive.try_lock(&unit.lock()).unwrap();
+    let mut child = CargoProcess::spawn(check("new"), &WrapperControls::new());
+    child.wait_for_stderr("waiting for unit lock");
+
+    set_descriptor_limit(&child, 3);
+    // A regression that opens the directory on retry must fail an
+    // assertion instead of waiting on the test's reader.
+    drop(directory);
+    let result = child.wait();
+    assert_eq!(result.status.code(), Some(101), "{}", result.stderr);
+    assert_eq!(
+        result
+            .stderr
+            .matches("insufficient file descriptors for unit locks")
+            .count(),
+        1,
+        "{}",
+        result.stderr
+    );
+    assert!(
+        result
+            .stderr
+            .contains(&format!("os error {}", libc::EMFILE)),
+        "{}",
+        result.stderr
+    );
+    assert!(
+        !result.stderr.contains("contention on unit lock"),
+        "{}",
+        result.stderr
+    );
+    assert_eq!(unit.snapshot(), before);
+    drop(writer);
+    check("new").run();
+    unit.assert_published();
+}
+
+/// All jobs start dirty, each with its own vacant guard slot. Executable
+/// roots retain their guards through finalization, so the worker budget
+/// shrinks even when earlier commands finish.
 #[cfg(target_os = "linux")]
 #[cargo_test]
 fn descriptor_budget_bounds_running_commands() {
@@ -118,12 +181,15 @@ fn descriptor_budget_bounds_running_commands() {
         .find(|line| line.contains("unit lock descriptor budget"))
         .unwrap();
     assert_eq!(budget_field(budget, "keys="), names.len());
-    let peak = budget_field(budget, "workers=");
     let limit = budget_field(budget, "limit=");
     assert_eq!(limit, 96, "{budget}");
-    let available = limit - budget_field(budget, "occupied=") - names.len() - 32;
-    assert_eq!(peak, (available / 4).min((available + 16) / 8), "{budget}");
-    assert!((1..16).contains(&peak), "{budget}");
+    let slots = limit - budget_field(budget, "occupied=") - 32;
+    // Initially each worker also needs one guard. Lending allows more
+    // jobs to start than the steady limit once every guard is held.
+    // Include the guard in both the running and simultaneous spawn bounds.
+    let peak = (slots / 5).min((slots + 16) / 9);
+    let floor = budget_field(budget, "base_workers=");
+    assert!(floor > 0 && peak > floor && peak < 16, "{budget}");
     build.wait_for_stderr("due to the file descriptor limit");
     build.wait_until("full initial worker capacity", || {
         controls.pending().unwrap().len() >= peak
@@ -140,7 +206,7 @@ fn descriptor_budget_bounds_running_commands() {
             started += 1;
             active += 1;
             assert!(
-                active <= peak,
+                active * 4 + started <= slots && active * 8 + started <= slots + 16,
                 "{line}, {active} workers after {started} starts, {budget}"
             );
         } else if line.contains("cargo::compiler::job_queue: end: JobId(") {
@@ -149,6 +215,65 @@ fn descriptor_budget_bounds_running_commands() {
     }
     assert_eq!(started, names.len());
     assert_eq!(active, 0);
+}
+
+/// Two workers and their guards fit exactly, even though the budget
+/// for the next command falls below the number of running workers.
+#[cfg(target_os = "linux")]
+#[cargo_test]
+fn descriptor_budget_does_not_report_running_jobs_as_limited() {
+    if !locking_supported() {
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            &(basic_manifest("foo", "1.0.0") + "\n[dependencies]\na={path='a'}\nb={path='b'}\n"),
+        )
+        .file("src/lib.rs", "")
+        .file("a/Cargo.toml", &basic_manifest("a", "1.0.0"))
+        .file("a/src/lib.rs", WARNING_LIB)
+        .file("b/Cargo.toml", &basic_manifest("b", "1.0.0"))
+        .file("b/src/lib.rs", WARNING_LIB)
+        .build();
+    let wrapper = recording_wrapper();
+    let check = |controls: &WrapperControls, limit: usize, variant: &str| {
+        let mut cmd = limited_cargo(&p, limit);
+        cmd.args(&["check", "-v", "-j4", "-Zfine-grain-locking"])
+            .env("RUSTC_WRAPPER", &wrapper)
+            .env("WRAPPER_DIR", &controls.dir)
+            .env("VARIANT", variant)
+            .env("CARGO_LOG", "cargo::compiler::locking=debug")
+            .masquerade_as_nightly_cargo(&["fine-grain-locking"]);
+        cmd
+    };
+    let controls = WrapperControls::new();
+    let warm = CargoProcess::spawn(check(&controls, 96, "old"), &controls).wait();
+    assert!(warm.status.success(), "{}", warm.stderr);
+    let budget = warm
+        .stderr
+        .lines()
+        .find(|line| line.contains("unit lock descriptor budget"))
+        .unwrap();
+    let limit = budget_field(budget, "occupied=") + 32 + 2 * 5;
+
+    let controls = WrapperControls::new();
+    let mut cmd = check(&controls, limit, "new");
+    cmd.env("WRAPPER_PAUSE", "a,b");
+    let mut build = CargoProcess::spawn(cmd, &controls);
+    for name in ["a", "b"] {
+        build.wait_entered(name);
+    }
+    for name in ["a", "b"] {
+        controls.resume(name);
+    }
+    let exit = build.wait();
+    assert!(exit.status.success(), "{}", exit.stderr);
+    assert!(
+        !exit.stderr.contains("due to the file descriptor limit"),
+        "{}",
+        exit.stderr
+    );
 }
 
 /// An over-budget plan must request directory exclusion before any unit
@@ -576,7 +701,7 @@ fn assert_retry_budget(retry: &str, expected_limit: usize) {
         .saturating_sub(field("occupied="))
         .saturating_sub(32);
     assert_eq!(
-        field("workers="),
+        field("base_workers="),
         (available / 4).min((available + 16) / 8).max(1),
         "{budget}"
     );

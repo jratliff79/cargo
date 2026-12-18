@@ -277,7 +277,10 @@ pub(super) struct UnitLocks {
     /// Missing a planning observation, directly or through a fingerprint edge.
     deferred: HashMap<UnitIndex, DeferredInspection>,
     unresolved: HashSet<UnitIndex>,
-    worker_limit: Option<usize>,
+    /// Descriptor slots left for workers after charging the guard budget.
+    worker_slots: Option<usize>,
+    /// Reserved physical keys with no live guard. Unsupported keys give no credit.
+    vacant_keys: usize,
     retained_writers: usize,
 }
 
@@ -319,6 +322,7 @@ impl UnitLocks {
                     Protection::Busy | Protection::Idle => {
                         match probe_unit(keys.path(key), access)? {
                             UnitProbe::Acquired { guard } => {
+                                self.vacant_keys -= 1;
                                 group.protection = Protection::Held { guard };
                                 self.retained_writers += 1;
                             }
@@ -378,6 +382,7 @@ impl UnitLocks {
                         } else {
                             Reader::Idle
                         };
+                        self.vacant_keys -= 1;
                         group.protection = Protection::Held { guard };
                         Ok(SharedProbe::Ready(prior))
                     }
@@ -423,6 +428,7 @@ impl UnitLocks {
             if access == UnitAccess::Write {
                 self.retained_writers -= 1;
             }
+            self.vacant_keys += 1;
             group.protection = Protection::Idle;
         }
     }
@@ -491,6 +497,7 @@ impl UnitLocks {
             let protection = match probe {
                 UnitProbe::Acquired { guard } => Protection::Held { guard },
                 UnitProbe::Busy { .. } => {
+                    self.vacant_keys += 1;
                     for &member in keys.members(key) {
                         self.deferred.insert(member, DeferredInspection::Busy);
                     }
@@ -506,7 +513,7 @@ impl UnitLocks {
                 remaining: keys.members(key).len(),
             });
         }
-        self.worker_limit = budget.slots().map(worker_capacity);
+        self.worker_slots = budget.slots();
         self.attempt = Some(Arc::default());
         self.keys = Some(keys);
         Ok(None)
@@ -574,7 +581,7 @@ impl UnitLocks {
     pub(super) fn recover(&mut self, recovery: Recovery, layouts: usize) {
         // Directory exclusion removes the unit guards, but concurrent
         // commands still need descriptors. Measure again under the new locks.
-        self.worker_limit = worker_slots(0, layouts).map(worker_capacity);
+        self.worker_slots = worker_slots(0, layouts);
         self.unresolved = recovery.unresolved;
     }
 
@@ -609,6 +616,7 @@ impl UnitLocks {
             Reader::Idle => Protection::Idle,
             Reader::Retained => return,
         };
+        self.vacant_keys += 1;
     }
 
     pub(super) fn reused(
@@ -685,6 +693,7 @@ impl UnitLocks {
                         .as_ref()
                         .unwrap()
                         .share(guard, share)
+                        .inspect_err(|_| self.vacant_keys += 1)
                         .with_context(|| {
                             format!(
                                 "lost exclusive access while sharing unit lock `{}`",
@@ -723,6 +732,13 @@ impl UnitLocks {
     }
 
     pub(super) fn worker_limit(&self) -> usize {
-        self.worker_limit.unwrap_or(usize::MAX)
+        // A probe can reclaim one vacant slot and start a worker. Charge
+        // both before admission. The next limit may fall below the number
+        // running, but their descriptors still fit until a worker finishes.
+        // A completion can also borrow one temporary reader to sample
+        // a pending consumer. That descriptor uses the transient reserve.
+        self.worker_slots.map_or(usize::MAX, |slots| {
+            worker_capacity(slots.saturating_add(self.vacant_keys.saturating_sub(1)))
+        })
     }
 }

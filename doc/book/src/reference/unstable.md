@@ -1789,8 +1789,9 @@ again, and Cargo may repeat diagnostics and JSON messages for individual
 units.
 
 A low file descriptor limit can also reduce the number of jobs Cargo runs
-at once. Use `-v` to see when Cargo limits parallel jobs or retries.
-`cargo fix` requests exclusive access from the start.
+at once, including during the retry. Use `-v` to see when Cargo limits
+parallel jobs or retries. `cargo fix` requests exclusive access from the
+start.
 
 On filesystems where Cargo skips locking, such as NFS, other builds may
 still change files concurrently. If Cargo needs to retry and cannot lock

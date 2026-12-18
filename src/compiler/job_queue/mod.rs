@@ -1145,14 +1145,15 @@ impl<'gctx> DrainState<'gctx> {
             let demand = if admitting {
                 let ready = self.worker_demand();
                 let limit = build_runner.locks.worker_limit();
-                if !reported_limit && limit < ready && limit < build_runner.bcx.jobs() as usize {
+                // Lending a vacant guard slot can put the current limit
+                // below the number of jobs already running. Only report
+                // the limit if it prevents starting another ready job.
+                let wanted = ready.min(build_runner.bcx.jobs() as usize);
+                if !reported_limit && workers < wanted && limit < wanted {
                     reported_limit = true;
                     let gctx = build_runner.bcx.gctx;
                     let result = gctx.shell().verbose(|shell| {
-                        shell.status(
-                            "Limiting",
-                            format!("parallel jobs to {limit} due to the file descriptor limit"),
-                        )
+                        shell.status("Limiting", "parallel jobs due to the file descriptor limit")
                     });
                     if let Err(error) = result {
                         self.handle_error(&mut gctx.shell(), &mut errors, error);
