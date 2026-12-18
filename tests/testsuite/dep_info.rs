@@ -40,6 +40,37 @@ fn build_dep_info() {
     }
 }
 
+// This test needs a filesystem that accepts non-UTF-8 filenames.
+#[cfg(target_os = "linux")]
+#[cargo_test]
+fn renders_unused_dep_info() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    // rustc sees the UTF-8 symlink, but Cargo canonicalizes the path for the
+    // fingerprint. Only an output `.d` file would need to render that path.
+    let input = OsStr::from_bytes(b"input-\xff");
+    let p = project()
+        .file(
+            "src/lib.rs",
+            r#"const _: &[u8] = include_bytes!("../input");"#,
+        )
+        .file(input, "data")
+        .symlink(input, "input")
+        .build();
+
+    for cmd in ["check", "check -v", "build"] {
+        p.cargo(cmd)
+            .with_status(101)
+            .with_stderr_data(str![[r#"
+...
+[ERROR] path [..]input-[..] not utf-8
+...
+"#]])
+            .run();
+    }
+}
+
 #[cargo_test]
 fn build_dep_info_lib() {
     let p = project()
