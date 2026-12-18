@@ -1759,7 +1759,28 @@ panic = "immediate-abort"
 
 * Tracking Issue: [#4282](https://github.com/rust-lang/cargo/issues/4282)
 
-Use fine grain locking instead of locking the entire build cache.
+With `-Zfine-grain-locking`, Cargo can share the build directory with other
+builds. Cargo takes a shared lock before inspecting a unit's existing files
+and an exclusive lock before rebuilding it. Cargo runs units that share a
+lock, such as documentation targets in the same package, one at a time.
+Cargo keeps the locks protecting completed outputs until it finishes using
+them.
+
+If a unit is busy during inspection, Cargo can retry once with exclusive
+access to the build directory. It can also retry when builds might be
+waiting on one another, when Cargo cannot safely check a dependency with
+`--compile-time-deps`, or when there are too few file descriptors for the
+unit locks. Cargo waits for running commands to finish and releases its
+locks before retrying. Build commands may run again, and Cargo may repeat
+diagnostics and JSON messages for individual units.
+
+A low file descriptor limit can also reduce the number of jobs Cargo runs
+at once. Use `-v` to see when Cargo limits parallel jobs or retries.
+`cargo fix` requests exclusive access from the start.
+
+On filesystems where Cargo skips locking, such as NFS, other builds may
+still change files concurrently. If Cargo needs to retry and cannot lock
+every required build directory exclusively, the build fails.
 
 A build can fail or be interrupted after rebuilding a dependency but before
 starting a dependent. The next build relies on filesystem timestamps to
