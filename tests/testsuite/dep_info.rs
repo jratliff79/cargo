@@ -43,7 +43,7 @@ fn build_dep_info() {
 // This test needs a filesystem that accepts non-UTF-8 filenames.
 #[cfg(target_os = "linux")]
 #[cargo_test]
-fn renders_unused_dep_info() {
+fn skips_rendering_unused_dep_info() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
@@ -59,16 +59,15 @@ fn renders_unused_dep_info() {
         .symlink(input, "input")
         .build();
 
-    for cmd in ["check", "check -v", "build"] {
-        p.cargo(cmd)
-            .with_status(101)
-            .with_stderr_data(str![[r#"
-...
-[ERROR] path [..]input-[..] not utf-8
-...
+    p.cargo("check").run();
+    p.cargo("check -v")
+        .with_stderr_data(str![[r#"
+[FRESH] foo [..]
+[FINISHED] [..]
+
 "#]])
-            .run();
-    }
+        .run();
+    p.cargo("build").run();
 }
 
 #[cargo_test]
