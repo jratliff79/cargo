@@ -9,6 +9,7 @@ use cargo_util::collections::{HashSet, IndexMap, IndexSet};
 use cargo_util::paths;
 use cargo_util_terminal::report::Level;
 
+use crate::compiler::layout::{ArtifactDirUse, BuildDirUse};
 use crate::compiler::trim_paths;
 use crate::compiler::{CompileKind, CompileMode, Layout, RustcTargetData};
 use crate::ops;
@@ -199,13 +200,25 @@ fn clean_specs(
     let target_data = RustcTargetData::new(ws, &requested_kinds)?;
     let (pkg_set, resolve) = ops::resolve_ws(ws, dry_run)?;
     let prof_dir_name = profiles.get_dir_name();
-    let host_layout = Layout::new(ws, None, &prof_dir_name, true, true)?;
+    let host_layout = Layout::new(
+        ws,
+        None,
+        &prof_dir_name,
+        ArtifactDirUse::Exclusive,
+        BuildDirUse::Exclusive,
+    )?;
     // Convert requested kinds to a Vec of layouts.
     let target_layouts: Vec<(CompileKind, Layout)> = requested_kinds
         .into_iter()
         .filter_map(|kind| match kind {
             CompileKind::Target(target) => {
-                match Layout::new(ws, Some(target), &prof_dir_name, true, true) {
+                match Layout::new(
+                    ws,
+                    Some(target),
+                    &prof_dir_name,
+                    ArtifactDirUse::Exclusive,
+                    BuildDirUse::Exclusive,
+                ) {
                     Ok(layout) => Some(Ok((kind, layout))),
                     Err(e) => Some(Err(e)),
                 }

@@ -17,7 +17,7 @@ use super::RustdocFingerprint;
 use super::custom_build::{self, BuildDeps, BuildScriptOutputs, BuildScripts};
 use super::fingerprint::{Checksum, Fingerprint};
 use super::job_queue::JobQueue;
-use super::layout::Layout;
+use super::layout::{ArtifactDirUse, BuildDirUse, Layout};
 use super::lto::Lto;
 use super::unit_graph::UnitDep;
 use super::unused_deps::UnusedDepState;
@@ -43,6 +43,7 @@ pub use self::compilation_files::{Metadata, OutputFile, UnitHash};
 pub struct BuildRunner<'a, 'gctx> {
     /// Mostly static information about the build task.
     pub bcx: &'a BuildContext<'a, 'gctx>,
+    build_dir_use: BuildDirUse,
     /// A large collection of information about the result of the entire compilation.
     pub compilation: Compilation<'gctx>,
     /// Output from build scripts, updated after each build script runs.
@@ -107,6 +108,11 @@ pub struct BuildRunner<'a, 'gctx> {
 }
 
 impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
+    /// The requested locking policy for this build.
+    pub(super) fn build_dir_use(&self) -> BuildDirUse {
+        self.build_dir_use
+    }
+
     pub fn new(bcx: &'a BuildContext<'a, 'gctx>) -> CargoResult<Self> {
         // Load up the jobserver that we'll use to manage our parallelism. This
         // is the same as the GNU make implementation of a jobserver, and
@@ -128,6 +134,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
 
         Ok(Self {
             bcx,
+            build_dir_use: BuildDirUse::from_gctx(bcx.gctx),
             compilation: Compilation::new(bcx)?,
             build_script_outputs: Arc::new(Mutex::new(BuildScriptOutputs::default())),
             build_explicit_deps: HashMap::default(),
@@ -424,24 +431,25 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     #[tracing::instrument(skip_all)]
     pub fn prepare_units(&mut self) -> CargoResult<()> {
         let dest = self.bcx.profiles.get_dir_name();
-        // We try to only lock the artifact-dir if we need to.
-        // For example, `cargo check` does not write any files to the artifact-dir so we don't need
-        // to lock it.
-        let must_take_artifact_dir_lock = match self.bcx.build_config.intent {
-            UserIntent::Check { .. } => {
-                // Generally cargo check does not need to take the artifact-dir lock but there is
-                // one exception: If check has `--timings` we still need to lock artifact-dir since
-                // we will output the report files.
-                self.bcx.build_config.timing_report
+        // A check only writes to the artifact directory for a timing report.
+        let artifact_dir_use = match self.bcx.build_config.intent {
+            UserIntent::Check { .. } if !self.bcx.build_config.timing_report => {
+                ArtifactDirUse::Unused
             }
-            UserIntent::Build
+            UserIntent::Check { .. }
+            | UserIntent::Build
             | UserIntent::Test
             | UserIntent::Doc { .. }
             | UserIntent::Doctest
-            | UserIntent::Bench => true,
+            | UserIntent::Bench => ArtifactDirUse::Exclusive,
         };
-        let host_layout =
-            Layout::new(self.bcx.ws, None, &dest, must_take_artifact_dir_lock, false)?;
+        let host_layout = Layout::new(
+            self.bcx.ws,
+            None,
+            &dest,
+            artifact_dir_use,
+            self.build_dir_use,
+        )?;
         let mut targets = HashMap::default();
         for kind in self.bcx.all_kinds.iter() {
             if let CompileKind::Target(target) = *kind {
@@ -449,8 +457,8 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                     self.bcx.ws,
                     Some(target),
                     &dest,
-                    must_take_artifact_dir_lock,
-                    false,
+                    artifact_dir_use,
+                    self.build_dir_use,
                 )?;
                 targets.insert(target, layout);
             }

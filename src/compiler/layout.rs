@@ -17,9 +17,10 @@
 //!     # The target is omitted if not explicitly specified.
 //!     [<target>]/<profile>/ # e.g. `debug` / `release`
 //!
-//!         # File used to lock the directory to prevent multiple cargo processes
-//!         # from using it at the same time.
+//!         # Shared for compatibility with older Cargo versions.
 //!         .cargo-lock
+//!         # Exclusive when writing final artifacts or a timing report.
+//!         .cargo-artifact-lock
 //!
 //!         # Root directory for all compiled examples.
 //!         examples/
@@ -50,9 +51,8 @@
 //!     # The target is omitted if not explicitly specified.
 //!     [<target>]/<profile>/ # e.g. `debug` / `release`
 //!
-//!         # File used to lock the directory to prevent multiple cargo processes
-//!         # from using it at the same time.
-//!         .cargo-lock
+//!         # Exclusive unless individual build units are locked separately.
+//!         .cargo-build-lock
 //!
 //!         # Directory used to store incremental data for the compiler (when
 //!         # incremental is enabled.
@@ -118,10 +118,35 @@ use std::path::{Path, PathBuf};
 
 use cargo_util::paths;
 
+use crate::GlobalContext;
 use crate::compiler::CompileTarget;
 use crate::util::flock::is_on_nfs_mount;
 use crate::util::{CargoResult, FileLock};
 use crate::workspace::Workspace;
+
+/// How the runner coordinates writes to intermediate outputs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BuildDirUse {
+    Exclusive,
+    FineGrained,
+}
+
+impl BuildDirUse {
+    pub(super) fn from_gctx(gctx: &GlobalContext) -> Self {
+        if gctx.cli_unstable().fine_grain_locking {
+            Self::FineGrained
+        } else {
+            Self::Exclusive
+        }
+    }
+}
+
+/// Whether this invocation writes to the artifact directory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ArtifactDirUse {
+    Unused,
+    Exclusive,
+}
 
 /// Contains the paths of all target output locations.
 ///
@@ -129,7 +154,8 @@ use crate::workspace::Workspace;
 pub struct Layout {
     artifact_dir: Option<ArtifactDirLayout>,
     build_dir: BuildDirLayout,
-    _lock: Option<FileLock>,
+    /// Result of requesting shared access to the legacy artifact lock, even for checks.
+    _legacy_lock: Option<FileLock>,
 }
 
 impl Layout {
@@ -139,12 +165,12 @@ impl Layout {
     ///
     /// `dest` should be the final artifact directory name. Currently either
     /// "debug" or "release".
-    pub fn new(
+    pub(crate) fn new(
         ws: &Workspace<'_>,
         target: Option<CompileTarget>,
         dest: &str,
-        must_take_artifact_dir_lock: bool,
-        must_take_build_dir_lock_exclusively: bool,
+        artifact_dir_use: ArtifactDirUse,
+        build_dir_use: BuildDirUse,
     ) -> CargoResult<Layout> {
         let mut root = ws.target_dir();
         let mut build_root = ws.build_dir();
@@ -173,25 +199,23 @@ impl Layout {
         let build_dir_lock = if is_on_nfs_mount(build_root.as_path_unlocked()) {
             None
         } else {
-            if ws.gctx().cli_unstable().fine_grain_locking && !must_take_build_dir_lock_exclusively
-            {
-                Some(build_dest.open_ro_shared_create(
+            Some(match build_dir_use {
+                BuildDirUse::FineGrained => build_dest.open_ro_shared_create(
                     ".cargo-build-lock",
                     ws.gctx(),
                     "build directory",
-                )?)
-            } else {
-                Some(build_dest.open_rw_exclusive_create(
+                )?,
+                BuildDirUse::Exclusive => build_dest.open_rw_exclusive_create(
                     ".cargo-build-lock",
                     ws.gctx(),
                     "build directory",
-                )?)
-            }
+                )?,
+            })
         };
         let build_root = build_root.into_path_unlocked();
         let build_dest = build_dest.as_path_unlocked();
 
-        // We take a shared lock on `.cargo-lock` to make sure we don't run currently with
+        // We take a shared lock on `.cargo-lock` to make sure we don't run concurrently with
         // older versions of Cargo (including tools that use Cargo as a library) that don't support
         // `.cargo-build-lock`.
         let lock = if is_on_nfs_mount(root.as_path_unlocked()) {
@@ -200,7 +224,7 @@ impl Layout {
             Some(dest.open_ro_shared_create(".cargo-lock", ws.gctx(), "artifact directory")?)
         };
 
-        let artifact_dir = if must_take_artifact_dir_lock {
+        let artifact_dir = if artifact_dir_use == ArtifactDirUse::Exclusive {
             // For now we don't do any more finer-grained locking on the artifact
             // directory, so just lock the entire thing for the duration of this
             // compile.
@@ -234,7 +258,7 @@ impl Layout {
                 tmp: build_root.join("tmp"),
                 _lock: build_dir_lock,
             },
-            _lock: lock,
+            _legacy_lock: lock,
         })
     }
 
@@ -271,8 +295,7 @@ pub struct ArtifactDirLayout {
     doc: PathBuf,
     /// The directory for --timings output
     timings: PathBuf,
-    /// The lockfile for a build (`.cargo-lock`). Will be unlocked when this
-    /// struct is `drop`ped.
+    /// Result of requesting exclusive access to `.cargo-artifact-lock`.
     _lock: Option<FileLock>,
 }
 
@@ -311,11 +334,7 @@ pub struct BuildDirLayout {
     incremental: PathBuf,
     /// The directory for temporary data of integration tests and benches
     tmp: PathBuf,
-    /// The lockfile for a build (`.cargo-lock`). Will be unlocked when this
-    /// struct is `drop`ped.
-    ///
-    /// Will be `None` when the build-dir and target-dir are the same path as we cannot
-    /// lock the same path twice.
+    /// Lock on `.cargo-build-lock`, even when both roots coincide.
     _lock: Option<FileLock>,
 }
 

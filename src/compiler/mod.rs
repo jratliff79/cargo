@@ -204,11 +204,12 @@ fn compile<'gctx>(
         return Ok(());
     }
 
-    let locking = if build_runner.bcx.gctx.cli_unstable().fine_grain_locking {
-        let key = build_runner.lock_manager.lock_shared(build_runner, unit)?;
-        UnitLocking::PerUnit { key }
-    } else {
-        UnitLocking::Directory
+    let locking = match build_runner.build_dir_use() {
+        layout::BuildDirUse::Exclusive => UnitLocking::Directory,
+        layout::BuildDirUse::FineGrained => {
+            let key = build_runner.lock_manager.lock_shared(build_runner, unit)?;
+            UnitLocking::PerUnit { key }
+        }
     };
 
     match build_runner
