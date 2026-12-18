@@ -24,7 +24,7 @@
 //!
 //!   1. The mtime of a Unit's invocation timestamp is compared to the
 //!      invocation timestamps of all its dependencies (see
-//!      [`check_filesystem`]). If any output is missing, or the unit's
+//!      [`evaluate_filesystem`]). If any output is missing, or the unit's
 //!      timestamp is older than a dependency's, then the unit is dirty.
 //!   2. The mtime of a Unit's source files is compared to the mtime of its
 //!      dep-info file in the fingerprint directory (see [`find_stale_file`]).
@@ -360,7 +360,7 @@
 //!
 //! See the [`A-rebuild-detection`] label on the issue tracker for more.
 //!
-//! [`check_filesystem`]: Fingerprint::check_filesystem
+//! [`evaluate_filesystem`]: Fingerprint::evaluate_filesystem
 //! [`Metadata`]: crate::compiler::Metadata
 //! [`Metadata::unit_id`]: crate::compiler::Metadata::unit_id
 //! [`Metadata::c_metadata`]: crate::compiler::Metadata::c_metadata
@@ -820,7 +820,7 @@ impl<'de> Deserialize<'de> for DepFingerprint {
 /// mentioned in the above module docs, we don't want to hash absolute paths or
 /// mtime information.
 ///
-/// Also note that a `LocalFingerprint` is used in `check_filesystem` to detect
+/// Also note that a `LocalFingerprint` is used in `evaluate_filesystem` to detect
 /// when the filesystem contains stale information (based on mtime currently).
 /// The paths here don't change much between compilations but they're used as
 /// inputs when we probe the filesystem looking at information.
@@ -1261,16 +1261,13 @@ impl Fingerprint {
         DirtyReason::NothingObvious
     }
 
-    /// Dynamically inspect the local filesystem to update the `fs_status` field
-    /// of this `Fingerprint`.
-    ///
-    /// This function is used just after a `Fingerprint` is constructed to check
-    /// the local state of the filesystem and propagate any dirtiness from
-    /// dependencies up to this unit as well. This function assumes that the
-    /// unit starts out as [`FsStatus::Stale`] and then it will optionally switch
-    /// it to `UpToDate` if it can.
-    fn check_filesystem(
-        &mut self,
+    /// Inspect an input snapshot without committing a freshness decision.
+    /// During planning dependencies carry their own status. A later check
+    /// can instead supply the results of completed jobs.
+    fn evaluate_filesystem<'a>(
+        &'a self,
+        local: &[LocalFingerprint],
+        dependency_status: impl Fn(&'a Fingerprint) -> &'a FsStatus,
         mtime_cache: &mut HashMap<PathBuf, FileTime>,
         checksum_cache: &mut HashMap<PathBuf, Checksum>,
         pkg: &Package,
@@ -1279,9 +1276,7 @@ impl Fingerprint {
         cargo_exe: &Path,
         gctx: &GlobalContext,
         timestamp_file: &Path,
-    ) -> CargoResult<()> {
-        assert!(!self.fs_status.up_to_date());
-
+    ) -> CargoResult<FsStatus> {
         let pkg_root = pkg.root();
 
         for output in self.outputs.iter() {
@@ -1291,29 +1286,26 @@ impl Fingerprint {
                 let item = StaleItem::FailedToReadMetadata {
                     path: output.clone(),
                 };
-                self.fs_status = FsStatus::StaleItem(item);
-                return Ok(());
+                return Ok(FsStatus::StaleItem(item));
             }
         }
         if self.outputs.is_empty() {
             // We had no output files. This means we're an overridden build
             // script and we're just always up to date because we aren't
             // watching the filesystem.
-            self.fs_status = FsStatus::UpToDate { mtime: None };
-            return Ok(());
+            return Ok(FsStatus::UpToDate { mtime: None });
         }
 
         let Ok(mtime) = paths::mtime(timestamp_file) else {
             let item = StaleItem::FailedToReadMetadata {
                 path: timestamp_file.to_path_buf(),
             };
-            self.fs_status = FsStatus::StaleItem(item);
-            return Ok(());
+            return Ok(FsStatus::StaleItem(item));
         };
         debug!("mtime for {pkg_root:?} is {mtime:?}");
 
         for dep in self.deps.iter() {
-            let dep_mtime = match &dep.fingerprint.fs_status {
+            let dep_mtime = match dependency_status(&dep.fingerprint) {
                 FsStatus::UpToDate { mtime: Some(mtime) } => *mtime,
                 // If our dependency is up to date and has no filesystem
                 // interactions, then we can move on to the next dependency.
@@ -1323,10 +1315,9 @@ impl Fingerprint {
                 | FsStatus::StaleItem(_)
                 | FsStatus::StaleDependency { .. }
                 | FsStatus::StaleDepFingerprint { .. } => {
-                    self.fs_status = FsStatus::StaleDepFingerprint {
+                    return Ok(FsStatus::StaleDepFingerprint {
                         unit: dep.fingerprint.index,
-                    };
-                    return Ok(());
+                    });
                 }
             };
 
@@ -1343,13 +1334,11 @@ impl Fingerprint {
                     dep.name, dep_mtime, mtime, pkg_root
                 );
 
-                self.fs_status = FsStatus::StaleDependency {
+                return Ok(FsStatus::StaleDependency {
                     unit: dep.fingerprint.index,
                     dep_mtime,
                     max_mtime: mtime,
-                };
-
-                return Ok(());
+                });
             }
         }
 
@@ -1357,7 +1346,7 @@ impl Fingerprint {
         // all our `LocalFingerprint` information to see if we have any stale
         // files for this package itself. If we do find something log a helpful
         // message and bail out so we stay stale.
-        for local in self.local.get_mut().unwrap().iter() {
+        for local in local {
             if let Some(item) = local.find_stale_item(
                 mtime_cache,
                 checksum_cache,
@@ -1368,20 +1357,35 @@ impl Fingerprint {
                 gctx,
             )? {
                 item.log();
-                self.fs_status = FsStatus::StaleItem(item);
-                return Ok(());
+                return Ok(FsStatus::StaleItem(item));
             }
         }
 
         // Everything was up to date! Record such.
-        self.fs_status = FsStatus::UpToDate { mtime: Some(mtime) };
         debug!("filesystem up-to-date {:?}", pkg_root);
 
-        Ok(())
+        Ok(FsStatus::UpToDate { mtime: Some(mtime) })
     }
 }
 
 impl hash::Hash for Fingerprint {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        FingerprintInputs {
+            fingerprint: self,
+            local: &self.local.lock().unwrap(),
+        }
+        .hash(h);
+    }
+}
+
+/// A build script's directives may differ from those used during planning.
+/// Keep speculative inputs separate from the fingerprint shared with jobs.
+struct FingerprintInputs<'a> {
+    fingerprint: &'a Fingerprint,
+    local: &'a [LocalFingerprint],
+}
+
+impl Hash for FingerprintInputs<'_> {
     fn hash<H: Hasher>(&self, h: &mut H) {
         let Fingerprint {
             rustc,
@@ -1391,7 +1395,7 @@ impl hash::Hash for Fingerprint {
             profile,
             path,
             ref deps,
-            ref local,
+            local: _,
             ref rustflags,
             config,
             compile_kind,
@@ -1399,8 +1403,7 @@ impl hash::Hash for Fingerprint {
             index: _,
             fs_status: _,
             outputs: _,
-        } = *self;
-        let local = local.lock().unwrap();
+        } = *self.fingerprint;
         (
             rustc,
             features,
@@ -1408,7 +1411,7 @@ impl hash::Hash for Fingerprint {
             target,
             path,
             profile,
-            &*local,
+            self.local,
             config,
             compile_kind,
             rustflags,
@@ -1568,7 +1571,9 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
         let ws_root = build_runner.bcx.ws.root();
         let cargo_exe = build_runner.bcx.gctx.cargo_exe()?;
         let timestamp_file = build_runner.files().timestamp_file(unit);
-        fingerprint.check_filesystem(
+        fingerprint.fs_status = fingerprint.evaluate_filesystem(
+            &fingerprint.local.lock().unwrap(),
+            |dep| &dep.fs_status,
             &mut build_runner.mtime_cache,
             &mut build_runner.checksum_cache,
             &unit.pkg,
@@ -2282,4 +2287,37 @@ where
         reference, reference_mtime
     );
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Fingerprint, FsStatus};
+    use crate::util;
+
+    #[test]
+    fn inspecting_alternative_inputs_preserves_memoized_hash() {
+        let original = up_to_date_fingerprint(1);
+        let expected = original.hash_u64();
+        let candidate = [super::LocalFingerprint::Precalculated(String::from(
+            "new inputs",
+        ))];
+        let hash = util::hash_u64(super::FingerprintInputs {
+            fingerprint: &original,
+            local: &candidate,
+        });
+        assert_ne!(hash, expected);
+        assert!(original.local.lock().unwrap().is_empty());
+        assert_eq!(*original.memoized_hash.lock().unwrap(), Some(expected));
+        let published = up_to_date_fingerprint(1);
+        *published.local.lock().unwrap() = Vec::from(candidate);
+        assert_eq!(hash, util::hash_u64(&published));
+    }
+
+    fn up_to_date_fingerprint(rustc: u64) -> Fingerprint {
+        Fingerprint {
+            rustc,
+            fs_status: FsStatus::UpToDate { mtime: None },
+            ..Fingerprint::new()
+        }
+    }
 }
