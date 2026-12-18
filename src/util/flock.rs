@@ -22,9 +22,7 @@ use crate::util::style;
 
 pub(crate) use self::imp::lock_exclusive;
 pub(crate) use self::imp::lock_shared;
-#[expect(unused_imports, reason = "for non-blocking lock callers")]
 pub(crate) use self::imp::try_lock_exclusive;
-#[expect(unused_imports, reason = "for non-blocking lock callers")]
 pub(crate) use self::imp::try_lock_shared;
 pub(crate) use self::imp::unlock;
 
@@ -235,7 +233,7 @@ impl Write for FileLock {
 impl Drop for FileLock {
     fn drop(&mut self) {
         if let Some(f) = self.f.take() {
-            if let Err(e) = imp::unlock(&f) {
+            if let Err(e) = unlock(&f) {
                 tracing::warn!("failed to release lock: {e:?}");
             }
         }
@@ -369,13 +367,9 @@ impl Filesystem {
         msg: &str,
     ) -> CargoResult<OpenedLock> {
         let (path, file) = self.open_create(path)?;
-        let skip = acquire(
-            gctx,
-            msg,
-            &path,
-            &|| imp::try_lock_exclusive(&file),
-            &|| imp::lock_exclusive(&file),
-        )?;
+        let skip = acquire(gctx, msg, &path, &|| try_lock_exclusive(&file), &|| {
+            lock_exclusive(&file)
+        })?;
         Ok(OpenedLock { file, path, skip })
     }
 
@@ -388,7 +382,7 @@ impl Filesystem {
         path: P,
     ) -> CargoResult<Option<FileLock>> {
         let (path, f) = self.open_create(path.as_ref())?;
-        let attempt = try_acquire(&path, &|| imp::try_lock_exclusive(&f))?;
+        let attempt = try_acquire(&path, &|| try_lock_exclusive(&f))?;
         Ok(attempt.into_best_effort(path, f))
     }
 
@@ -410,9 +404,10 @@ impl Filesystem {
     where
         P: AsRef<Path>,
     {
-        let (path, f) = self.open(path.as_ref(), &OpenOptions::new().read(true), false)?;
-        acquire(gctx, msg, &path, &|| imp::try_lock_shared(&f), &|| {
-            imp::lock_shared(&f)
+        let path = self.root.join(path);
+        let f = File::open(&path).with_context(|| format!("failed to open: {}", path.display()))?;
+        acquire(gctx, msg, &path, &|| try_lock_shared(&f), &|| {
+            lock_shared(&f)
         })?;
         Ok(FileLock { f: Some(f), path })
     }
@@ -452,8 +447,8 @@ impl Filesystem {
         msg: &str,
     ) -> CargoResult<OpenedLock> {
         let (path, file) = self.open_create(path)?;
-        let skip = acquire(gctx, msg, &path, &|| imp::try_lock_shared(&file), &|| {
-            imp::lock_shared(&file)
+        let skip = acquire(gctx, msg, &path, &|| try_lock_shared(&file), &|| {
+            lock_shared(&file)
         })?;
         Ok(OpenedLock { file, path, skip })
     }
@@ -467,35 +462,14 @@ impl Filesystem {
         path: P,
     ) -> CargoResult<Option<FileLock>> {
         let (path, f) = self.open_create(path.as_ref())?;
-        let attempt = try_acquire(&path, &|| imp::try_lock_shared(&f))?;
+        let attempt = try_acquire(&path, &|| try_lock_shared(&f))?;
         Ok(attempt.into_best_effort(path, f))
     }
 
-    fn open(&self, path: &Path, opts: &OpenOptions, create: bool) -> CargoResult<(PathBuf, File)> {
-        let path = self.root.join(path);
-        let f = opts
-            .open(&path)
-            .or_else(|e| {
-                // If we were requested to create this file, and there was a
-                // NotFound error, then that was likely due to missing
-                // intermediate directories. Try creating them and try again.
-                if e.kind() == io::ErrorKind::NotFound && create {
-                    paths::create_dir_all(path.parent().unwrap())?;
-                    Ok(opts.open(&path)?)
-                } else {
-                    Err(anyhow::Error::from(e))
-                }
-            })
-            .with_context(|| format!("failed to open: {}", path.display()))?;
-        Ok((path, f))
-    }
-
     fn open_create(&self, path: &Path) -> CargoResult<(PathBuf, File)> {
-        self.open(
-            path,
-            OpenOptions::new().read(true).write(true).create(true),
-            true,
-        )
+        let path = self.root.join(path);
+        let file = open_lock_file(&path)?;
+        Ok((path, file))
     }
 }
 
@@ -508,6 +482,124 @@ impl PartialEq<Path> for Filesystem {
 impl PartialEq<Filesystem> for Path {
     fn eq(&self, other: &Filesystem) -> bool {
         self == other.root
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UnitAccess {
+    Read,
+    Write,
+}
+
+/// A single unit lock. The scheduler keeps the path once per physical key.
+pub(crate) struct UnitGuard {
+    file: File,
+    access: UnitAccess,
+}
+
+impl UnitGuard {
+    pub(crate) fn access(&self) -> UnitAccess {
+        self.access
+    }
+}
+
+impl Drop for UnitGuard {
+    fn drop(&mut self) {
+        if let Err(e) = unlock(&self.file) {
+            tracing::warn!("failed to release unit lock: {e:?}");
+        }
+    }
+}
+
+pub(crate) enum UnitProbe {
+    Acquired { guard: UnitGuard },
+    Busy { blocker: UnitAccess },
+    Skipped,
+    Exhausted,
+}
+
+fn open_lock_file(path: &Path) -> CargoResult<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    opts.open(path)
+        .or_else(|e| -> CargoResult<_> {
+            if e.kind() != io::ErrorKind::NotFound {
+                return Err(e.into());
+            }
+            paths::create_dir_all(path.parent().unwrap())?;
+            Ok(opts.open(path)?)
+        })
+        .with_context(|| format!("failed to open: {}", path.display()))
+}
+
+/// Probe using a single descriptor. A failed writer can distinguish readers
+/// from an exclusive holder by trying shared access on that same descriptor.
+/// Release any such transient access before returning to the scheduler.
+pub(crate) fn probe_unit(path: &Path, access: UnitAccess) -> CargoResult<UnitProbe> {
+    tracing::trace!(?access, path = %path.display(), "probing unit lock");
+    #[expect(clippy::disallowed_methods, reason = "subprocess tests only")]
+    if cfg!(debug_assertions)
+        && let Ok(pattern) = std::env::var("__CARGO_TEST_FILE_LOCKING_UNSUPPORTED")
+    {
+        let matches = match pattern.strip_suffix(":write") {
+            Some(pattern) => {
+                access == UnitAccess::Write && path.to_string_lossy().contains(pattern)
+            }
+            None => path.to_string_lossy().contains(&pattern),
+        };
+        if matches {
+            return Ok(UnitProbe::Skipped);
+        }
+    }
+    let file = match open_lock_file(path) {
+        Ok(file) => file,
+        Err(err) if process_exhausted(&err) => return Ok(UnitProbe::Exhausted),
+        Err(err) => return Err(err),
+    };
+    let mount = LockMount::for_path(path);
+    let attempt = try_acquire_on_mount(path, mount, &|| match access {
+        UnitAccess::Read => imp::try_lock_shared(&file),
+        UnitAccess::Write => imp::try_lock_exclusive(&file),
+    })?;
+    Ok(match attempt {
+        LockAttempt::Acquired => UnitProbe::Acquired {
+            guard: UnitGuard { file, access },
+        },
+        LockAttempt::Skipped { .. } => UnitProbe::Skipped,
+        LockAttempt::WouldBlock => {
+            let blocker = if access == UnitAccess::Write {
+                match try_acquire_on_mount(path, mount, &|| imp::try_lock_shared(&file))? {
+                    LockAttempt::Acquired => {
+                        drop(UnitGuard {
+                            file,
+                            access: UnitAccess::Read,
+                        });
+                        UnitAccess::Read
+                    }
+                    LockAttempt::Skipped { .. } => return Ok(UnitProbe::Skipped),
+                    LockAttempt::WouldBlock => UnitAccess::Write,
+                }
+            } else {
+                UnitAccess::Write
+            };
+            UnitProbe::Busy { blocker }
+        }
+    })
+}
+
+fn process_exhausted(err: &anyhow::Error) -> bool {
+    let Some(error) = err.downcast_ref::<std::io::Error>() else {
+        return false;
+    };
+    #[cfg(unix)]
+    return error.raw_os_error() == Some(libc::EMFILE);
+    #[cfg(windows)]
+    return error.raw_os_error()
+        == Some(windows_sys::Win32::Foundation::ERROR_TOO_MANY_OPEN_FILES as i32);
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = error;
+        false
     }
 }
 
@@ -1020,5 +1112,39 @@ mod tests {
             imp::unlock(&duplicate).unwrap();
             assert!(dir.try_open_ro_shared_create("lock").unwrap().is_some());
         }
+    }
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn lock_errors_keep_process_exhaustion_distinct() {
+        #[cfg(unix)]
+        let codes = [libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS];
+        #[cfg(unix)]
+        let exhausted = libc::EMFILE;
+        #[cfg(windows)]
+        use windows_sys::Win32::Foundation::{
+            ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION, ERROR_TOO_MANY_OPEN_FILES,
+        };
+        #[cfg(windows)]
+        let codes = [
+            ERROR_INVALID_FUNCTION as i32,
+            ERROR_CALL_NOT_IMPLEMENTED as i32,
+        ];
+        #[cfg(windows)]
+        let exhausted = ERROR_TOO_MANY_OPEN_FILES as i32;
+
+        for code in codes {
+            let error = io::Error::from_raw_os_error(code);
+            assert!(error_unsupported(&error));
+            assert!(!process_exhausted(&error.into()));
+        }
+        let error = io::Error::from_raw_os_error(exhausted);
+        assert!(!error_unsupported(&error));
+        assert!(process_exhausted(
+            &anyhow::Error::new(error).context("opening lock")
+        ));
+        #[cfg(unix)]
+        assert!(!process_exhausted(
+            &io::Error::from_raw_os_error(libc::ENFILE).into()
+        ));
     }
 }

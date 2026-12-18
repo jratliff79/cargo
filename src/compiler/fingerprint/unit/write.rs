@@ -2,8 +2,8 @@
 //!
 //! Under the build directory lock, preparation invalidates the fingerprint
 //! immediately. With per-unit locking, other builds may still be reading
-//! the unit. The job keeps a pending [`UnitMutation`] until it acquires the
-//! exclusive lock.
+//! the unit. The scheduler holds the pending [`UnitMutation`] until it
+//! reserves write access for the job.
 //!
 //! Invalidation precedes any changes to the outputs. The job removes stale
 //! files, runs the build, and publishes the new fingerprint last.
@@ -20,8 +20,10 @@ use super::UnitPreparation;
 use super::storage::{UnitStorageMutation, UnitStoragePublisher};
 #[cfg(test)]
 use super::test_support::{TestUnit, TestUnitOutputs};
+#[cfg(test)]
+use crate::compiler::UnitIndex;
 use crate::compiler::job_queue::JobState;
-use crate::compiler::locking::{LockKey, LockManager, UnitLocking};
+use crate::compiler::locking::{Identity, WriteReservation};
 use crate::compiler::{BuildRunner, Job, Unit, Work, remove_stale_file};
 use crate::util::errors::CargoResult;
 
@@ -35,41 +37,30 @@ pub(in crate::compiler) struct DirtyUnit {
 enum WritePhase {
     /// The unit is invalidated and its job may run.
     Invalidated { unit: InvalidatedUnit },
-    /// The job must acquire the unit lock exclusively before invalidating
-    /// the unit.
+    /// Invalidation requires a matching write reservation from the scheduler.
     AwaitingLock {
-        key: LockKey,
+        identity: Identity,
         mutation: UnitMutation,
     },
 }
 
 impl DirtyUnit {
-    /// Creates the job that rebuilds the unit with `body`.
-    ///
-    /// The work runs `body` only once the unit is invalidated and its stale
-    /// files are removed, and publishes the new fingerprint only after
-    /// `body` succeeds.
-    pub(in crate::compiler) fn into_job(
+    pub(in crate::compiler) fn admit(
         self,
-        lock_manager: &LockManager,
-        body: Work,
-    ) -> CargoResult<Job> {
-        let work = match self.phase {
-            WritePhase::Invalidated { unit } => Work::new(move |state| unit.run(state, body)),
-            WritePhase::AwaitingLock { key, mutation } => {
-                // Release the planning lock before enqueueing so writers cannot
-                // deadlock waiting for each other's shared locks. The job takes
-                // exclusive access and downgrades after publishing its outputs.
-                lock_manager.unlock(&key)?;
-                Work::new(move |state| {
-                    UnitWriteClaim::acquire(state, &key, mutation)?
-                        .invalidate()?
-                        .run(state, body)?;
-                    state.downgrade_to_shared(&key)
-                })
+        reservation: Option<WriteReservation>,
+    ) -> CargoResult<InvalidatedUnit> {
+        match (self.phase, reservation) {
+            (WritePhase::Invalidated { unit }, None) => Ok(unit),
+            (WritePhase::AwaitingLock { identity, mutation }, Some(reservation)) => {
+                reservation.check(identity)?;
+                UnitWriteClaim { mutation }.invalidate()
             }
-        };
-        Ok(Job::new_dirty(work, self.reason))
+            _ => anyhow::bail!("missing or unexpected unit write reservation"),
+        }
+    }
+
+    pub(in crate::compiler) fn into_job(self, body: Work) -> Job {
+        Job::build(self, BuildWork(body))
     }
 
     /// Prepares to replace the unit's files, invalidating the fingerprint
@@ -78,7 +69,6 @@ impl DirtyUnit {
         build_runner: &BuildRunner<'_, '_>,
         unit: &Unit,
         preparation: UnitPreparation<'_>,
-        locking: UnitLocking,
         reason: DirtyReason,
         fingerprint_publisher: UnitFingerprintPublisher,
     ) -> CargoResult<Self> {
@@ -97,8 +87,13 @@ impl DirtyUnit {
             fingerprint_publisher,
             output_mutation,
         };
-        let phase = mutation.begin_write(locking)?;
+        let index = build_runner.bcx.unit_to_index[unit];
+        let phase = mutation.prepare(build_runner.locks.identity(index))?;
         Ok(Self { reason, phase })
+    }
+
+    pub(in crate::compiler) fn reason(&self) -> &DirtyReason {
+        &self.reason
     }
 }
 
@@ -110,24 +105,25 @@ struct UnitMutation {
 }
 
 impl UnitMutation {
-    /// Starts rebuilding a dirty unit.
-    ///
-    /// Under [`UnitLocking::Directory`] the unit is invalidated immediately.
-    /// Under [`UnitLocking::PerUnit`] its files stay untouched until the job
-    /// acquires the lock exclusively, see [`UnitWriteClaim::acquire`].
-    fn begin_write(self, locking: UnitLocking) -> CargoResult<WritePhase> {
-        match locking {
-            UnitLocking::Directory => {
-                let claim = UnitWriteClaim { mutation: self };
-                Ok(WritePhase::Invalidated {
-                    unit: claim.invalidate()?,
-                })
-            }
-            UnitLocking::PerUnit { key } => Ok(WritePhase::AwaitingLock {
-                key,
+    fn prepare(self, identity: Option<Identity>) -> CargoResult<WritePhase> {
+        match identity {
+            None => Ok(WritePhase::Invalidated {
+                unit: UnitWriteClaim { mutation: self }.invalidate()?,
+            }),
+            Some(identity) => Ok(WritePhase::AwaitingLock {
+                identity,
                 mutation: self,
             }),
         }
+    }
+}
+
+#[must_use]
+pub(in crate::compiler) struct BuildWork(Work);
+
+impl BuildWork {
+    fn execute(self, state: &JobState<'_, '_>) -> CargoResult<()> {
+        self.0.call(state)
     }
 }
 
@@ -140,16 +136,6 @@ struct UnitWriteClaim {
 }
 
 impl UnitWriteClaim {
-    /// Blocks until the unit lock is held exclusively.
-    fn acquire(
-        state: &JobState<'_, '_>,
-        key: &LockKey,
-        mutation: UnitMutation,
-    ) -> CargoResult<Self> {
-        state.lock_exclusive(key)?;
-        Ok(Self { mutation })
-    }
-
     /// Invalidates the previous fingerprint of the unit.
     ///
     /// No file of the previous build is changed before this succeeds.
@@ -180,7 +166,7 @@ impl UnitWriteClaim {
 /// A unit whose previous fingerprint has been invalidated, so that its files
 /// may be replaced.
 #[must_use]
-struct InvalidatedUnit {
+pub(in crate::compiler) struct InvalidatedUnit {
     fingerprint_publisher: UnitFingerprintPublisher,
     output_mutation: Option<UnitOutputMutation>,
 }
@@ -188,25 +174,23 @@ struct InvalidatedUnit {
 impl InvalidatedUnit {
     /// Removes the stale files of the unit, runs `body`, and then publishes
     /// the new outputs and fingerprint.
-    fn run(self, state: &JobState<'_, '_>, body: Work) -> CargoResult<()> {
+    pub(in crate::compiler) fn run(
+        self,
+        state: &JobState<'_, '_>,
+        body: BuildWork,
+    ) -> CargoResult<Option<String>> {
         let storage_publisher = match self.output_mutation {
             Some(output_mutation) => output_mutation.remove()?,
             None => None,
         };
 
-        body.call(state)?;
-
-        let storage_outcome = storage_publisher
-            .map(UnitStoragePublisher::publish)
-            .transpose()?;
+        body.execute(state)?;
+        let hash = match storage_publisher {
+            Some(publisher) => publisher.store()?,
+            None => None,
+        };
         self.fingerprint_publisher.publish()?;
-
-        // The stored output only becomes part of the build once the unit it
-        // belongs to is published.
-        if let Some(storage_outcome) = storage_outcome {
-            storage_outcome.register(state);
-        }
-        Ok(())
+        Ok(hash)
     }
 }
 
@@ -274,23 +258,23 @@ impl UnitOutputMutation {
 
 #[cfg(test)]
 impl TestUnit {
+    /// Creates a dirty job under directory locking.
     pub(in crate::compiler) fn dirty_job(
         &self,
-        locking: UnitLocking,
         outputs: TestUnitOutputs,
         body: Work,
     ) -> CargoResult<Job> {
         let mutation = UnitMutation::for_test(self, outputs);
         let dirty = DirtyUnit {
             reason: DirtyReason::FreshBuild,
-            phase: mutation.begin_write(locking)?,
+            phase: mutation.prepare(None)?,
         };
-        dirty.into_job(&LockManager::new(), body)
+        Ok(dirty.into_job(body))
     }
 
     fn invalidate(&self, outputs: TestUnitOutputs) -> InvalidatedUnit {
         let mutation = UnitMutation::for_test(self, outputs);
-        match mutation.begin_write(UnitLocking::Directory).unwrap() {
+        match mutation.prepare(None).unwrap() {
             WritePhase::Invalidated { unit } => unit,
             WritePhase::AwaitingLock { .. } => panic!("directory locking awaits a lock"),
         }
@@ -357,6 +341,59 @@ mod tests {
     }
 
     #[test]
+    fn failed_admission_preserves_existing_files() {
+        use crate::compiler::inspection::{LockKey, UnitKeys};
+        use crate::compiler::job_queue::JobId;
+        use crate::compiler::locking::{Admission, GuardBudget, UnitLocks};
+        use crate::util::flock::UnitAccess;
+
+        let dir = tempfile::tempdir().unwrap();
+        let unit = TestUnit::new(dir.path());
+        unit.seed_previous_build();
+        let first = UnitIndex(0);
+        let second = UnitIndex(1);
+        let path = dir.path().join(".lock");
+        let keys = UnitKeys::from_paths([path.clone(), path].into_iter());
+        let mut locks = UnitLocks::default();
+        assert!(
+            locks
+                .inspect(keys, GuardBudget::Unlimited)
+                .unwrap()
+                .is_none()
+        );
+        let pending = UnitMutation::for_test(&unit, TestUnitOutputs::Unstored)
+            .prepare(locks.identity(first))
+            .unwrap();
+        locks.release(LockKey(0));
+        let id = JobId(1);
+        let Admission::Ready(reservation) = locks.admit(second, id, UnitAccess::Write).unwrap()
+        else {
+            panic!("expected a reservation for the sibling")
+        };
+        let dirty = DirtyUnit {
+            phase: pending,
+            reason: DirtyReason::FreshBuild,
+        };
+        let error = dirty.admit(reservation).err().unwrap();
+        locks
+            .settle(second, id, &mut Err(error), &mut Default::default())
+            .unwrap();
+        assert!(!locks.holds_writer());
+        assert_eq!(
+            fs::read_to_string(unit.hash_path).unwrap(),
+            "0123456789abcdef"
+        );
+        assert_eq!(
+            fs::read_to_string(unit.message_cache_path).unwrap(),
+            "old diagnostics"
+        );
+        assert_eq!(
+            fs::read_to_string(unit.output_hash_path).unwrap(),
+            "old reference"
+        );
+    }
+
+    #[test]
     fn failed_fingerprint_update_skips_writes() {
         let dir = tempfile::tempdir().unwrap();
         let unit = TestUnit::new(dir.path());
@@ -387,7 +424,7 @@ mod tests {
 
         let mutation = UnitMutation::for_test(&unit, TestUnitOutputs::Stored(storage(dir.path())));
         let err = mutation
-            .begin_write(UnitLocking::Directory)
+            .prepare(None)
             .err()
             .expect("invalidating a directory must fail");
         assert_eq!(

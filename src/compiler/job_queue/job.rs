@@ -3,14 +3,73 @@
 use std::fmt;
 
 use super::JobState;
-use crate::compiler::fingerprint::DirtyReason;
+use crate::compiler::fingerprint::{
+    BuildWork, DirtyReason, DirtyUnit, InvalidatedUnit, UnitStoragePublisher,
+};
+use crate::compiler::locking::{Identity, WriteReservation};
+use crate::compiler::{BuildRunner, UnitIndex};
 use crate::util::CargoResult;
 
-/// Represents a unit of [`Work`] with a [`Freshness`] for caller
-/// to determine whether to re-execute or not.
+/// Planned work awaiting admission by the scheduler.
+#[must_use]
 pub struct Job {
+    action: Action,
+}
+
+enum Action {
+    Noop,
+    Reuse { unit: ValidatedUnit },
+    Build { unit: DirtyUnit, work: BuildWork },
+}
+
+#[must_use]
+pub(super) enum ReadyJob {
+    Noop,
+    Reuse {
+        unit: ValidatedUnit,
+    },
+    Build {
+        unit: InvalidatedUnit,
+        work: BuildWork,
+    },
+}
+
+impl ReadyJob {
+    pub(super) fn run(self, state: &JobState<'_, '_>) -> CargoResult<Option<String>> {
+        match self {
+            Self::Noop => Ok(None),
+            Self::Reuse { unit } => unit.run(state),
+            Self::Build { unit, work } => unit.run(state, work),
+        }
+    }
+}
+
+/// A replay and any storage repair belong to the unit whose outputs
+/// were accepted. Check that its protection is still live at dispatch.
+#[must_use]
+pub(super) struct ValidatedUnit {
+    identity: Option<Identity>,
+    index: UnitIndex,
     work: Work,
-    fresh: Freshness,
+    repair: Option<UnitStoragePublisher>,
+}
+
+impl ValidatedUnit {
+    fn check(&self, runner: &BuildRunner<'_, '_>, index: UnitIndex) -> CargoResult<()> {
+        anyhow::ensure!(
+            index == self.index && runner.locks.matches(index, self.identity.as_ref()),
+            "invalid reuse job"
+        );
+        Ok(())
+    }
+
+    fn run(self, state: &JobState<'_, '_>) -> CargoResult<Option<String>> {
+        self.work.call(state)?;
+        match self.repair {
+            Some(repair) => repair.store(),
+            None => Ok(None),
+        }
+    }
 }
 
 /// The basic unit of work.
@@ -50,33 +109,63 @@ impl Work {
 }
 
 impl Job {
-    /// Creates a new job for a unit that does not need rebuilding.
-    pub fn new_fresh(work: Work) -> Job {
+    pub(super) fn admit(self, reservation: Option<WriteReservation>) -> CargoResult<ReadyJob> {
+        Ok(match self.action {
+            Action::Noop => ReadyJob::Noop,
+            Action::Reuse { unit } => ReadyJob::Reuse { unit },
+            Action::Build { unit, work } => ReadyJob::Build {
+                unit: unit.admit(reservation)?,
+                work,
+            },
+        })
+    }
+
+    pub(in crate::compiler) fn build(unit: DirtyUnit, work: BuildWork) -> Job {
         Job {
-            work,
-            fresh: Freshness::Fresh,
+            action: Action::Build { unit, work },
         }
     }
 
-    /// Creates a new job representing a unit of work.
-    pub fn new_dirty(work: Work, dirty_reason: DirtyReason) -> Job {
-        Job {
-            work,
-            fresh: Freshness::Dirty(dirty_reason),
+    pub(super) fn check(&self, runner: &BuildRunner<'_, '_>, index: UnitIndex) -> CargoResult<()> {
+        if let Action::Reuse { unit } = &self.action {
+            unit.check(runner, index)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn dirty_reason(&self) -> Option<&DirtyReason> {
+        match &self.action {
+            Action::Noop | Action::Reuse { .. } => None,
+            Action::Build { unit, .. } => Some(unit.reason()),
         }
     }
 
-    /// Consumes this job by running it, returning the result of the
-    /// computation.
-    pub fn run(self, state: &JobState<'_, '_>) -> CargoResult<()> {
-        self.work.call(state)
+    pub(super) fn is_dirty(&self) -> bool {
+        self.dirty_reason().is_some()
     }
 
-    /// Returns whether this job was fresh/dirty, where "fresh" means we're
-    /// likely to perform just some small bookkeeping where "dirty" means we'll
-    /// probably do something slow like invoke rustc.
-    pub fn freshness(&self) -> &Freshness {
-        &self.fresh
+    pub(in crate::compiler) fn noop() -> Job {
+        Job {
+            action: Action::Noop,
+        }
+    }
+
+    pub(in crate::compiler) fn reuse(
+        runner: &BuildRunner<'_, '_>,
+        index: UnitIndex,
+        work: Work,
+        repair: Option<UnitStoragePublisher>,
+    ) -> Job {
+        assert!(runner.locks.is_readable(index));
+        let unit = ValidatedUnit {
+            identity: runner.locks.identity(index),
+            index,
+            work,
+            repair,
+        };
+        Job {
+            action: Action::Reuse { unit },
+        }
     }
 }
 

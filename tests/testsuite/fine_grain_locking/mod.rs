@@ -7,7 +7,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -178,7 +178,8 @@ impl CargoProcess {
         let stderr_path = controls.path("stderr");
         let stderr = File::create(&stderr_path).unwrap();
         let mut cmd: Command = execs.arg("--color=never").build_command();
-        cmd.stdout(Stdio::null()).stderr(stderr);
+        cmd.stdout(File::create(controls.path("stdout")).unwrap())
+            .stderr(stderr);
         let child = cmd.spawn().expect("failed to spawn cargo");
         Self {
             child: Some(child),
@@ -291,6 +292,22 @@ impl Drop for CargoProcess {
         }
         let _ = child.kill();
         let _ = child.wait();
+    }
+}
+
+/// A peer keeps the build directory shared until it has released the unit.
+struct ReadPeer {
+    _unit: UnitReader,
+    _directory: UnitReader,
+}
+
+impl ReadPeer {
+    fn lock(build_dir: &Path, unit: &UnitFiles) -> Self {
+        let directory = UnitReader::lock(&build_dir.join("debug/.cargo-build-lock"));
+        Self {
+            _unit: UnitReader::lock(&unit.lock()),
+            _directory: directory,
+        }
     }
 }
 
@@ -516,7 +533,11 @@ fn build_recording_wrapper() -> PathBuf {
                 use std::time::{Duration, Instant};
 
                 fn main() {
-                    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+                    let mut args = std::env::args_os().skip(1).collect::<Vec<_>>();
+                    // RUSTDOC selects the driver itself, unlike RUSTC_WRAPPER.
+                    if let Some(driver) = std::env::var_os("WRAPPER_RUSTDOC") {
+                        args.insert(0, driver);
+                    }
                     let crate_name = args
                         .windows(2)
                         .find(|w| w[0] == "--crate-name")
@@ -575,6 +596,19 @@ fn cargo(p: &Project, wrapper: &Path, controls: &WrapperControls, cmd: &str) -> 
         .env("RUSTC_WRAPPER", wrapper)
         .env("WRAPPER_DIR", &controls.dir)
         .masquerade_as_nightly_cargo(&["fine-grain-locking", "shared-object-storage"]);
+    execs
+}
+
+/// Runs rustdoc through the recording wrapper.
+fn cargo_doc(p: &Project, controls: &WrapperControls, cmd: &str) -> Execs {
+    let mut execs = p.cargo(cmd);
+    execs
+        .env("RUSTDOC", recording_wrapper())
+        .env(
+            "WRAPPER_RUSTDOC",
+            std::env::var_os("RUSTDOC").unwrap_or_else(|| "rustdoc".into()),
+        )
+        .env("WRAPPER_DIR", &controls.dir);
     execs
 }
 
@@ -721,7 +755,7 @@ fn read_optional(path: &Path) -> Option<Vec<u8>> {
 ///   `WRAPPER_DIR/<crate>.abort` or `WRAPPER_DIR/cancel` appears instead, or
 ///   it waits too long, it creates `WRAPPER_DIR/<crate>.stopped` and fails
 ///   without running rustc.
-/// * For the crate named by `WRAPPER_FAIL`, it fails without running rustc.
+/// * For the crate named by `WRAPPER_FAIL`, it fails before running rustc.
 fn recording_wrapper() -> PathBuf {
     static WRAPPER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     WRAPPER.get_or_init(build_recording_wrapper).clone()

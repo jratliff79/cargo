@@ -7,16 +7,24 @@ use std::sync::Arc;
 
 use cargo_util::ProcessBuilder;
 
-use super::{Artifact, DiagDedupe, Job, JobId, Message};
+use super::{Artifact, DiagDedupe, JobId, Message, ReadyJob};
+use crate::CargoResult;
 use crate::compiler::future_incompat::FutureBreakageItem;
-use crate::compiler::locking::LockKey;
 use crate::compiler::timings::SectionTiming;
 use crate::context::WarningHandling;
 use crate::util::Queue;
 use crate::util::interning::InternedString;
-use crate::{CargoResult, compiler::locking::LockManager};
 
-/// A `JobState` is constructed by `JobQueue::run` and passed to `Job::run`. It includes everything
+/// Pipelined consumers require a notification even when the compiler is
+/// skipped. An actual metadata event also contributes to build timings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MetadataState {
+    Optional,
+    Required,
+    Reported,
+}
+
+/// A `JobState` is constructed by `JobQueue::run` and passed to `ReadyJob::run`. It includes everything
 /// necessary to communicate between the main thread and the execution of the job.
 ///
 /// The job may execute on either a dedicated thread or the main thread. If the job executes on the
@@ -47,13 +55,7 @@ pub struct JobState<'a, 'gctx> {
     /// messages back to the main thread.
     id: JobId,
 
-    /// Whether or not we're expected to have a call to `rmeta_produced`. Once
-    /// that method is called this is dynamically set to `false` to prevent
-    /// sending a double message later on.
-    rmeta_required: Cell<bool>,
-
-    /// Manages locks for build units when fine grain locking is enabled.
-    lock_manager: Arc<LockManager>,
+    metadata: Cell<MetadataState>,
 
     warning_handling: WarningHandling,
 
@@ -68,15 +70,17 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         messages: Arc<Queue<Message>>,
         output: Option<&'a DiagDedupe<'gctx>>,
         rmeta_required: bool,
-        lock_manager: Arc<LockManager>,
         warning_handling: WarningHandling,
     ) -> Self {
         Self {
             messages,
             output,
             id,
-            rmeta_required: Cell::new(rmeta_required),
-            lock_manager,
+            metadata: Cell::new(if rmeta_required {
+                MetadataState::Required
+            } else {
+                MetadataState::Optional
+            }),
             warning_handling,
             _marker: marker::PhantomData,
         }
@@ -146,31 +150,17 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         });
     }
 
-    /// A method used to signal to the coordinator thread that the rmeta file
-    /// for an rlib has been produced. This is only called for some rmeta
-    /// builds when required, and can be called at any time before a job ends.
-    /// This should only be called once because a metadata file can only be
-    /// produced once!
+    /// Notify the coordinator when the first metadata artifact is ready.
     pub fn rmeta_produced(&self) {
-        self.rmeta_required.set(false);
+        if self.metadata.replace(MetadataState::Reported) == MetadataState::Reported {
+            return;
+        }
         self.messages
-            .push(Message::Finish(self.id, Artifact::Metadata, Ok(())));
-    }
-
-    pub fn lock_exclusive(&self, lock: &LockKey) -> CargoResult<()> {
-        self.lock_manager.lock(lock)
-    }
-
-    pub fn downgrade_to_shared(&self, lock: &LockKey) -> CargoResult<()> {
-        self.lock_manager.downgrade_to_shared(lock)
+            .push(Message::Finish(self.id, Artifact::Metadata, Ok(None)));
     }
 
     pub fn on_section_timing_emitted(&self, section: SectionTiming) {
         self.messages.push(Message::SectionTiming(self.id, section));
-    }
-
-    pub fn add_object_storage_output(&self, hash: String) {
-        self.messages.push(Message::ObjectStorageOutput(hash));
     }
 
     /// Reports the peak resident set size (in bytes) of this unit's process,
@@ -179,9 +169,9 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         self.messages.push(Message::PeakMemory(self.id, bytes));
     }
 
-    /// Drives a [`Job`] to finish. This ensures that a [`Message::Finish`] is
+    /// Drives a [`ReadyJob`] to finish. This ensures that a [`Message::Finish`] is
     /// sent even if our job panics.
-    pub(super) fn run_to_finish(self, job: Job) {
+    pub(super) fn run_to_finish(self, job: ReadyJob) {
         // Use a DropGuard to guarantee that
         // a `Finish` message is sent even if our job panics.
         // We shouldn't panic unless there's a bug in Cargo,
@@ -193,21 +183,9 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         });
         let result = job.run(&self);
 
-        // If the `rmeta_required` wasn't consumed but it was set
-        // previously, then we either have:
-        //
-        // 1. The `job` didn't do anything because it was "fresh".
-        // 2. The `job` returned an error and didn't reach the point where
-        //    it called `rmeta_produced`.
-        // 3. We forgot to call `rmeta_produced` and there's a bug in Cargo.
-        //
-        // Ruling out the third, the other two are pretty common for 2
-        // we'll just naturally abort the compilation operation but for 1
-        // we need to make sure that the metadata is flagged as produced so
-        // send a synthetic message here.
-        if self.rmeta_required.get() && result.is_ok() {
-            self.messages
-                .push(Message::Finish(self.id, Artifact::Metadata, Ok(())));
+        // Fresh jobs do not run rustc but must still unblock their consumers.
+        if self.metadata.get() == MetadataState::Required && result.is_ok() {
+            self.rmeta_produced();
         }
 
         DropGuard::dismiss(on_panic);

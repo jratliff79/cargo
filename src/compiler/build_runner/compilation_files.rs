@@ -217,6 +217,11 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
         }
     }
 
+    /// The host layout followed by every requested target layout.
+    pub(super) fn layouts(&self) -> impl Iterator<Item = &Layout> {
+        std::iter::once(&self.host).chain(self.target.values())
+    }
+
     /// Gets the metadata for the given unit.
     ///
     /// See [`Metadata`] and [`fingerprint`] module for more.

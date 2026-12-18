@@ -261,14 +261,14 @@ fn waiting_writer_preserves_storage_reference() {
     let warm = bar.snapshot();
     let warm_hash = reference_to_existing_object(&bar);
 
-    let reader = UnitReader::lock(&bar.lock());
+    let reader = ReadPeer::lock(&p.build_dir(), &bar);
     let controls = WrapperControls::new();
     let mut writer = {
         let mut execs = check(&controls, "new");
         execs.env("WRAPPER_PAUSE", "bar");
         CargoProcess::spawn(execs, &controls)
     };
-    writer.wait_for_stderr("Checking bar");
+    writer.wait_for_stderr("waiting for unit lock");
     writer.assert_running();
     assert_eq!(bar.snapshot(), warm);
     assert!(controls.invocations().is_empty());

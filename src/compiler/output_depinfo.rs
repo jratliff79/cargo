@@ -10,6 +10,7 @@ use cargo_util::paths;
 use cargo_util::paths::normalize_path;
 use tracing::debug;
 
+use super::inspection::UnitRead;
 use super::{BuildRunner, FileFlavor, Unit, fingerprint};
 use crate::util::{CargoResult, internal};
 
@@ -49,6 +50,18 @@ fn add_deps_for_unit(
     unit: &Unit,
     visited: &mut HashSet<Unit>,
 ) -> CargoResult<()> {
+    // A failed optional scrape can leave the rest of the build usable.
+    // Its lock may already be gone, and any old dep-info is unreliable.
+    if !build_runner.bcx.scrape_units.is_empty()
+        && build_runner
+            .failed_scrape_units
+            .lock()
+            .unwrap()
+            .contains(&build_runner.files().metadata(unit).unit_id())
+    {
+        return Err(internal("dep_info missing after failed example scrape"));
+    }
+
     if !visited.insert(unit.clone()) {
         return Ok(());
     }
@@ -57,7 +70,7 @@ fn add_deps_for_unit(
     // generate a dep info file, so we just keep on going below
     if !unit.mode.is_run_custom_build() {
         // Add dependencies from rustc dep-info output (stored in fingerprint directory)
-        let dep_info_loc = fingerprint::dep_info_loc(build_runner, unit);
+        let dep_info_loc = UnitRead::require(build_runner, unit).dep_info();
         if let Some(paths) = fingerprint::parse_dep_info(
             unit.pkg.root(),
             build_runner.files().host_build_root(),
@@ -78,8 +91,10 @@ fn add_deps_for_unit(
     }
 
     // Add rerun-if-changed dependencies
-    if let Some(metadata_vec) = build_runner.find_build_script_metadatas(unit) {
-        for metadata in metadata_vec {
+    if let Some(scripts) = build_runner.find_build_script_units(unit) {
+        for script in scripts {
+            let read = UnitRead::require(build_runner, &script);
+            let metadata = build_runner.get_run_build_script_metadata(read.unit());
             if let Some(output) = build_runner
                 .build_script_outputs
                 .lock()

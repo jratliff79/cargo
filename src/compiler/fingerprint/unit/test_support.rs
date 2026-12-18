@@ -9,7 +9,7 @@ use crate::compiler::shared_storage::SharedStorage;
 /// A unit and its files for testing writes and publication.
 pub(in crate::compiler) struct TestUnit {
     pub(in crate::compiler) hash_path: PathBuf,
-    pub(in crate::compiler) message_cache_path: PathBuf,
+    pub(super) message_cache_path: PathBuf,
     pub(in crate::compiler) output_hash_path: PathBuf,
     pub(in crate::compiler) out_dir: PathBuf,
 }
@@ -27,7 +27,7 @@ impl TestUnit {
     }
 
     /// Writes the files left behind by a previous build.
-    pub(in crate::compiler) fn seed_previous_build(&self) {
+    pub(super) fn seed_previous_build(&self) {
         fs::write(&self.hash_path, "0123456789abcdef").unwrap();
         fs::write(&self.message_cache_path, "old diagnostics").unwrap();
         fs::write(&self.output_hash_path, "old reference").unwrap();

@@ -38,7 +38,6 @@ mod crate_type;
 mod custom_build;
 pub(crate) mod fingerprint;
 pub mod future_incompat;
-#[cfg(test)]
 mod inspection;
 pub(crate) mod job_queue;
 pub(crate) mod layout;
@@ -88,7 +87,6 @@ use self::trim_paths::trim_paths_args_rustdoc;
 use self::unit_graph::UnitDep;
 use crate::compiler::fingerprint::{PreparedUnit, RebuildPolicy, UnitPreparation};
 use crate::compiler::future_incompat::FutureIncompatReport;
-use crate::compiler::locking::UnitLocking;
 use crate::compiler::timings::SectionTiming;
 use crate::context::FingerprintMethod;
 use crate::diagnostics::get_key_value;
@@ -133,6 +131,9 @@ const RUSTDOC_CRATE_VERSION_FLAG: &str = "--crate-version";
 /// A glorified callback for executing calls to rustc. Rather than calling rustc
 /// directly, we'll use an `Executor`, giving clients an opportunity to intercept
 /// the build calls.
+///
+/// With fine-grained locking, contention can cause Cargo to retry under
+/// directory exclusion. Both initialization and execution may repeat.
 pub trait Executor: Send + Sync + 'static {
     /// Called after a rustc process invocation is prepared up-front for a given
     /// unit of work (may still be modified for runtime-known dependencies, when
@@ -185,19 +186,210 @@ impl Executor for DefaultExecutor {
     }
 }
 
-/// Builds up and enqueue a list of pending jobs onto the `job` queue.
-///
-/// Starting from the `unit`, this function recursively calls itself to build
-/// all jobs for dependencies of the `unit`. Each of these jobs represents
-/// compiling a particular package.
-///
-/// Note that **no actual work is executed as part of this**, that's all done
-/// next as part of [`JobQueue::execute`] function which will run everything
-/// in order with proper parallelism.
-#[tracing::instrument(skip(build_runner, jobs, exec, forced))]
-fn compile<'gctx>(
+/// The scheduler can start only after all groups have settled.
+enum PlanOutcome {
+    Ready,
+    RetryForSkippedInput,
+}
+
+struct PlannedJob {
+    unit: Unit,
+    index: UnitIndex,
+    work: PlannedWork,
+}
+
+enum PlannedWork {
+    Doctest,
+    BuildScript {
+        observation: fingerprint::UnitObservation,
+    },
+    Compile {
+        observation: fingerprint::UnitObservation,
+        rebuild: RebuildPolicy,
+    },
+}
+
+impl PlannedWork {
+    fn is_dirty(&self) -> bool {
+        match self {
+            Self::Doctest => false,
+            Self::BuildScript { observation } | Self::Compile { observation, .. } => {
+                observation.dirty_reason.is_some()
+            }
+        }
+    }
+
+    fn reject(&mut self) {
+        match self {
+            Self::Doctest => {}
+            Self::BuildScript { observation } | Self::Compile { observation, .. } => {
+                observation.dirty_reason.get_or_insert(DirtyReason::Forced);
+            }
+        }
+    }
+}
+
+/// Inspect every job before accepting any of them. A later sibling can
+/// require releasing the same lock, even when it is not a dependency.
+fn plan<'gctx>(
     build_runner: &mut BuildRunner<'_, 'gctx>,
     jobs: &mut JobQueue<'gctx>,
+    exec: &Arc<dyn Executor>,
+) -> CargoResult<PlanOutcome> {
+    let bcx = build_runner.bcx;
+    let mut planned = Vec::with_capacity(bcx.unit_to_index.len());
+    // A root may first be visited as a dependency of another root.
+    let mut forced = HashSet::default();
+    if bcx.build_config.force_rebuild {
+        forced.extend(bcx.roots.iter().cloned());
+    }
+    for unit in &bcx.roots {
+        inspect(build_runner, &mut planned, unit, exec, &forced)?;
+    }
+
+    let mut provisional = Vec::new();
+    if let Some(keys) = build_runner.locks.keys() {
+        let writers = planned
+            .iter()
+            .filter(|job| job.work.is_dirty())
+            .map(|job| job.index);
+        provisional = keys.provisional(writers, |index| build_runner.locks.consumers(index));
+        for job in &mut planned {
+            if provisional[keys.key(job.index).0] {
+                job.work.reject();
+                if job.unit.mode.is_run_custom_build() {
+                    build_runner.fingerprints[&job.unit].discard_script_inputs();
+                }
+            }
+        }
+        // A skipped job cannot restore its observation under a writer.
+        // Restart before accepting any work or releasing any guard.
+        if bcx.build_config.compile_time_deps_only
+            && bcx.unit_to_index.iter().any(|(unit, &index)| {
+                unit.skip_non_compile_time_dep
+                    && build_runner.fingerprints.contains_key(unit)
+                    && !build_runner
+                        .locks
+                        .can_keep_skipped_input(index, &provisional)
+            })
+        {
+            return Ok(PlanOutcome::RetryForSkippedInput);
+        }
+    }
+
+    let shared = shared_outputs(build_runner, &planned)?;
+    for PlannedJob { unit, index, work } in planned {
+        let job = match work {
+            PlannedWork::Doctest => Job::noop(),
+            PlannedWork::BuildScript { observation } => {
+                custom_build::prepare(build_runner, &unit, observation)?
+            }
+            PlannedWork::Compile {
+                observation,
+                rebuild,
+            } => {
+                let message_cache_path = build_runner.files().message_cache_path(&unit);
+                let preparation = UnitPreparation::Compilation {
+                    rebuild,
+                    message_cache_path: &message_cache_path,
+                };
+                match fingerprint::prepare_unit(build_runner, &unit, observation, preparation)? {
+                    PreparedUnit::Fresh => {
+                        let output_options = OutputOptions::for_fresh(build_runner, &unit);
+                        let manifest = ManifestErrorContext::new(build_runner, &unit);
+                        let work = replay_output_cache(
+                            unit.pkg.package_id(),
+                            manifest,
+                            &unit.target,
+                            message_cache_path,
+                            output_options,
+                        )
+                        .then(link_targets(build_runner, &unit, true)?);
+                        let repair = if shared.contains(&index) {
+                            None
+                        } else {
+                            let storage = fingerprint::prepare_fresh_storage(build_runner, &unit)?;
+                            if let Some(hash) = storage.hash {
+                                build_runner.object_storage_outputs.insert(hash);
+                            }
+                            storage.repair
+                        };
+                        Job::reuse(build_runner, index, work, repair)
+                    }
+                    PreparedUnit::Dirty { unit: dirty } => {
+                        let output_options =
+                            OutputOptions::for_dirty(build_runner, message_cache_path);
+                        let work = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
+                            rustdoc(build_runner, &unit, output_options)?
+                        } else {
+                            rustc(build_runner, &unit, exec, output_options)?
+                        };
+                        dirty.into_job(work.then(link_targets(build_runner, &unit, false)?))
+                    }
+                }
+            }
+        };
+        jobs.enqueue(build_runner, &unit, job)?;
+    }
+
+    if provisional.contains(&true) {
+        build_runner.previous_runs.clear();
+        build_runner.build_explicit_deps.clear();
+        build_runner.mtime_cache.clear();
+        build_runner.checksum_cache.clear();
+
+        // A writer refreshes its script inputs in the same fingerprint object
+        // at admission. No cached observation is used to authorize a later read.
+        for (key, release) in provisional.into_iter().enumerate() {
+            if release {
+                build_runner.locks.release(inspection::LockKey(key));
+            }
+        }
+    }
+    Ok(PlanOutcome::Ready)
+}
+
+/// Coordinate publication when several targets share one storage reference.
+/// Their diagnostics and fingerprints remain target-specific. Without storage
+/// there is no reference to publish, so independent jobs can run in parallel.
+fn shared_outputs(
+    runner: &mut BuildRunner<'_, '_>,
+    jobs: &[PlannedJob],
+) -> CargoResult<HashSet<UnitIndex>> {
+    if runner.files().shared_storage().is_none() {
+        return Ok(HashSet::default());
+    }
+    let mut paths = HashMap::<PathBuf, Vec<&PlannedJob>>::default();
+    for job in jobs {
+        if matches!(job.work, PlannedWork::Compile { .. })
+            && runner.files().metadata(&job.unit).pkg_dir().is_none()
+            && fingerprint::may_have_storage_output(&job.unit)
+        {
+            paths
+                .entry(runner.files().output_hash_path(&job.unit))
+                .or_default()
+                .push(job);
+        }
+    }
+    let mut shared = HashSet::default();
+    for group in paths.values().filter(|group| group.len() > 1) {
+        let members: Vec<_> = group.iter().map(|job| job.index).collect();
+        let storage = if group.iter().any(|job| job.work.is_dirty()) {
+            Default::default()
+        } else {
+            fingerprint::prepare_fresh_storage(runner, &group[0].unit)?
+        };
+        runner
+            .locks
+            .share_outputs(&members, storage.hash, storage.repair);
+        shared.extend(members);
+    }
+    Ok(shared)
+}
+
+fn inspect(
+    build_runner: &mut BuildRunner<'_, '_>,
+    planned: &mut Vec<PlannedJob>,
     unit: &Unit,
     exec: &Arc<dyn Executor>,
     forced: &HashSet<Unit>,
@@ -205,97 +397,46 @@ fn compile<'gctx>(
     if !build_runner.compiled.insert(unit.clone()) {
         return Ok(());
     }
-
-    let locking = match build_runner.build_dir_use() {
-        layout::BuildDirUse::Exclusive => UnitLocking::Directory,
-        layout::BuildDirUse::FineGrained => {
-            let key = build_runner.lock_manager.lock_shared(build_runner, unit)?;
-            UnitLocking::PerUnit { key }
-        }
-    };
-
-    match build_runner
-        .bcx
-        .gctx
-        .build_config()?
-        .fingerprint
-        .unwrap_or_default()
+    let bcx = build_runner.bcx;
+    if matches!(
+        bcx.gctx.build_config()?.fingerprint.unwrap_or_default(),
+        FingerprintMethod::Content
+    ) && !bcx.gctx.cli_unstable().checksum_freshness
     {
-        FingerprintMethod::Content => {
-            if !build_runner.bcx.gctx.cli_unstable().checksum_freshness {
-                build_runner.bcx.gctx.shell().warn(
-                    r#"ignoring `build.fingerprint = "content"` without `-Zchecksum-freshness`"#,
-                )?;
-            }
-        }
-        FingerprintMethod::Mtime => {}
+        bcx.gctx
+            .shell()
+            .warn(r#"ignoring `build.fingerprint = "content"` without `-Zchecksum-freshness`"#)?;
     }
-
-    // If we are in `--compile-time-deps` and the given unit is not a compile time
-    // dependency, skip compiling the unit and jumps to dependencies, which still
-    // have chances to be compile time dependencies
     if !unit.skip_non_compile_time_dep {
-        // Build up the work to be done to compile this unit, enqueuing it once
-        // we've got everything constructed.
         fingerprint::prepare_init(build_runner, unit)?;
-
-        let job = if unit.mode.is_run_custom_build() {
-            custom_build::prepare(build_runner, unit, locking)?
-        } else if unit.mode.is_doc_test() {
-            // We run these targets later, so this is just a no-op for now.
-            Job::new_fresh(Work::noop())
+        let index = bcx.unit_to_index[unit];
+        let work = if unit.mode.is_doc_test() {
+            PlannedWork::Doctest
+        } else if unit.mode.is_run_custom_build() {
+            let observation =
+                fingerprint::inspect_unit(build_runner, unit, RebuildPolicy::IfStale)?;
+            PlannedWork::BuildScript { observation }
         } else {
             let rebuild = if exec.force_rebuild(unit) || forced.contains(unit) {
                 RebuildPolicy::Always
             } else {
                 RebuildPolicy::IfStale
             };
-            let message_cache_path = build_runner.files().message_cache_path(unit);
-            let preparation = UnitPreparation::Compilation {
+            let observation = fingerprint::inspect_unit(build_runner, unit, rebuild)?;
+            PlannedWork::Compile {
+                observation,
                 rebuild,
-                message_cache_path: &message_cache_path,
-            };
-            match fingerprint::prepare_unit(build_runner, unit, locking, preparation)? {
-                PreparedUnit::Fresh => {
-                    let output_options = OutputOptions::for_fresh(build_runner, unit);
-                    let manifest = ManifestErrorContext::new(build_runner, unit);
-                    let work = replay_output_cache(
-                        unit.pkg.package_id(),
-                        manifest,
-                        &unit.target,
-                        message_cache_path,
-                        output_options,
-                    );
-                    // Need to link targets on both the dirty and fresh.
-                    let work = work.then(link_targets(build_runner, unit, true)?);
-                    let work = match fingerprint::prepare_fresh_storage(build_runner, unit)? {
-                        Some(storage_repair) => storage_repair.repair_after(work),
-                        None => work,
-                    };
-                    Job::new_fresh(work)
-                }
-                PreparedUnit::Dirty { unit: dirty } => {
-                    let output_options = OutputOptions::for_dirty(build_runner, message_cache_path);
-                    let work = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
-                        rustdoc(build_runner, unit, output_options)?
-                    } else {
-                        rustc(build_runner, unit, exec, output_options)?
-                    };
-                    let work = work.then(link_targets(build_runner, unit, false)?);
-                    dirty.into_job(&build_runner.lock_manager, work)?
-                }
             }
         };
-
-        jobs.enqueue(build_runner, unit, job)?;
+        planned.push(PlannedJob {
+            unit: unit.clone(),
+            index,
+            work,
+        });
     }
-
-    // Be sure to compile all dependencies of this target as well.
-    let deps = Vec::from(build_runner.unit_deps(unit)); // Create vec due to mutable borrow.
-    for dep in deps {
-        compile(build_runner, jobs, &dep.unit, exec, forced)?;
+    for dep in &bcx.unit_graph[unit] {
+        inspect(build_runner, planned, &dep.unit, exec, forced)?;
     }
-
     Ok(())
 }
 

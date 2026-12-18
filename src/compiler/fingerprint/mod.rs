@@ -379,6 +379,8 @@
 
 mod dep_info;
 mod dirty_reason;
+mod log;
+pub(super) use self::log::FingerprintLog;
 mod rustdoc;
 mod unit;
 
@@ -410,14 +412,13 @@ use super::BuildRunner;
 use super::FileFlavor;
 use super::Unit;
 use super::UnitIndex;
-use super::custom_build::BuildDeps;
-use super::locking::UnitLocking;
+use super::custom_build::{BuildDeps, PreviousRun};
+use super::inspection::UnitRead;
 use crate::compiler::unit_graph::UnitDep;
 use crate::context::FingerprintMethod;
 use crate::util;
 use crate::util::errors::CargoResult;
 use crate::util::interning::InternedString;
-use crate::util::log_message::LogMessage;
 use crate::util::{StableHasher, internal, path_args};
 use crate::workspace::Package;
 use crate::{CARGO_ENV, GlobalContext};
@@ -428,9 +429,10 @@ pub use self::dep_info::parse_rustc_dep_info;
 pub use self::dep_info::translate_dep_info;
 pub use self::dirty_reason::DirtyReason;
 pub use self::rustdoc::RustdocFingerprint;
-use self::unit::{DirtyUnit, UnitFingerprintPublisher};
+use self::unit::UnitFingerprintPublisher;
 pub(super) use self::unit::{
-    PreparedUnit, RebuildPolicy, UnitPreparation, UnitWork, prepare_fresh_storage,
+    BuildWork, DirtyUnit, InvalidatedUnit, PreparedUnit, RebuildPolicy, UnitPreparation,
+    UnitStoragePublisher, may_have_storage_output, prepare_fresh_storage,
 };
 #[cfg(test)]
 pub(super) use self::unit::{TestUnit, TestUnitOutputs};
@@ -467,7 +469,7 @@ fn prepare_fingerprint_update(
 ) -> CargoResult<UnitFingerprintUpdate> {
     let build_script_outputs = Arc::clone(&build_runner.build_script_outputs);
     let metadata = build_runner.get_run_build_script_metadata(unit);
-    let (gen_local, _overridden) = build_script_local_fingerprints(build_runner, unit)?;
+    let gen_local = build_script_local_fingerprints(build_runner, unit)?;
     let output_path = build_runner.build_explicit_deps[unit]
         .build_script_output
         .clone();
@@ -479,10 +481,8 @@ fn prepare_fingerprint_update(
         let deps = BuildDeps::new(&output_path, Some(output));
         drop(outputs);
 
-        // FIXME: it's basically buggy that we pass `None` to `call_box`
-        // here. See documentation on `build_script_local_fingerprints`
-        // below for more information. Despite this just try to proceed and
-        // hobble along if it happens to return `Some`.
+        // The worker has no package source map. See
+        // `build_script_local_fingerprints` for the whole-package case.
         if let Some(new_local) = (gen_local)(&deps, None)? {
             *fingerprint.local.lock().unwrap() = new_local;
         }
@@ -492,23 +492,26 @@ fn prepare_fingerprint_update(
 
 /// A fingerprint comparison before Cargo reports freshness, touches the
 /// hash file or prepares to replace any outputs.
-struct UnitObservation {
+pub(super) struct UnitObservation {
     fingerprint: Arc<Fingerprint>,
     hash_path: PathBuf,
-    dirty_reason: Option<DirtyReason>,
+    pub(super) dirty_reason: Option<DirtyReason>,
 }
 
 /// Compare the unit's inputs without committing to a rebuild or reuse.
-fn inspect_unit(
+pub(super) fn inspect_unit(
     build_runner: &mut BuildRunner<'_, '_>,
     unit: &Unit,
     rebuild: RebuildPolicy,
 ) -> CargoResult<UnitObservation> {
-    let hash_path = build_runner.files().fingerprint_file_path(unit, "");
+    let hash_path = UnitRead::require(build_runner, unit).marker();
     debug!("fingerprint at: {}", hash_path.display());
     let fingerprint = calculate(build_runner, unit)?;
     let dirty_reason = match compare_old_fingerprint(unit, &hash_path, &fingerprint, rebuild) {
         FingerprintComparison::Fresh => None,
+        FingerprintComparison::Dirty {
+            reason: DirtyReason::FsStatusOutdated(FsStatus::Stale),
+        } if build_runner.locks.must_rebuild(fingerprint.index) => Some(DirtyReason::Forced),
         FingerprintComparison::Dirty { reason } => Some(reason),
     };
     Ok(UnitObservation {
@@ -527,7 +530,7 @@ fn inspect_unit(
 /// the outputs and fingerprint.
 ///
 /// Directory locking invalidates the fingerprint here. With per-unit locking,
-/// the job invalidates it after acquiring the exclusive lock.
+/// the scheduler reserves write access before invalidating it at dispatch.
 ///
 /// [`RebuildPolicy::Always`] in [`UnitPreparation::Compilation`] is a way to
 /// force the unit to be "dirty", or always update the fingerprint. **Beware
@@ -535,7 +538,7 @@ fn inspect_unit(
 /// dependency graph, it only forces this one unit which is very unlikely to
 /// be what you want unless you're exclusively talking about top-level units.
 #[tracing::instrument(
-    skip(build_runner, unit, locking, preparation),
+    skip(build_runner, unit, observation, preparation),
     fields(
         package_id = %unit.pkg.package_id(),
         target = unit.target.name(),
@@ -545,7 +548,7 @@ fn inspect_unit(
 pub(super) fn prepare_unit(
     build_runner: &mut BuildRunner<'_, '_>,
     unit: &Unit,
-    locking: UnitLocking,
+    observation: UnitObservation,
     preparation: UnitPreparation<'_>,
 ) -> CargoResult<PreparedUnit> {
     debug_assert_eq!(
@@ -556,24 +559,15 @@ pub(super) fn prepare_unit(
         fingerprint,
         hash_path,
         dirty_reason,
-    } = inspect_unit(build_runner, unit, preparation.rebuild())?;
+    } = observation;
     let bcx = build_runner.bcx;
     if let Some(logger) = bcx.logger {
         let index = bcx.unit_to_index[unit];
-        let mut cause = None;
-        let status = match dirty_reason.as_ref() {
-            Some(reason) if reason.is_fresh_build() => util::log_message::FingerprintStatus::New,
-            Some(reason) => {
-                cause = Some(reason.clone());
-                util::log_message::FingerprintStatus::Dirty
-            }
-            None => util::log_message::FingerprintStatus::Fresh,
-        };
-        logger.log(LogMessage::UnitFingerprint {
-            index,
-            status,
-            cause,
-        });
+        if let Some(log) = &mut build_runner.fingerprint_log {
+            log.plan(index, dirty_reason.as_ref());
+        } else {
+            log::emit(logger, index, dirty_reason.clone());
+        }
     }
 
     let Some(dirty_reason) = dirty_reason else {
@@ -604,14 +598,7 @@ pub(super) fn prepare_unit(
         UnitPreparation::Compilation { .. } => None,
     };
     let publisher = UnitFingerprintPublisher::new(hash_path, fingerprint, update);
-    let dirty = DirtyUnit::prepare(
-        build_runner,
-        unit,
-        preparation,
-        locking,
-        dirty_reason,
-        publisher,
-    )?;
+    let dirty = DirtyUnit::prepare(build_runner, unit, preparation, dirty_reason, publisher)?;
     Ok(PreparedUnit::Dirty { unit: dirty })
 }
 
@@ -1056,6 +1043,10 @@ impl LocalFingerprint {
 }
 
 impl Fingerprint {
+    pub(super) fn discard_script_inputs(&self) {
+        self.local.lock().unwrap().clear();
+    }
+
     fn new() -> Fingerprint {
         Fingerprint {
             rustc: 0,
@@ -1537,6 +1528,8 @@ impl StaleItem {
 /// dependencies.
 #[tracing::instrument(skip_all)]
 fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Arc<Fingerprint>> {
+    // Even a cached result is an observation of this unit's files.
+    UnitRead::require(build_runner, unit);
     // This function is slammed quite a lot, so the result is memoized.
     if let Some(s) = build_runner.fingerprints.get(unit) {
         return Ok(Arc::clone(s));
@@ -1566,6 +1559,18 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
         &timestamp_file,
     )?;
 
+    // A replacement left unresolved by an earlier attempt must propagate
+    // before recursive callers compare their own fingerprints.
+    if fingerprint.fs_status.up_to_date() && build_runner.locks.must_rebuild(fingerprint.index) {
+        fingerprint.fs_status = FsStatus::Stale;
+    }
+    if build_runner.locks.keys().is_some() {
+        for dep in &fingerprint.deps {
+            build_runner
+                .locks
+                .add_input(fingerprint.index, dep.fingerprint.index);
+        }
+    }
     let fingerprint = Arc::new(fingerprint);
     build_runner
         .fingerprints
@@ -1748,20 +1753,26 @@ fn calculate_normal(
     })
 }
 
-/// Calculate a fingerprint for an "execute a build script" unit.  This is an
-/// internal helper of [`calculate`], don't call directly.
-fn calculate_run_custom_build(
+/// A script writer may have waited for another Cargo process to publish a
+/// different set of directives. Recompute its inputs on the scheduler,
+/// where package sources are available. Keep the same fingerprint object
+/// already referenced by consumers and the publication callback.
+pub(super) fn refresh_script(
     build_runner: &mut BuildRunner<'_, '_>,
     unit: &Unit,
-) -> CargoResult<Fingerprint> {
-    assert!(unit.mode.is_run_custom_build());
-    // Using the `BuildDeps` information we'll have previously parsed and
-    // inserted into `build_explicit_deps` built an initial snapshot of the
-    // `LocalFingerprint` list for this build script. If we previously executed
-    // the build script this means we'll be watching files and env vars.
-    // Otherwise if we haven't previously executed it we'll just start watching
-    // the whole crate.
-    let (gen_local, overridden) = build_script_local_fingerprints(build_runner, unit)?;
+) -> CargoResult<()> {
+    super::custom_build::read_previous_run(build_runner, unit);
+    let local = script_inputs(build_runner, unit)?;
+    build_runner.previous_runs.remove(unit);
+    *build_runner.fingerprints[unit].local.lock().unwrap() = local;
+    Ok(())
+}
+
+fn script_inputs(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> CargoResult<Vec<LocalFingerprint>> {
+    let gen_local = build_script_local_fingerprints(build_runner, unit)?;
     let deps = &build_runner.build_explicit_deps[unit];
     let local = (gen_local)(
         deps,
@@ -1783,6 +1794,26 @@ See https://doc.rust-lang.org/cargo/reference/build-scripts.html#rerun-if-change
         }),
     )?
     .unwrap();
+    Ok(local)
+}
+
+/// Calculate a fingerprint for an "execute a build script" unit.  This is an
+/// internal helper of [`calculate`], don't call directly.
+fn calculate_run_custom_build(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> CargoResult<Fingerprint> {
+    assert!(unit.mode.is_run_custom_build());
+    // Using the `BuildDeps` information we'll have previously parsed and
+    // inserted into `build_explicit_deps` built an initial snapshot of the
+    // `LocalFingerprint` list for this build script. If we previously executed
+    // the build script this means we'll be watching files and env vars.
+    // Otherwise if we haven't previously executed it we'll just start watching
+    // the whole crate.
+    let previous = &build_runner.previous_runs[unit];
+    let overridden = matches!(previous, PreviousRun::Overridden);
+    let local = script_inputs(build_runner, unit)?;
+    let deps = &build_runner.build_explicit_deps[unit];
     let output = deps.build_script_output.clone();
 
     // Include any dependencies of our execution, which is typically just the
@@ -1817,77 +1848,36 @@ See https://doc.rust-lang.org/cargo/reference/build-scripts.html#rerun-if-change
     })
 }
 
-/// Get ready to compute the [`LocalFingerprint`] values
-/// for a [`RunCustomBuild`] unit.
+type LocalFingerprintGenerator = Box<
+    dyn FnOnce(
+            &BuildDeps,
+            Option<&dyn Fn() -> CargoResult<String>>,
+        ) -> CargoResult<Option<Vec<LocalFingerprint>>>
+        + Send,
+>;
+
+/// Compute the local inputs of a build script from its directives, either
+/// during inspection or after its command has finished. Capture only the
+/// state that can travel to the worker thread.
 ///
-/// This function has, what's on the surface, a seriously wonky interface.
-/// You'll call this function and it'll return a closure and a boolean. The
-/// boolean is pretty simple in that it indicates whether the `unit` has been
-/// overridden via `.cargo/config.toml`. The closure is much more complicated.
+/// A script without explicit directives depends on the whole package.
+/// Only the scheduler can access the source map to call [`pkg_fingerprint`].
+/// If a script drops its explicit directives, the worker has to keep the
+/// inputs from inspection until Cargo can scan the package again.
 ///
-/// This closure is intended to capture any local state necessary to compute
-/// the `LocalFingerprint` values for this unit. It is `Send` and `'static` to
-/// be sent to other threads as well (such as when we're executing build
-/// scripts). That deduplication is the rationale for the closure at least.
-///
-/// The arguments to the closure are a bit weirder, though, and I'll apologize
-/// in advance for the weirdness too. The first argument to the closure is a
-/// `&BuildDeps`. This is the parsed version of a build script, and when Cargo
-/// starts up this is cached from previous runs of a build script.  After a
-/// build script executes the output file is reparsed and passed in here.
-///
-/// The second argument is the weirdest, it's *optionally* a closure to
-/// call [`pkg_fingerprint`]. The `pkg_fingerprint` requires access to
-/// "source map" located in `Context`. That's very non-`'static` and
-/// non-`Send`, so it can't be used on other threads, such as when we invoke
-/// this after a build script has finished. The `Option` allows us to for sure
-/// calculate it on the main thread at the beginning, and then swallow the bug
-/// for now where a worker thread after a build script has finished doesn't
-/// have access. Ideally there would be no second argument or it would be more
-/// "first class" and not an `Option` but something that can be sent between
-/// threads. In any case, it's a bug for now.
-///
-/// This isn't the greatest of interfaces, and if there's suggestions to
-/// improve please do so!
-///
-/// FIXME(#6779) - see all the words above
-///
-/// [`RunCustomBuild`]: crate::compiler::CompileMode::RunCustomBuild
+/// FIXME(#6779): Allow the worker to refresh the package fingerprint.
 fn build_script_local_fingerprints(
     build_runner: &mut BuildRunner<'_, '_>,
     unit: &Unit,
-) -> CargoResult<(
-    Box<
-        dyn FnOnce(
-                &BuildDeps,
-                Option<&dyn Fn() -> CargoResult<String>>,
-            ) -> CargoResult<Option<Vec<LocalFingerprint>>>
-            + Send,
-    >,
-    bool,
-)> {
+) -> CargoResult<LocalFingerprintGenerator> {
     assert!(unit.mode.is_run_custom_build());
     // First up, if this build script is entirely overridden, then we just
     // return the hash of what we overrode it with. This is the easy case!
     if let Some(fingerprint) = build_script_override_fingerprint(build_runner, unit) {
         debug!("override local fingerprints deps {}", unit.pkg);
-        return Ok((
-            Box::new(
-                move |_: &BuildDeps, _: Option<&dyn Fn() -> CargoResult<String>>| {
-                    Ok(Some(vec![fingerprint]))
-                },
-            ),
-            true, // this is an overridden build script
-        ));
+        return Ok(Box::new(move |_, _| Ok(Some(vec![fingerprint]))));
     }
 
-    // ... Otherwise this is a "real" build script and we need to return a real
-    // closure. Our returned closure classifies the build script based on
-    // whether it prints `rerun-if-*`. If it *doesn't* print this it's where the
-    // magical second argument comes into play, which fingerprints a whole
-    // package. Remember that the fact that this is an `Option` is a bug, but a
-    // longstanding bug, in Cargo. Recent refactorings just made it painfully
-    // obvious.
     let pkg_root = unit.pkg.root().to_path_buf();
     let build_dir = build_root(build_runner);
     let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
@@ -1928,8 +1918,7 @@ fn build_script_local_fingerprints(
             )))
         };
 
-    // Note that `false` == "not overridden"
-    Ok((Box::new(calculate), false))
+    Ok(Box::new(calculate))
 }
 
 /// Create a [`LocalFingerprint`] for an overridden build script.
@@ -2019,6 +2008,7 @@ fn touch_fingerprint(path: &Path) {
 
 /// Prepare for work when a package starts to build
 pub fn prepare_init(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<()> {
+    UnitRead::require(build_runner, unit);
     let new1 = build_runner.files().fingerprint_dir(unit);
 
     // Doc tests have no output, thus no fingerprint.

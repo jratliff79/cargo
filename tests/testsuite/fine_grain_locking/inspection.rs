@@ -7,7 +7,10 @@ fn check(p: &Project, flags: &[&str]) -> String {
         .cargo("check")
         .args(flags)
         .masquerade_as_nightly_cargo(&["fine-grain-locking", "mtime-on-use"])
-        .env("CARGO_LOG", "cargo::compiler::fingerprint=debug")
+        .env(
+            "CARGO_LOG",
+            "cargo::compiler::custom_build=debug,cargo::compiler::fingerprint=debug",
+        )
         .build_command()
         .output()
         .unwrap();
@@ -39,6 +42,29 @@ fn failed_dependency_leaves_parent_untouched() {
     assert_eq!(modified(), old);
 }
 
+#[cargo_test(
+    nightly,
+    reason = "rustdoc scrape examples and dep-info flags are unstable"
+)]
+fn failed_doc_scrape_allows_finalization() {
+    for locking in [Locking::Directory, Locking::PerUnit] {
+        let p = project()
+            .file("src/lib.rs", "pub fn example() {}")
+            .file("examples/broken.rs", "fn main() { missing(); }")
+            .build();
+        p.cargo("doc -Zrustdoc-scrape-examples -Zrustdoc-depinfo")
+            .args(locking.args())
+            .masquerade_as_nightly_cargo(&[
+                "fine-grain-locking",
+                "rustdoc-scrape-examples",
+                "rustdoc-depinfo",
+            ])
+            .with_stderr_contains(r#"[WARNING] failed to scan example "broken" in package `foo` for example code usage"#)
+            .run();
+        assert!(p.root().join("target/doc/foo/index.html").is_file());
+    }
+}
+
 #[cargo_test]
 fn forced_rebuild_skips_touch() {
     for locking in [Locking::Directory, Locking::PerUnit] {
@@ -56,6 +82,51 @@ fn forced_rebuild_skips_touch() {
             .with_stderr_contains("[CHECKING] foo [..]")
             .with_stderr_does_not_contain("[..]mtime-on-use forcing[..]")
             .run();
+    }
+}
+
+/// Sharing a build directory does not by itself require serializing rustdoc.
+#[cargo_test]
+fn independent_doc_targets_run_in_parallel() {
+    let p = project()
+        .file("src/bin/first.rs", "fn main() {}")
+        .file("src/bin/second.rs", "fn main() {}")
+        .build();
+    let controls = WrapperControls::new();
+    let mut doc = cargo_doc(&p, &controls, "doc --no-deps --bins -j2");
+    doc.env("WRAPPER_PAUSE", "first,second");
+    let mut build = CargoProcess::spawn(doc, &controls);
+    build.wait_entered("first");
+    build.wait_entered("second");
+    controls.resume("first");
+    controls.resume("second");
+    build.wait_success();
+}
+
+#[cargo_test]
+fn replay_uses_previous_build_script_observation() {
+    for locking in [Locking::Directory, Locking::PerUnit] {
+        let flags = locking.args();
+        let p = project()
+            .file("src/lib.rs", "pub const VALUE: &str = env!(\"VALUE\");")
+            .file(
+                "build.rs",
+                r#"
+                fn main() {
+                    println!("cargo:rerun-if-changed=build.rs");
+                    println!("cargo:rustc-env=VALUE=one");
+                }
+            "#,
+            )
+            .build();
+        check(&p, flags);
+        let log = check(&p, flags);
+        assert_eq!(
+            log.matches("reading previous build script output").count(),
+            1,
+            "{log}"
+        );
+        assert!(!log.contains("Compiling foo"), "{log}");
     }
 }
 

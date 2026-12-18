@@ -1,0 +1,264 @@
+//! Admission, protection and recovery of physical unit locks.
+
+use super::*;
+
+const FIRST: UnitIndex = UnitIndex(0);
+const SECOND: UnitIndex = UnitIndex(1);
+const OTHER: UnitIndex = UnitIndex(2);
+
+fn aliases(path: PathBuf) -> UnitKeys {
+    UnitKeys::from_paths([path.clone(), path.clone(), path.with_extension("other")].into_iter())
+}
+
+fn admit(locks: &mut UnitLocks, unit: UnitIndex, id: JobId) -> Option<WriteReservation> {
+    let Admission::Ready(reservation) = locks.admit(unit, id, UnitAccess::Write).unwrap() else {
+        panic!("expected a ready writer");
+    };
+    reservation
+}
+
+#[test]
+fn descriptor_budget_charges_only_supported_keys() {
+    let mut budget = GuardBudget::ByProbe {
+        slots: DESCRIPTORS_PER_WORKER + 1,
+    };
+    for _ in 0..1024 {
+        assert!(budget.account(&UnitProbe::Skipped));
+    }
+    let busy = UnitProbe::Busy {
+        blocker: UnitAccess::Write,
+    };
+    assert!(budget.account(&busy));
+    assert_eq!(budget.slots(), Some(DESCRIPTORS_PER_WORKER));
+    assert!(!budget.account(&busy));
+}
+
+#[test]
+fn descriptor_budget_keeps_the_last_worker_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = || aliases(dir.path().join("lock"));
+    let mut locks = UnitLocks::default();
+    let short = GuardBudget::Reserved {
+        slots: DESCRIPTORS_PER_WORKER - 1,
+    };
+    assert!(matches!(
+        locks.inspect(keys(), short).unwrap(),
+        Some(RetryReason::DescriptorPressure)
+    ));
+    assert!(!dir.path().join("lock").exists());
+
+    let exact = GuardBudget::Reserved {
+        slots: DESCRIPTORS_PER_WORKER,
+    };
+    assert!(locks.inspect(keys(), exact).unwrap().is_none());
+    assert_eq!(locks.worker_limit(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[expect(clippy::disallowed_methods, reason = "isolated test process")]
+fn descriptor_exhaustion_during_inspection() {
+    const CHILD: &str = "__CARGO_TEST_LOCK_LIMIT_DIR";
+    let Some(root) = std::env::var_os(CHILD) else {
+        // Changing the limit in this process would affect parallel tests.
+        let dir = tempfile::tempdir().unwrap();
+        if !crate::util::flock::test_support::locking_supported(dir.path()) {
+            return;
+        }
+        let output = std::process::Command::new("sh")
+            .args(["-c", r#"ulimit -Sn 64 && exec "$@""#, "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .arg("descriptor_exhaustion_during_inspection")
+            .env(CHILD, dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(dir.path().join("0").is_file());
+        return;
+    };
+
+    let root = PathBuf::from(root);
+    let keys = UnitKeys::from_paths((0..80).map(|i| root.join(i.to_string())));
+    let mut locks = UnitLocks::default();
+    // Bypass the estimate to hit EMFILE while opening the lock files.
+    assert!(matches!(
+        locks.inspect(keys, GuardBudget::Unlimited).unwrap(),
+        Some(RetryReason::DescriptorPressure)
+    ));
+    assert!(!locks.groups.is_empty());
+    drop(locks);
+    assert!(matches!(
+        probe_unit(&root.join("0"), UnitAccess::Write).unwrap(),
+        UnitProbe::Acquired { .. }
+    ));
+}
+
+#[test]
+fn failed_writer_releases_only_before_exposure() {
+    for exposed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        if !crate::util::flock::test_support::locking_supported(dir.path()) {
+            return;
+        }
+        let mut locks = UnitLocks::default();
+        let path = dir.path().join("lock");
+        assert!(
+            locks
+                .inspect(aliases(path.clone()), GuardBudget::Unlimited)
+                .unwrap()
+                .is_none()
+        );
+        locks.release(LockKey(0));
+        let id = JobId(0);
+        admit(&mut locks, FIRST, id).unwrap();
+        if exposed {
+            locks.expose(FIRST);
+        }
+        let mut failure = Err(anyhow::anyhow!("failed during compilation"));
+        locks
+            .settle(FIRST, id, &mut failure, &mut BTreeSet::new())
+            .unwrap();
+        assert_eq!(locks.holds_writer(), exposed);
+        #[cfg(not(any(target_os = "solaris", target_os = "illumos")))]
+        assert_eq!(
+            matches!(
+                probe_unit(&path, UnitAccess::Write).unwrap(),
+                UnitProbe::Busy { .. }
+            ),
+            exposed
+        );
+    }
+}
+
+#[test]
+fn mixed_doc_key_has_one_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    if !crate::util::flock::test_support::locking_supported(dir.path()) {
+        return;
+    }
+    let mut locks = UnitLocks::default();
+    let path = dir.path().join("doc");
+    let keys = aliases(path);
+    assert_eq!(keys.len(), 2);
+    assert!(
+        locks
+            .inspect(keys, GuardBudget::Unlimited)
+            .unwrap()
+            .is_none()
+    );
+    // A protected skipped input needs another attempt only if its guard
+    // would be dropped to admit a writer on that key.
+    let provisional = [true, false];
+    assert!(!locks.can_keep_skipped_input(SECOND, &provisional));
+    assert!(locks.can_keep_skipped_input(OTHER, &provisional));
+    assert!(locks.admit(FIRST, JobId(0), UnitAccess::Write).is_err());
+    locks.release(LockKey(0));
+    assert!(!locks.is_readable(SECOND));
+    let expected = locks.identity(FIRST).unwrap();
+    let first = admit(&mut locks, FIRST, JobId(1)).unwrap();
+    first.check(expected).unwrap();
+    assert!(locks.is_readable(FIRST));
+    assert!(!locks.is_readable(SECOND));
+    assert!(matches!(
+        locks.admit(SECOND, JobId(2), UnitAccess::Write).unwrap(),
+        Admission::Local(JobId(1))
+    ));
+    let mut manifest = BTreeSet::new();
+    locks
+        .settle(FIRST, JobId(1), &mut Ok(None), &mut manifest)
+        .unwrap();
+    admit(&mut locks, SECOND, JobId(2)).unwrap();
+    assert_eq!(locks.retained_writers, 1);
+    let mut failure = Err(anyhow::anyhow!("spawn failed"));
+    locks
+        .settle(SECOND, JobId(2), &mut failure, &mut manifest)
+        .unwrap();
+    assert!(locks.holds_writer());
+}
+
+#[test]
+fn reservation_matches_attempt_unit_and_key() {
+    let dir = tempfile::tempdir().unwrap();
+    if !crate::util::flock::test_support::locking_supported(dir.path()) {
+        return;
+    }
+    let mut locks = UnitLocks::default();
+    assert!(
+        locks
+            .inspect(aliases(dir.path().join("doc")), GuardBudget::Unlimited)
+            .unwrap()
+            .is_none()
+    );
+    locks.release(LockKey(0));
+    for id in 0..3 {
+        let mut expected = locks.identity(FIRST).unwrap();
+        match id {
+            0 => expected.attempt = Arc::new(()),
+            1 => expected.unit = SECOND,
+            _ => expected.key.0 += 1,
+        }
+        let reservation = admit(&mut locks, FIRST, JobId(id)).unwrap();
+        let error = reservation.check(expected).unwrap_err();
+        let mut manifest = BTreeSet::new();
+        locks
+            .settle(FIRST, JobId(id), &mut Err(error), &mut manifest)
+            .unwrap();
+        assert!(!locks.holds_writer());
+        assert!(
+            locks
+                .settle(FIRST, JobId(id), &mut Ok(None), &mut manifest)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn retry_preserves_unresolved_input() {
+    for order in [[FIRST, SECOND], [SECOND, FIRST]] {
+        let mut inputs = Inputs::default();
+        inputs.consumers.insert(FIRST, vec![SECOND]);
+        inputs.provisional.extend([FIRST, SECOND, OTHER]);
+        assert_eq!(
+            inputs.unresolved().into_iter().collect::<Vec<_>>(),
+            [SECOND]
+        );
+        inputs.committed.insert(order[0]);
+        assert!(inputs.unresolved().contains(&SECOND));
+        inputs.committed.insert(order[1]);
+        assert!(inputs.unresolved().is_empty());
+    }
+}
+
+#[test]
+fn shared_output_hash_follows_last_writer() {
+    let h1 = "1".repeat(64);
+    let h2 = "2".repeat(64);
+    for second in [Some(h2.clone()), None] {
+        for independent in [true, false] {
+            let mut locks = UnitLocks::default();
+            locks.share_outputs(&[FIRST, SECOND], None, None);
+            let mut manifest = BTreeSet::new();
+            assert!(admit(&mut locks, FIRST, JobId(0)).is_none());
+            locks
+                .settle(FIRST, JobId(0), &mut Ok(Some(h1.clone())), &mut manifest)
+                .unwrap();
+            assert!(manifest.is_empty());
+            if independent {
+                locks
+                    .settle(OTHER, JobId(1), &mut Ok(Some(h1.clone())), &mut manifest)
+                    .unwrap();
+            }
+            assert!(admit(&mut locks, SECOND, JobId(2)).is_none());
+            assert!(
+                locks
+                    .settle(FIRST, JobId(0), &mut Ok(Some(h1.clone())), &mut manifest)
+                    .is_err()
+            );
+            locks
+                .settle(SECOND, JobId(2), &mut Ok(second.clone()), &mut manifest)
+                .unwrap();
+            assert_eq!(manifest.contains(&h1), independent);
+            assert_eq!(manifest.contains(&h2), second.is_some());
+        }
+    }
+}

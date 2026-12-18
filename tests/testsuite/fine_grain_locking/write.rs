@@ -34,10 +34,10 @@ fn denied_warning_survives_waiter() {
     let foo = UnitFiles::find(&p.build_dir(), "foo");
     let warm = foo.snapshot();
 
-    let reader = UnitReader::lock(&foo.lock());
+    let reader = ReadPeer::lock(&p.build_dir(), &foo);
     let controls = WrapperControls::new();
     let mut writer = CargoProcess::spawn(check(&controls, "new"), &controls);
-    writer.wait_for_stderr("Checking foo");
+    writer.wait_for_stderr("waiting for unit lock");
     writer.assert_running();
     assert!(controls.invocations().is_empty());
     writer.kill();
@@ -323,10 +323,10 @@ fn interrupted_dependency_rechecks_parent() {
     let previous_publication = modified(dependency.fingerprint_hash());
 
     // Stop after `d` is published, while `p` waits for its lock.
-    let reader = UnitReader::lock(&parent.lock());
+    let reader = ReadPeer::lock(&p.build_dir(), &parent);
     let controls = WrapperControls::new();
     let mut build = CargoProcess::spawn(check(&controls), &controls);
-    build.wait_for_stderr("Checking p");
+    build.wait_for_stderr("waiting for unit lock");
     build.wait_until("publication of `d`", || {
         let fingerprint_hash = fs::read(dependency.fingerprint_hash()).unwrap();
         is_lower_hex(&fingerprint_hash, 16)
@@ -375,17 +375,19 @@ fn intervening_publication(kind: DependencyKind) {
     }
 
     // Both writers finish planning before either may write `d`.
-    let reader = UnitReader::lock(&d.lock());
+    let reader = ReadPeer::lock(&build_dir, &d);
     let spawn = |target_dir: &str| {
         let controls = WrapperControls::new();
         let mut execs = check(&controls, target_dir);
-        execs.env("WRAPPER_PAUSE", "d,p");
+        // Use different inputs so the waiter still needs a command after
+        // the winner publishes.
+        execs.env("WRAPPER_PAUSE", "d,p").env("VARIANT", target_dir);
         CargoProcess::spawn(execs, &controls)
     };
     let mut first = spawn("target-first");
     let mut second = spawn("target-second");
-    first.wait_for_stderr("Checking d");
-    second.wait_for_stderr("Checking d");
+    first.wait_for_stderr("waiting for unit lock");
+    second.wait_for_stderr("waiting for unit lock");
     assert_eq!(d.snapshot(), warm);
     assert!(!first.controls.compiled("d") && !second.controls.compiled("d"));
     drop(reader);
@@ -402,32 +404,16 @@ fn intervening_publication(kind: DependencyKind) {
         [second, first]
     };
     winner.controls.resume("d");
-    // A conversion can let the next writer in before the first
-    // reacquires shared access. In that case the first build cannot
-    // advance to its parent while the second wrapper is paused.
-    let controls = winner.controls.clone();
-    winner.wait_until("a reader or the next writer", || {
-        controls.entered("p") || loser.controls.entered("d")
-    });
-    if loser.controls.entered("d") {
-        winner.kill();
-    } else {
-        d.assert_published();
-        #[cfg(target_os = "linux")]
-        {
-            // The writer keeps the completed dependency locked for reading.
-            assert!(Probe::Shared.try_lock(&d.lock()).is_some());
-            assert!(Probe::Exclusive.try_lock(&d.lock()).is_none());
-        }
-        match kind {
-            DependencyKind::Path => assert!(exists(&d.message_cache())),
-            DependencyKind::Registry => _ = reference_to_existing_object(&d),
-        }
-        loser.assert_running();
-        assert!(!loser.controls.compiled("d"));
-        winner.controls.resume("p");
-        winner.wait_success();
+    winner.wait_entered("p");
+    d.assert_published();
+    match kind {
+        DependencyKind::Path => assert!(exists(&d.message_cache())),
+        DependencyKind::Registry => _ = reference_to_existing_object(&d),
     }
+    loser.assert_running();
+    assert!(!loser.controls.compiled("d"));
+    winner.controls.resume("p");
+    winner.wait_success();
 
     // The other writer invalidates what was published in the meantime.
     loser.wait_entered("d");
@@ -613,10 +599,10 @@ fn waiting_writer_preserves_unit_files() {
     assert!(warm.message_cache.is_some());
 
     // A writer waiting for the unit leaves its files alone.
-    let reader = UnitReader::lock(&foo.lock());
+    let reader = ReadPeer::lock(&p.build_dir(), &foo);
     let controls = WrapperControls::new();
     let mut writer = CargoProcess::spawn(check(&controls, "new"), &controls);
-    writer.wait_for_stderr("Checking foo");
+    writer.wait_for_stderr("waiting for unit lock");
     writer.assert_running();
     assert_eq!(foo.snapshot(), warm);
     assert!(controls.invocations().is_empty());
@@ -624,19 +610,28 @@ fn waiting_writer_preserves_unit_files() {
     drop(reader);
     assert_eq!(foo.snapshot(), warm);
 
-    // Once the writer holds the unit, it invalidates it before compiling.
-    let reader = UnitReader::lock(&foo.lock());
+    // A long wait can trigger a retry under directory exclusion.
+    // Either way, the writer must have invalidated before compiling.
+    let reader = ReadPeer::lock(&p.build_dir(), &foo);
     let controls = WrapperControls::new();
     let mut writer = {
         let mut execs = check(&controls, "new");
         execs.env("WRAPPER_PAUSE", "foo");
         CargoProcess::spawn(execs, &controls)
     };
-    writer.wait_for_stderr("Checking foo");
+    writer.wait_for_stderr("waiting for unit lock");
     assert_eq!(foo.snapshot(), warm);
     drop(reader);
     writer.wait_entered("foo");
-    assert!(Probe::Shared.try_lock(&foo.lock()).is_none());
+    let guard = if writer
+        .stderr()
+        .contains("build with exclusive directory access")
+    {
+        p.build_dir().join("debug/.cargo-build-lock")
+    } else {
+        foo.lock()
+    };
+    assert!(Probe::Shared.try_lock(&guard).is_none());
     foo.assert_invalid();
     assert!(!exists(&foo.message_cache()));
     controls.resume("foo");

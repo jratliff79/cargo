@@ -4,7 +4,60 @@ use std::path::{Path, PathBuf};
 
 use cargo_util::collections::IndexMap;
 
-use super::UnitIndex;
+use super::layout::{BuildDirAccess, BuildDirUse};
+use super::{BuildRunner, Unit, UnitIndex};
+
+/// A short borrow of the runner that owns the matching layout and keys.
+/// Inspection is all-or-nothing: the scheduler returns on a busy key
+/// before callers can borrow this view. After a release, the key must
+/// have been reacquired for this unit before another read.
+pub(super) struct UnitRead<'a, 'b, 'gctx> {
+    runner: &'a BuildRunner<'b, 'gctx>,
+    unit: &'a Unit,
+}
+
+impl<'a, 'b, 'gctx> UnitRead<'a, 'b, 'gctx> {
+    pub(super) fn dep_info(&self) -> PathBuf {
+        self.runner.files().fingerprint_file_path(self.unit, "dep-")
+    }
+
+    pub(super) fn marker(&self) -> PathBuf {
+        self.runner.files().fingerprint_file_path(self.unit, "")
+    }
+
+    pub(super) fn output_hash(&self) -> PathBuf {
+        self.runner.files().output_hash_path(self.unit)
+    }
+
+    pub(super) fn require(runner: &'a BuildRunner<'b, 'gctx>, unit: &'a Unit) -> Self {
+        let access = runner.files().layout(unit.kind).build_dir().access();
+        match (runner.build_dir_use(), access) {
+            (BuildDirUse::Exclusive, BuildDirAccess::Exclusive { .. }) => {}
+            // Ordinary builds retain Cargo's best-effort policy.
+            (BuildDirUse::Exclusive, BuildDirAccess::Skipped { .. }) => {}
+            (
+                BuildDirUse::FineGrained,
+                BuildDirAccess::Shared { .. } | BuildDirAccess::Skipped { .. },
+            ) => {
+                let index = runner.bcx.unit_to_index[unit];
+                assert!(
+                    runner.locks.is_readable(index),
+                    "unprotected read of {unit:?}"
+                );
+            }
+            _ => unreachable!("build directory request and access disagree"),
+        }
+        Self { runner, unit }
+    }
+
+    pub(super) fn runner(&self) -> &'a BuildRunner<'b, 'gctx> {
+        self.runner
+    }
+
+    pub(super) fn unit(&self) -> &'a Unit {
+        self.unit
+    }
+}
 
 /// Dense index of one physical lock in a compilation attempt.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -18,7 +71,7 @@ pub(super) struct UnitKeys {
 
 impl UnitKeys {
     /// Paths are in dense [`UnitIndex`] order, starting at zero.
-    fn from_paths(paths: impl ExactSizeIterator<Item = PathBuf>) -> Self {
+    pub(super) fn from_paths(paths: impl ExactSizeIterator<Item = PathBuf>) -> Self {
         let mut by_unit = Vec::with_capacity(paths.len());
         let mut groups = IndexMap::<PathBuf, Vec<UnitIndex>>::with_capacity_and_hasher(
             paths.len(),
@@ -75,6 +128,22 @@ impl UnitKeys {
             }
         }
         provisional
+    }
+
+    pub(super) fn register(runner: &BuildRunner<'_, '_>) -> Self {
+        // Restore the unit graph's index order so lock groups and their
+        // members have a stable order independent of hash table iteration.
+        let indices = &runner.bcx.unit_to_index;
+        let mut units = vec![None; indices.len()];
+        for (unit, index) in indices {
+            units[index.0 as usize] = Some(unit);
+        }
+        let files = runner.files();
+        Self::from_paths(
+            units
+                .into_iter()
+                .map(|unit| files.build_unit_lock(unit.expect("unit indices must be dense"))),
+        )
     }
 }
 

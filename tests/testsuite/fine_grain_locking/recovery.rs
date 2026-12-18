@@ -36,6 +36,9 @@ fn fix_has_one_exclusive_attempt() {
         .build();
     p.cargo("fix --allow-no-vcs -Zfine-grain-locking")
         .masquerade_as_nightly_cargo(&["fine-grain-locking"])
+        .env("CARGO_LOG", "cargo::util::flock=trace")
+        .with_stderr_does_not_contain("probing unit lock")
+        .with_stderr_does_not_contain("build with exclusive directory access")
         .run();
     assert_eq!(
         p.read_file("src/lib.rs"),

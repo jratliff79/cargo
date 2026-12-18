@@ -48,9 +48,9 @@ use super::{BuildRunner, Job, Unit, Work, fingerprint, get_dynamic_search_path};
 use crate::compiler::CompileMode;
 use crate::compiler::artifact;
 use crate::compiler::build_runner::UnitHash;
-use crate::compiler::fingerprint::{UnitPreparation, UnitWork};
+use crate::compiler::fingerprint::{PreparedUnit, UnitPreparation};
+use crate::compiler::inspection::UnitRead;
 use crate::compiler::job_queue::JobState;
-use crate::compiler::locking::UnitLocking;
 use crate::util::errors::CargoResult;
 use crate::util::internal;
 use crate::util::machine_message::{self, Message};
@@ -281,29 +281,47 @@ impl LinkArgTarget {
     }
 }
 
+/// An override supplies the build output without running the script.
+pub(super) enum PreviousRun {
+    Overridden,
+    Observed(CargoResult<BuildOutput>),
+}
+
 /// Prepares a job for a build script run.
 #[tracing::instrument(skip_all)]
 pub fn prepare(
     build_runner: &mut BuildRunner<'_, '_>,
     unit: &Unit,
-    locking: UnitLocking,
+    observation: fingerprint::UnitObservation,
 ) -> CargoResult<Job> {
-    let metadata = build_runner.get_run_build_script_metadata(unit);
-    let work = if build_runner
-        .build_script_outputs
-        .lock()
-        .unwrap()
-        .contains_key(metadata)
-    {
-        // An override supplies the output, but we still track its fingerprint.
-        UnitWork::noop()
+    let previous = build_runner.previous_runs.remove(unit).unwrap();
+    let build = if matches!(previous, PreviousRun::Overridden) {
+        Work::noop()
     } else {
+        if let Some(deps) = unit.pkg.manifest().metabuild() {
+            prepare_metabuild(build_runner, build_script_unit(build_runner, unit), deps)?;
+        }
         build_work(build_runner, unit)?
     };
-
-    let prepared =
-        fingerprint::prepare_unit(build_runner, unit, locking, UnitPreparation::BuildScriptRun)?;
-    prepared.into_job(&build_runner.lock_manager, work)
+    let fresh = match previous {
+        PreviousRun::Observed(output) => reuse_work(build_runner, unit, output),
+        PreviousRun::Overridden => Work::noop(),
+    };
+    let prepared = fingerprint::prepare_unit(
+        build_runner,
+        unit,
+        observation,
+        UnitPreparation::BuildScriptRun,
+    )?;
+    match prepared {
+        PreparedUnit::Fresh => Ok(Job::reuse(
+            build_runner,
+            build_runner.bcx.unit_to_index[unit],
+            fresh,
+            None,
+        )),
+        PreparedUnit::Dirty { unit: dirty } => Ok(dirty.into_job(build)),
+    }
 }
 
 /// Emits the output of a build script as a [`machine_message::BuildScript`]
@@ -333,23 +351,23 @@ fn emit_build_output(
     Ok(())
 }
 
-/// Prepares work to reuse the previous output or run the build script.
-fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<UnitWork> {
-    assert!(unit.mode.is_run_custom_build());
-    let bcx = &build_runner.bcx;
-    let dependencies = build_runner.unit_deps(unit);
-    let build_script_unit = dependencies
+fn build_script_unit<'a>(build_runner: &'a BuildRunner<'_, '_>, unit: &Unit) -> &'a Unit {
+    build_runner
+        .unit_deps(unit)
         .iter()
         .find(|d| !d.unit.mode.is_run_custom_build() && d.unit.target.is_custom_build())
         .map(|d| &d.unit)
-        .expect("running a script not depending on an actual script");
+        .expect("running a script not depending on an actual script")
+}
+
+/// Prepares work to run the build script.
+fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Work> {
+    assert!(unit.mode.is_run_custom_build());
+    let bcx = &build_runner.bcx;
+    let dependencies = build_runner.unit_deps(unit);
+    let build_script_unit = build_script_unit(build_runner, unit);
     let script_dir = build_runner.files().build_script_dir(build_script_unit);
-
     let script_out_dir = build_runner.files().out_dir(unit);
-
-    if let Some(deps) = unit.pkg.manifest().metabuild() {
-        prepare_metabuild(build_runner, build_script_unit, deps)?;
-    }
 
     // Building the command to execute
     let bin_name = unit.target.crate_name();
@@ -504,19 +522,10 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
     let run_files = BuildScriptRunFiles::for_unit(build_runner, unit);
     let timestamp_file = build_runner.files().timestamp_file(unit);
     let host_target_root = build_runner.files().host_dest().map(|v| v.to_path_buf());
-    let all = (
-        id,
-        library_name.clone(),
-        pkg_descr.clone(),
-        Arc::clone(&build_script_outputs),
-        run_files.stdout.clone(),
-        script_out_dir.clone(),
-    );
     let build_scripts = build_runner.build_scripts.get(unit).cloned();
     let json_messages = bcx.build_config.emit_json();
     let extra_verbose = bcx.gctx.extra_verbose();
     let capture_rusage = bcx.capture_rusage();
-    let (prev_output, prev_script_out_dir) = prev_build_output(build_runner, unit);
     let metadata_hash = build_runner.get_run_build_script_metadata(unit);
 
     paths::create_dir_all(&script_dir)?;
@@ -526,10 +535,6 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
     let nightly_features_allowed = build_runner.bcx.gctx.nightly_features_allowed;
     let targets: Vec<Target> = unit.pkg.targets().to_vec();
     let msrv = unit.pkg.rust_version().cloned();
-    // Need a separate copy for the fresh closure.
-    let targets_fresh = targets.clone();
-    let msrv_fresh = msrv.clone();
-
     let env_profile_name = unit.profile.name.to_uppercase();
     let built_with_debuginfo = build_runner
         .bcx
@@ -713,23 +718,23 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
         Ok(())
     });
 
-    // Reuse the previous output when the build script is fresh.
-    let fresh = Work::new(move |state| {
-        let (id, library_name, pkg_descr, build_script_outputs, output_file, script_out_dir) = all;
-        let output = match prev_output {
-            Some(output) => output,
-            None => BuildOutput::parse_file(
-                &output_file,
-                library_name,
-                &pkg_descr,
-                &prev_script_out_dir,
-                &script_out_dir,
-                nightly_features_allowed,
-                &targets_fresh,
-                &msrv_fresh,
-            )?,
-        };
+    Ok(dirty)
+}
 
+/// Replay the very output from which we calculated the fingerprint. Preserve
+/// any parse error for replay, since a dirty run can replace invalid output.
+fn reuse_work(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    output: CargoResult<BuildOutput>,
+) -> Work {
+    let id = unit.pkg.package_id();
+    let metadata_hash = build_runner.get_run_build_script_metadata(unit);
+    let json_messages = build_runner.bcx.build_config.emit_json();
+    let script_out_dir = build_runner.files().out_dir(unit);
+    let build_script_outputs = Arc::clone(&build_runner.build_script_outputs);
+    Work::new(move |state| {
+        let output = output?;
         if json_messages {
             emit_build_output(state, &output, script_out_dir.as_path(), id)?;
         }
@@ -739,9 +744,7 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
             .unwrap()
             .insert(id, metadata_hash, output);
         Ok(())
-    });
-
-    Ok(UnitWork { fresh, dirty })
+    })
 }
 
 /// When a build script run fails, store only log messages, and nuke other
@@ -1277,6 +1280,9 @@ pub fn build_map(build_runner: &mut BuildRunner<'_, '_>) -> CargoResult<()> {
     for unit in &build_runner.bcx.roots {
         build(&mut ret, build_runner, unit)?;
     }
+    for unit in ret.keys().filter(|unit| unit.mode.is_run_custom_build()) {
+        read_previous_run(build_runner, unit);
+    }
     build_runner
         .build_scripts
         .extend(ret.into_iter().map(|(k, v)| (k, Arc::new(v))));
@@ -1321,10 +1327,6 @@ pub fn build_map(build_runner: &mut BuildRunner<'_, '_>) -> CargoResult<()> {
             }
         }
 
-        if unit.mode.is_run_custom_build() {
-            parse_previous_explicit_deps(build_runner, unit);
-        }
-
         // We want to invoke the compiler deterministically to be cache-friendly
         // to rustc invocation caching schemes, so be sure to generate the same
         // set of build script dependency orderings via sorting the targets that
@@ -1361,45 +1363,52 @@ pub fn build_map(build_runner: &mut BuildRunner<'_, '_>) -> CargoResult<()> {
             scripts.to_link.push((pkg, metadata));
         }
     }
-
-    /// Load any dependency declarations from a previous build script run.
-    fn parse_previous_explicit_deps(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) {
-        let run_files = BuildScriptRunFiles::for_unit(build_runner, unit);
-        let (prev_output, _) = prev_build_output(build_runner, unit);
-        let deps = BuildDeps::new(&run_files.stdout, prev_output.as_ref());
-        build_runner.build_explicit_deps.insert(unit.clone(), deps);
-    }
 }
 
-/// Returns the previous parsed `BuildOutput`, if any, from a previous
-/// execution.
-///
-/// Also returns the directory containing the output, typically used later in
-/// processing.
-fn prev_build_output(
-    build_runner: &mut BuildRunner<'_, '_>,
-    unit: &Unit,
-) -> (Option<BuildOutput>, PathBuf) {
-    let script_out_dir = build_runner.files().out_dir(unit);
-    let run_files = BuildScriptRunFiles::for_unit(build_runner, unit);
+/// Load previous directives and retain the same parsed output for replay.
+/// An override has no disk inputs. A missing or invalid output supplies no
+/// directives and still carries its original error if replay is requested.
+pub(super) fn read_previous_run(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) {
+    let read = UnitRead::require(build_runner, unit);
+    let stdout = build_runner
+        .files()
+        .build_script_run_dir(unit)
+        .join("stdout");
+    let metadata = build_runner.get_run_build_script_metadata(unit);
+    let overridden = build_runner
+        .build_script_outputs
+        .lock()
+        .unwrap()
+        .contains_key(metadata);
+    let output = (!overridden).then(|| prev_build_output(read));
+    let deps = BuildDeps::new(&stdout, output.as_ref().and_then(|run| run.as_ref().ok()));
+    let previous = output.map_or(PreviousRun::Overridden, PreviousRun::Observed);
+    build_runner.previous_runs.insert(unit.clone(), previous);
+    build_runner.build_explicit_deps.insert(unit.clone(), deps);
+}
 
+fn prev_build_output(read: UnitRead<'_, '_, '_>) -> CargoResult<BuildOutput> {
+    let build_runner = read.runner();
+    let unit = read.unit();
+    let run_files = BuildScriptRunFiles::for_unit(build_runner, unit);
+    let script_out_dir = build_runner.files().out_dir(unit);
+    tracing::debug!(
+        "reading previous build script output at {}",
+        run_files.stdout.display()
+    );
     let prev_script_out_dir = paths::read_bytes(&run_files.root_output)
         .and_then(|bytes| paths::bytes2path(&bytes))
         .unwrap_or_else(|_| script_out_dir.clone());
 
-    (
-        BuildOutput::parse_file(
-            &run_files.stdout,
-            unit.pkg.library().map(|t| t.crate_name()),
-            &unit.pkg.to_string(),
-            &prev_script_out_dir,
-            &script_out_dir,
-            build_runner.bcx.gctx.nightly_features_allowed,
-            unit.pkg.targets(),
-            &unit.pkg.rust_version().cloned(),
-        )
-        .ok(),
-        prev_script_out_dir,
+    BuildOutput::parse_file(
+        &run_files.stdout,
+        unit.pkg.library().map(|t| t.crate_name()),
+        &unit.pkg.to_string(),
+        &prev_script_out_dir,
+        &script_out_dir,
+        build_runner.bcx.gctx.nightly_features_allowed,
+        unit.pkg.targets(),
+        &unit.pkg.rust_version().cloned(),
     )
 }
 

@@ -10,10 +10,10 @@ use tracing::debug;
 
 #[cfg(test)]
 use super::test_support::{TestUnit, TestUnitOutputs};
-use crate::compiler::job_queue::JobState;
+use crate::compiler::inspection::UnitRead;
 use crate::compiler::layout::BuildDirAccess;
 use crate::compiler::shared_storage::SharedStorage;
-use crate::compiler::{BuildRunner, Unit, Work, remove_stale_file};
+use crate::compiler::{BuildRunner, Unit, remove_stale_file};
 use crate::util::errors::CargoResult;
 
 /// What a fresh unit may do when its output directory is missing from
@@ -171,30 +171,19 @@ impl UnitStoragePublisher {
         Ok(UnitStoragePublicationOutcome::Published { hash: output_hash })
     }
 
-    /// Runs `body`, the work of a fresh unit, and then stores the unit's
-    /// output directory and records the reference to it.
-    pub(in crate::compiler) fn repair_after(self, body: Work) -> Work {
-        Work::new(move |state| {
-            body.call(state)?;
-            self.publish()?.register(state);
-            Ok(())
-        })
-    }
-}
-
-impl UnitStoragePublicationOutcome {
-    /// Records a stored output directory for the build manifest.
-    pub(super) fn register(self, state: &JobState<'_, '_>) {
-        match self {
-            Self::Published { hash } => state.add_object_storage_output(hash),
-            Self::DeduplicationFailed => {}
+    /// Produce a candidate for the job's terminal message. The scheduler
+    /// decides which successful publication represents the final directory.
+    pub(in crate::compiler) fn store(self) -> CargoResult<Option<String>> {
+        match self.publish()? {
+            UnitStoragePublicationOutcome::Published { hash } => Ok(Some(hash)),
+            UnitStoragePublicationOutcome::DeduplicationFailed => Ok(None),
         }
     }
 }
 
 /// Whether the output directory of a unit can be stored in shared storage,
 /// by this build or an earlier one.
-fn may_have_storage_output(unit: &Unit) -> bool {
+pub(in crate::compiler) fn may_have_storage_output(unit: &Unit) -> bool {
     // Local units change frequently and leave behind objects unlikely to be reused.
     !unit.is_local()
         // Build scripts can edit files left in OUT_DIR by a previous run.
@@ -202,45 +191,51 @@ fn may_have_storage_output(unit: &Unit) -> bool {
         && !unit.mode.is_run_custom_build()
 }
 
-/// Checks whether the output directory of a fresh unit is in shared storage.
-///
-/// A valid reference to a stored output directory is recorded for the build
-/// manifest. Only the exclusive build directory holder can replace files
-/// and write a new reference after the fresh unit's work has run.
+/// Candidate for a single output directory. An existing object needs
+/// no publisher. An absent reference can only be repaired under exclusion.
+#[derive(Default)]
+pub(in crate::compiler) struct FreshStorage {
+    pub(in crate::compiler) hash: Option<String>,
+    pub(in crate::compiler) repair: Option<UnitStoragePublisher>,
+}
+
 pub(in crate::compiler) fn prepare_fresh_storage(
-    build_runner: &mut BuildRunner<'_, '_>,
+    build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
-) -> CargoResult<Option<UnitStoragePublisher>> {
+) -> CargoResult<FreshStorage> {
     if !may_have_storage_output(unit) {
-        return Ok(None);
+        return Ok(FreshStorage::default());
     }
     let Some(storage) = build_runner.files().shared_storage() else {
-        return Ok(None);
+        return Ok(FreshStorage::default());
     };
-    let reference = UnitOutputReference::new(build_runner.files().output_hash_path(unit));
+    let read = UnitRead::require(build_runner, unit);
+    let reference = UnitOutputReference::new(read.output_hash());
+    debug!(
+        "checking unit output reference {}",
+        reference.path.display()
+    );
 
     // Garbage collection may have removed the object since the last build.
-    // Only register a reference if its object still exists.
     if let Some(hash) = reference.read()?
         && storage.unit_output_exists(&hash)
     {
-        build_runner.object_storage_outputs.insert(hash);
-        return Ok(None);
+        return Ok(FreshStorage {
+            hash: Some(hash),
+            repair: None,
+        });
     }
 
-    // A skipped exclusive request still permits ordinary compilation, but
-    // cannot protect a repair against readers of these fresh outputs.
     let policy = match build_runner.files().layout(unit.kind).build_dir().access() {
         BuildDirAccess::Exclusive { .. } => FreshStoragePolicy::AllowRepair,
         BuildDirAccess::Shared { .. } | BuildDirAccess::Skipped { .. } => {
             FreshStoragePolicy::RegisterOnly
         }
     };
-    Ok(UnitStoragePublisher::for_fresh_miss(
-        policy,
-        reference,
-        || UnitOutputDedup::new(build_runner, unit, storage),
-    ))
+    let repair = UnitStoragePublisher::for_fresh_miss(policy, reference, || {
+        UnitOutputDedup::new(build_runner, unit, storage)
+    });
+    Ok(FreshStorage { hash: None, repair })
 }
 
 #[cfg(test)]

@@ -3,9 +3,6 @@
 use std::path::Path;
 
 use super::write::DirtyUnit;
-use crate::compiler::job_queue::{Job, Work};
-use crate::compiler::locking::LockManager;
-use crate::util::errors::CargoResult;
 
 /// What [`prepare_unit`](super::super::prepare_unit) needs to know about the work of a unit.
 pub(in crate::compiler) enum UnitPreparation<'a> {
@@ -47,33 +44,4 @@ pub(in crate::compiler) enum PreparedUnit {
     Fresh,
     /// The unit must be rebuilt.
     Dirty { unit: DirtyUnit },
-}
-
-impl PreparedUnit {
-    /// Selects the work to run when both alternatives are already prepared.
-    pub(in crate::compiler) fn into_job(
-        self,
-        lock_manager: &LockManager,
-        work: UnitWork,
-    ) -> CargoResult<Job> {
-        match self {
-            Self::Fresh => Ok(Job::new_fresh(work.fresh)),
-            Self::Dirty { unit } => unit.into_job(lock_manager, work.dirty),
-        }
-    }
-}
-
-/// Alternative work for reusing or rebuilding a unit.
-pub(in crate::compiler) struct UnitWork {
-    pub(in crate::compiler) fresh: Work,
-    pub(in crate::compiler) dirty: Work,
-}
-
-impl UnitWork {
-    pub(in crate::compiler) fn noop() -> Self {
-        Self {
-            fresh: Work::noop(),
-            dirty: Work::noop(),
-        }
-    }
 }

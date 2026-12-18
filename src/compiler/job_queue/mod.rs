@@ -6,9 +6,8 @@
 //! which is roughly a rustc invocation, a build script run, or just a no-op.
 //! The job queue primarily handles the following things:
 //!
-//! * Spawns concurrent jobs. Depending on its [`Freshness`], a job could be
-//!     either executed on a spawned thread or ran on the same thread to avoid
-//!     the threading overhead.
+//! * Spawns workers for builds and runs fresh jobs on the scheduler thread
+//!     to avoid the overhead of starting a worker.
 //! * Controls the number of concurrency. It allocates and manages [`jobserver`]
 //!     tokens to each spawned off rustc and build scripts.
 //! * Manages the communication between the main `cargo` process and its
@@ -119,7 +118,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::{self, Scope};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, io};
 
 use anyhow::{Context as _, format_err};
@@ -133,9 +132,11 @@ use tracing::{debug, trace};
 use super::BuildContext;
 use super::BuildRunner;
 use super::CompileMode;
+use super::DirtyReason;
 use super::Unit;
 use super::UnitIndex;
 use super::custom_build::Severity;
+use super::locking::{Admission, RetryReason};
 use super::timings::SectionTiming;
 use super::timings::Timings;
 use crate::compiler::descriptive_pkg_name;
@@ -147,13 +148,15 @@ use crate::resolver::ResolveBehavior;
 use crate::util::CargoResult;
 use crate::util::diagnostic_server::{self, DiagnosticPrinter};
 use crate::util::errors::AlreadyPrintedError;
+use crate::util::flock::UnitAccess;
 use crate::util::interning::InternedString;
 use crate::util::machine_message::{self, Message as _};
-use crate::util::{self, internal};
+use crate::util::{self, internal, style};
 use crate::util::{DependencyQueue, GlobalContext, Progress, ProgressStyle, Queue};
 use crate::workspace::{PackageId, TargetKind};
 
-pub use self::job::Freshness::{self, Dirty, Fresh};
+pub use self::job::Freshness;
+use self::job::ReadyJob;
 pub use self::job::{Job, Work};
 pub use self::job_state::JobState;
 
@@ -165,6 +168,14 @@ pub struct JobQueue<'gctx> {
     queue: DependencyQueue<Unit, Artifact, Job>,
     counts: HashMap<PackageId, usize>,
     timings: Timings<'gctx>,
+}
+
+/// A separate return type prevents `?` from skipping the rest of the drain.
+/// All running workers must report completion before the queue can exit.
+enum DrainOutcome {
+    Complete,
+    Retry { reason: RetryReason },
+    Failed { error: anyhow::Error },
 }
 
 /// This structure is backed by the `DependencyQueue` type and manages the
@@ -211,9 +222,14 @@ struct DrainState<'gctx> {
     pending_fresh: usize,
     /// Local waiters wake only on the owning job's terminal event.
     local: HashMap<JobId, Vec<Pending>>,
+    /// All external waiters share one tick, independent of token traffic.
+    external: Vec<Pending>,
+    next_probe: Option<Instant>,
+    blocked_since: Option<Instant>,
     requests: TokenRequests,
     /// Synchronous replays still have pending messages but use no capacity.
     workers: HashSet<JobId>,
+    warning_handling: WarningHandling,
     print: DiagnosticPrinter<'gctx>,
 
     /// How many jobs we've finished
@@ -307,21 +323,24 @@ pub struct ErrorsDuringDrain {
 
 struct ErrorToHandle {
     error: anyhow::Error,
+    kind: QueueErrorKind,
+}
 
-    /// This field is true for "interesting" errors and false for "mundane"
-    /// errors. If false, we print the above error only if it's the first one
-    /// encountered so far while draining the job queue.
-    ///
-    /// At most places that an error is propagated, we set this to false to
-    /// avoid scenarios where Cargo might end up spewing tons of redundant error
-    /// messages. For example if an i/o stream got closed somewhere, we don't
-    /// care about individually reporting every thread that it broke; just the
-    /// first is enough.
-    ///
-    /// The exception where `print_always` is true is that we do report every
-    /// instance of a rustc invocation that failed with diagnostics. This
-    /// corresponds to errors from `Message::Finish`.
-    print_always: bool,
+impl ErrorToHandle {
+    fn job(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            kind: QueueErrorKind::Job,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueErrorKind {
+    /// Repeated failures such as a closed stream need only one diagnostic.
+    General,
+    /// Report each individual job failure, including setup and admission.
+    Job,
 }
 
 impl<E> From<E> for ErrorToHandle
@@ -331,7 +350,7 @@ where
     fn from(error: E) -> Self {
         ErrorToHandle {
             error: anyhow::Error::from(error),
-            print_always: false,
+            kind: QueueErrorKind::General,
         }
     }
 }
@@ -399,7 +418,11 @@ struct Pending {
     unit: Unit,
     job: Job,
     priority: usize,
+    blocked_by: Option<UnitAccess>,
 }
+
+const PROBE_INTERVAL: Duration = Duration::from_millis(10);
+const CONFLICT_GRACE: Duration = Duration::from_secs(1);
 
 enum Message {
     Run(JobId, String),
@@ -432,13 +455,12 @@ enum Message {
 
     FixDiagnostic(diagnostic_server::Message),
     Token(io::Result<Acquired>),
-    Finish(JobId, Artifact, CargoResult<()>),
+    Finish(JobId, Artifact, CargoResult<Option<String>>),
     FutureIncompatReport(JobId, Vec<FutureBreakageItem>),
     SectionTiming(JobId, SectionTiming),
     /// Peak resident set size (in bytes) of a unit's process, for `--timings`.
     PeakMemory(JobId, u64),
     UnusedExterns(JobId, std::collections::BTreeSet<InternedString>),
-    ObjectStorageOutput(String),
 }
 
 impl<'gctx> JobQueue<'gctx> {
@@ -535,7 +557,10 @@ impl<'gctx> JobQueue<'gctx> {
     /// necessary dependencies, in order. Freshness is propagated as far as
     /// possible along each dependency chain.
     #[tracing::instrument(skip_all)]
-    pub fn execute(mut self, build_runner: &mut BuildRunner<'_, '_>) -> CargoResult<()> {
+    pub(super) fn execute(
+        mut self,
+        build_runner: &mut BuildRunner<'_, '_>,
+    ) -> CargoResult<Option<RetryReason>> {
         self.queue.queue_finished();
 
         let progress =
@@ -568,15 +593,19 @@ impl<'gctx> JobQueue<'gctx> {
             pending_queue: Vec::new(),
             pending_fresh: 0,
             local: HashMap::default(),
+            external: Vec::new(),
+            next_probe: None,
+            blocked_since: None,
             requests: TokenRequests::Active { outstanding: 0 },
             workers: HashSet::default(),
+            warning_handling: build_runner.bcx.gctx.warning_handling()?,
             print: DiagnosticPrinter::new(
                 build_runner.bcx.gctx,
                 &build_runner.bcx.rustc().workspace_wrapper,
             ),
             finished: 0,
             per_package_future_incompat_reports: Vec::new(),
-            object_storage_outputs: build_runner.object_storage_outputs.clone(),
+            object_storage_outputs: std::mem::take(&mut build_runner.object_storage_outputs),
         };
 
         // Create a helper thread for acquiring jobserver tokens
@@ -603,16 +632,20 @@ impl<'gctx> JobQueue<'gctx> {
             .take()
             .map(move |srv| srv.start(move |msg| messages.push(Message::FixDiagnostic(msg))));
 
-        thread::scope(move |scope| {
-            let (result,) = state.drain_the_queue(build_runner, scope, &helper);
-            result
-        })
+        thread::scope(
+            move |scope| match state.drain_the_queue(build_runner, scope, &helper) {
+                DrainOutcome::Complete => Ok(None),
+                DrainOutcome::Retry { reason } => Ok(Some(reason)),
+                DrainOutcome::Failed { error } => Err(error),
+            },
+        )
     }
 }
 
 impl<'gctx> DrainState<'gctx> {
-    fn capacity(&self) -> bool {
+    fn capacity(&self, runner: &BuildRunner<'_, '_>) -> bool {
         self.workers.len() < self.tokens.len() + 1
+            && self.workers.len() < runner.locks.worker_limit()
     }
 
     /// A collision warning can describe distinct unit locks. Serialize a
@@ -642,67 +675,141 @@ impl<'gctx> DrainState<'gctx> {
         })
     }
 
+    /// Admit only as much work as we have capacity for. Deferral consumes
+    /// neither a token nor the pending mutation. Settle a failed setup
+    /// before admitting another job on the same key.
     fn dispatch<'s>(
         &mut self,
         runner: &mut BuildRunner<'_, '_>,
         helper: &HelperThread,
         scope: &'s Scope<'s, '_>,
-    ) -> CargoResult<()> {
+    ) -> Result<Option<RetryReason>, ErrorToHandle> {
         while let Some((unit, job, priority)) = self.queue.dequeue() {
             self.enqueue_ready(Pending {
                 unit,
                 job,
                 priority,
+                blocked_by: None,
             });
         }
+        if self.next_probe.is_some_and(|tick| Instant::now() >= tick) {
+            if self.capacity(runner) {
+                self.next_probe = None;
+                for pending in std::mem::take(&mut self.external) {
+                    self.enqueue_ready(pending);
+                }
+            } else if self.pending_queue.len() == self.pending_fresh {
+                // Make one due writer runnable so we request a token even
+                // if the worker using our implicit slot stays quiet.
+                let pending = self.external.pop().unwrap();
+                self.enqueue_ready(pending);
+                if self.external.is_empty() {
+                    self.next_probe = None;
+                }
+            }
+        }
         while !self.pending_queue.is_empty() {
-            let pending = if self.capacity() {
+            let mut pending = if self.capacity(runner) {
                 self.pending_queue.pop().unwrap()
             } else if self.pending_fresh != 0 {
                 let i = self
                     .pending_queue
                     .iter()
-                    .rposition(|p| p.job.freshness().is_fresh())
+                    .rposition(|p| !p.job.is_dirty())
                     .unwrap();
                 self.pending_queue.remove(i)
             } else {
                 break;
             };
             let unit = &pending.unit;
-            let fresh = pending.job.freshness().is_fresh();
-            self.pending_fresh -= usize::from(fresh);
+            let index = runner.bcx.unit_to_index[unit];
+            let id = JobId(self.next_id);
+            let access = if pending.job.is_dirty() {
+                UnitAccess::Write
+            } else {
+                self.pending_fresh -= 1;
+                UnitAccess::Read
+            };
             if let Some(owner) = self.conflicting_job(runner, unit) {
                 trace!(%owner, "waiting for a job with overlapping outputs");
                 self.local.entry(owner).or_default().push(pending);
                 continue;
             }
-            *self.counts.get_mut(&unit.pkg.package_id()).unwrap() -= 1;
-            // Overlap token acquisition for ready commands with replay.
-            // This turn ends as soon as the cached job finishes.
-            if fresh {
-                self.reserve_tokens(helper, self.worker_demand());
+            let reservation = match runner.locks.admit(index, id, access) {
+                Ok(Admission::Local(owner)) => {
+                    self.local.entry(owner).or_default().push(pending);
+                    continue;
+                }
+                Ok(Admission::External(blocker)) => {
+                    let notice = if pending.blocked_by.is_none() {
+                        let keys = runner.locks.keys().unwrap();
+                        Self::note_blocking(runner.bcx.gctx, unit, keys.path(keys.key(index)))
+                    } else {
+                        Ok(())
+                    };
+                    pending.blocked_by = Some(blocker);
+                    self.external.push(pending);
+                    self.next_probe
+                        .get_or_insert_with(|| Instant::now() + PROBE_INTERVAL);
+                    notice?;
+                    continue;
+                }
+                Ok(Admission::Retry(reason)) => return Ok(Some(reason)),
+                Err(err) => return Err(ErrorToHandle::job(err)),
+                Ok(Admission::Ready(reservation)) => reservation,
+            };
+            self.next_id = self.next_id.checked_add(1).unwrap();
+            self.blocked_since = None;
+            let start = (|| {
+                pending.job.check(runner, index)?;
+                if let Some(log) = &mut runner.fingerprint_log
+                    && pending.job.is_dirty()
+                {
+                    log.command(index);
+                }
+                if reservation.is_some() && unit.mode.is_run_custom_build() {
+                    super::fingerprint::refresh_script(runner, unit)?;
+                }
+                // Overlap token acquisition for ready commands with replay.
+                // This turn ends as soon as the cached job finishes.
+                if !pending.job.is_dirty() {
+                    self.reserve_tokens(
+                        helper,
+                        self.worker_demand().min(runner.locks.worker_limit()),
+                    );
+                }
+                self.note_working_on(
+                    runner.bcx.gctx,
+                    runner.bcx.ws.root(),
+                    unit,
+                    pending.job.dirty_reason(),
+                )?;
+                let job = pending.job.admit(reservation)?;
+                self.run(id, unit, job, runner, scope)
+            })();
+            if let Err(error) = start {
+                self.active.remove(&id);
+                self.workers.remove(&id);
+                let mut result = Err(error);
+                runner
+                    .locks
+                    .settle(index, id, &mut result, &mut self.object_storage_outputs)?;
+                return result.map(|_| None).map_err(ErrorToHandle::job);
             }
-            self.note_working_on(
-                runner.bcx.gctx,
-                runner.bcx.ws.root(),
-                unit,
-                pending.job.freshness(),
-            )?;
-            self.run(unit, pending.job, runner, scope);
             // Replay prints diagnostics inline. Process its warning counts
             // and terminal message before printing the next unit's output.
-            if fresh {
+            if access == UnitAccess::Read {
                 break;
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn enqueue_ready(&mut self, pending: Pending) {
         let index = self
             .pending_queue
             .partition_point(|p| p.priority <= pending.priority);
-        self.pending_fresh += usize::from(pending.job.freshness().is_fresh());
+        self.pending_fresh += usize::from(!pending.job.is_dirty());
         self.pending_queue.insert(index, pending);
     }
 
@@ -711,7 +818,7 @@ impl<'gctx> DrainState<'gctx> {
         build_runner: &mut BuildRunner<'_, '_>,
         event: Message,
     ) -> Result<(), ErrorToHandle> {
-        let warning_handling = build_runner.bcx.gctx.warning_handling()?;
+        let warning_handling = self.warning_handling;
         match event {
             Message::Run(id, cmd) => {
                 build_runner
@@ -773,14 +880,24 @@ impl<'gctx> DrainState<'gctx> {
                     // from the `active` map ...
                     Artifact::All => {
                         trace!("end: {:?}", id);
+                        let unit = self.active.remove(&id).ok_or_else(|| {
+                            internal(format!("unexpected completion for inactive job {id}"))
+                        })?;
                         self.finished += 1;
-                        let unit = self.active.remove(&id).unwrap();
                         self.workers.remove(&id);
                         if let Some(waiters) = self.local.remove(&id) {
                             for pending in waiters {
                                 self.enqueue_ready(pending);
                             }
                         }
+                        self.blocked_since = None;
+                        let index = build_runner.bcx.unit_to_index[&unit];
+                        build_runner.locks.settle(
+                            index,
+                            id,
+                            &mut result,
+                            &mut self.object_storage_outputs,
+                        )?;
                         // An error could add an entry for a `Unit`
                         // with 0 warnings but having fixable
                         // warnings be disallowed
@@ -814,12 +931,20 @@ impl<'gctx> DrainState<'gctx> {
                     // in there as we'll get another `Finish` later on.
                     Artifact::Metadata => {
                         trace!("end (meta): {:?}", id);
-                        self.active[&id].clone()
+                        let unit = self.active.get(&id).ok_or_else(|| {
+                            internal(format!("unexpected metadata for inactive job {id}"))
+                        })?;
+                        if build_runner.rmeta_required(unit) {
+                            build_runner
+                                .locks
+                                .expose(build_runner.bcx.unit_to_index[unit]);
+                        }
+                        unit.clone()
                     }
                 };
                 debug!("end ({:?}): {:?}", unit, result);
                 match result {
-                    Ok(()) => self.finish(id, &unit, artifact, build_runner)?,
+                    Ok(_) => self.finish(id, &unit, artifact, build_runner)?,
                     Err(_) if build_runner.bcx.unit_can_fail_for_docscraping(&unit) => {
                         build_runner
                             .failed_scrape_units
@@ -832,10 +957,7 @@ impl<'gctx> DrainState<'gctx> {
                         let show_warnings = true;
                         self.emit_log_messages(&unit, build_runner, show_warnings)?;
                         self.back_compat_notice(build_runner, &unit)?;
-                        return Err(ErrorToHandle {
-                            error,
-                            print_always: true,
-                        });
+                        return Err(ErrorToHandle::job(error));
                     }
                 }
             }
@@ -865,94 +987,161 @@ impl<'gctx> DrainState<'gctx> {
             Message::PeakMemory(id, bytes) => {
                 self.timings.unit_peak_memory(build_runner, id, bytes);
             }
-            Message::ObjectStorageOutput(hash) => {
-                self.object_storage_outputs.insert(hash);
-            }
         }
 
         Ok(())
     }
 
-    // This will also tick the progress bar as appropriate
-    fn wait_for_events(&mut self) -> Vec<Message> {
-        // Drain all events at once to avoid displaying the progress bar
-        // unnecessarily. If there's no events we actually block waiting for
-        // an event, but we keep a "heartbeat" going to allow `record_cpu`
-        // to run above to calculate CPU usage over time. To do this we
-        // listen for a message with a timeout, and on timeout we run the
-        // previous parts of the loop again.
-        let mut events = self.messages.try_pop_all();
-        if events.is_empty() {
-            loop {
-                self.tick_progress();
-                match self.messages.pop(Duration::from_millis(500)) {
-                    Some(message) => {
-                        events.push(message);
-                        break;
-                    }
-                    None => continue,
-                }
-            }
-        }
-        events
-    }
-
-    /// This is the "main" loop, where Cargo does all work to run the
-    /// compiler.
-    ///
-    /// This returns a tuple of `Result` to prevent the use of `?` on
-    /// `Result` types because it is important for the loop to
-    /// carefully handle errors.
+    /// Drain worker traffic through the last terminal message, even when a
+    /// retry has been requested. The caller still owns every physical guard.
     fn drain_the_queue<'s>(
         mut self,
         build_runner: &mut BuildRunner<'_, '_>,
         scope: &'s Scope<'s, '_>,
-        jobserver_helper: &HelperThread,
-    ) -> (Result<(), anyhow::Error>,) {
+        helper: &HelperThread,
+    ) -> DrainOutcome {
         trace!("queue: {:#?}", self.queue);
-
-        // Iteratively execute the entire dependency graph. Each turn of the
-        // loop starts out by scheduling as much work as possible (up to the
-        // maximum number of parallel jobs we have tokens for). A local queue
-        // is maintained separately from the main dependency queue as one
-        // dequeue may actually dequeue quite a bit of work (e.g., 10 binaries
-        // in one package).
-        //
-        // After a job has finished we update our internal state if it was
-        // successful and otherwise wait for pending work to finish if it failed
-        // and then immediately return (or keep going, if requested by the build
-        // config).
         let mut errors = ErrorsDuringDrain { count: 0 };
-        // CAUTION! Do not use `?` or break out of the loop early. Every error
-        // must be handled in such a way that the loop is still allowed to
-        // drain event messages.
+        let mut retry = None;
+        let mut events = Vec::new();
+        let mut progress_started = false;
+        let mut reported_limit = false;
+        // Even on error or retry, drain the running jobs before returning.
+        // Their terminal events settle the unit locks held by the scheduler.
         loop {
-            let running = errors.count == 0 || build_runner.bcx.build_config.keep_going;
+            events.extend(self.messages.try_pop_all());
+            for event in events.drain(..) {
+                if let Err(err) = self.handle_event(build_runner, event) {
+                    self.handle_error(&mut build_runner.bcx.gctx.shell(), &mut errors, err);
+                }
+            }
+
+            let running =
+                retry.is_none() && (errors.count == 0 || build_runner.bcx.build_config.keep_going);
             if running {
-                if let Err(e) = self.dispatch(build_runner, jobserver_helper, scope) {
-                    self.handle_error(&mut build_runner.bcx.gctx.shell(), &mut errors, e);
-                    continue;
+                match self.dispatch(build_runner, helper, scope) {
+                    Ok(reason) => retry = reason,
+                    Err(error) => {
+                        self.handle_error(&mut build_runner.bcx.gctx.shell(), &mut errors, error);
+                        // A failed admission may leave independent work ready
+                        // even if no worker is available to send a message.
+                        continue;
+                    }
                 }
             }
+            if self.active.len() > self.workers.len() {
+                // Synchronous replay has already queued its terminal event.
+                continue;
+            }
+            // A short wait or a stream of events can turn the queue over
+            // much faster than the terminal needs to be updated.
+            self.timings.record_cpu();
+            if !self.active.is_empty()
+                && self.progress.is_enabled()
+                && (!progress_started || self.progress.update_allowed())
+            {
+                self.tick_progress();
+                progress_started = true;
+            }
+            let admitting = running && retry.is_none();
             if self.active.is_empty() {
-                break;
-            }
-            if self.active.len() == self.workers.len() {
-                let workers = self.workers.len();
-                let demand = if running {
-                    self.worker_demand()
-                } else {
-                    workers
-                };
-                self.reserve_tokens(jobserver_helper, demand);
-            }
-            for event in self.wait_for_events() {
-                if let Err(event_err) = self.handle_event(build_runner, event) {
-                    self.handle_error(&mut build_runner.bcx.gctx.shell(), &mut errors, event_err);
+                if !admitting || self.external.is_empty() {
+                    break;
                 }
+                // Only current blockers can form a cycle. A reader that
+                // gave way to a slow writer no longer counts against it.
+                if build_runner.locks.holds_writer()
+                    || self
+                        .external
+                        .iter()
+                        .any(|p| p.blocked_by == Some(UnitAccess::Read))
+                {
+                    let now = Instant::now();
+                    if now.duration_since(*self.blocked_since.get_or_insert(now)) >= CONFLICT_GRACE
+                    {
+                        let keys = build_runner.locks.keys().unwrap();
+                        let index = build_runner.bcx.unit_to_index[&self.external[0].unit];
+                        retry = Some(RetryReason::Conflict(keys.path(keys.key(index)).to_owned()));
+                        break;
+                    }
+                } else {
+                    self.blocked_since = None;
+                }
+            }
+
+            let workers = self.workers.len();
+            let demand = if admitting {
+                let ready = self.worker_demand();
+                let limit = build_runner.locks.worker_limit();
+                if !reported_limit && limit < ready && limit < build_runner.bcx.jobs() as usize {
+                    reported_limit = true;
+                    let gctx = build_runner.bcx.gctx;
+                    let result = gctx.shell().verbose(|shell| {
+                        shell.status(
+                            "Limiting",
+                            format!("parallel jobs to {limit} due to the file descriptor limit"),
+                        )
+                    });
+                    if let Err(error) = result {
+                        self.handle_error(&mut gctx.shell(), &mut errors, error);
+                        continue;
+                    }
+                }
+                ready.min(limit)
+            } else {
+                workers
+            };
+            self.reserve_tokens(helper, demand);
+            let heartbeat = Duration::from_millis(500);
+            let timeout =
+                if admitting && (self.capacity(build_runner) || self.pending_queue.is_empty()) {
+                    self.next_probe.map_or(heartbeat, |tick| {
+                        tick.saturating_duration_since(Instant::now())
+                            .min(heartbeat)
+                    })
+                } else {
+                    heartbeat
+                };
+            if let Some(event) = self.messages.pop(timeout) {
+                events.push(event);
             }
         }
         self.progress.clear();
+        if let Some(reason) = retry {
+            // Account for any denied warnings before the retry. A peer can
+            // replace the cached diagnostics, so replay may miss them.
+            if errors.count == 0
+                && self.warning_handling == WarningHandling::Deny
+                && build_runner.compilation.lint_warning_count > 0
+            {
+                self.handle_error(
+                    &mut build_runner.bcx.gctx.shell(),
+                    &mut errors,
+                    format_err!("warnings are denied by `build.warnings` configuration"),
+                );
+            }
+            if errors.count == 0 {
+                return DrainOutcome::Retry { reason };
+            }
+            let _ = build_runner
+                .bcx
+                .gctx
+                .shell()
+                .warn(format!("unfinished work due to {reason}"));
+        }
+        if errors.count == 0
+            && (!self.queue.is_empty()
+                || !self.pending_queue.is_empty()
+                || !self.local.is_empty()
+                || !self.external.is_empty())
+        {
+            debug!("queue: {:#?}", self.queue);
+            self.handle_error(
+                &mut build_runner.bcx.gctx.shell(),
+                &mut errors,
+                internal("finished with jobs still left in the queue"),
+            );
+        }
 
         let mut global_stats = GlobalDiagnosticStats::new();
         drop(unused_dependencies::lint_build_results(
@@ -961,6 +1150,10 @@ impl<'gctx> DrainState<'gctx> {
         ));
         errors.count += global_stats.error_count();
         build_runner.compilation.lint_warning_count += global_stats.lint_warning_count();
+
+        // Finalization runs outside the jobs. Report its failure in the
+        // build result and return the original error to the caller.
+        let failure = errors.to_error().or_else(|| build_runner.finalize().err());
 
         let profile_name = build_runner.bcx.build_config.requested_profile;
         // NOTE: this may be a bit inaccurate, since this may not display the
@@ -984,15 +1177,19 @@ impl<'gctx> DrainState<'gctx> {
             TomlDebugInfo::None => "",
         };
 
+        if let Some(log) = &mut build_runner.fingerprint_log {
+            log.finish();
+        }
         let time_elapsed = util::elapsed(build_runner.bcx.gctx.invocation_instant().elapsed());
         if let Err(e) = self
             .timings
-            .finished(build_runner, &errors.to_error())
+            .finished(build_runner, &failure)
             .context("failed to render timing report")
         {
             self.handle_error(&mut build_runner.bcx.gctx.shell(), &mut errors, e);
         }
-        if errors.count == 0
+        let success = failure.is_none() && errors.count == 0;
+        if success
             && self.queue.is_empty()
             && self.pending_queue.is_empty()
             && let Some(storage) = build_runner.files().shared_storage()
@@ -1003,20 +1200,15 @@ impl<'gctx> DrainState<'gctx> {
         }
         if build_runner.bcx.build_config.emit_json() {
             let mut shell = build_runner.bcx.gctx.shell();
-            let msg = machine_message::BuildFinished {
-                success: errors.count == 0,
-            }
-            .to_json_string();
+            let msg = machine_message::BuildFinished { success }.to_json_string();
             if let Err(e) = writeln!(shell.out(), "{}", msg) {
                 self.handle_error(&mut shell, &mut errors, e);
             }
         }
 
-        if let Some(error) = errors.to_error() {
-            // Any errors up to this point have already been printed via the
-            // `display_error` inside `handle_error`.
-            (Err(anyhow::Error::new(AlreadyPrintedError::new(error))),)
-        } else if self.queue.is_empty() && self.pending_queue.is_empty() {
+        if let Some(error) = failure.or_else(|| errors.to_error()) {
+            DrainOutcome::Failed { error }
+        } else {
             let profile_link = build_runner.bcx.gctx.shell().err_hyperlink(
                 "https://doc.rust-lang.org/cargo/reference/profiles.html#default-profiles",
             );
@@ -1030,10 +1222,7 @@ impl<'gctx> DrainState<'gctx> {
                 &self.per_package_future_incompat_reports,
             );
 
-            (Ok(()),)
-        } else {
-            debug!("queue: {:#?}", self.queue);
-            (Err(internal("finished with jobs still left in the queue")),)
+            DrainOutcome::Complete
         }
     }
 
@@ -1044,7 +1233,7 @@ impl<'gctx> DrainState<'gctx> {
         new_err: impl Into<ErrorToHandle>,
     ) {
         let new_err = new_err.into();
-        if new_err.print_always || err_state.count == 0 {
+        if new_err.kind != QueueErrorKind::General || err_state.count == 0 {
             crate::display_error(&new_err.error, shell);
             if err_state.count == 0 && !self.active.is_empty() {
                 self.progress.indicate_error();
@@ -1056,15 +1245,7 @@ impl<'gctx> DrainState<'gctx> {
         }
     }
 
-    // This also records CPU usage and marks concurrency; we roughly want to do
-    // this as often as we spin on the events receiver (at least every 500ms or
-    // so).
     fn tick_progress(&mut self) {
-        // Record some timing information if `--timings` is enabled, and
-        // this'll end up being a noop if we're not recording this
-        // information.
-        self.timings.record_cpu();
-
         let active_names = self
             .active
             .values()
@@ -1112,47 +1293,31 @@ impl<'gctx> DrainState<'gctx> {
     /// jobs will spawn a thread in the background and return immediately.
     fn run<'s>(
         &mut self,
+        id: JobId,
         unit: &Unit,
-        job: Job,
+        job: ReadyJob,
         build_runner: &BuildRunner<'_, '_>,
         scope: &'s Scope<'s, '_>,
-    ) {
-        let id = JobId(self.next_id);
-        self.next_id = self.next_id.checked_add(1).unwrap();
-
+    ) -> CargoResult<()> {
         debug!("start {}: {:?}", id, unit);
-
         assert!(self.active.insert(id, unit.clone()).is_none());
-
         let messages = self.messages.clone();
-        let is_fresh = job.freshness().is_fresh();
+        let build = matches!(job, ReadyJob::Build { .. });
         let rmeta_required = build_runner.rmeta_required(unit);
-        let lock_manager = build_runner.lock_manager.clone();
-        let warning_handling = build_runner.bcx.gctx.warning_handling().unwrap_or_default();
-
+        let warning_handling = self.warning_handling;
         let doit = move |diag_dedupe| {
-            let state = JobState::new(
-                id,
-                messages,
-                diag_dedupe,
-                rmeta_required,
-                lock_manager,
-                warning_handling,
-            );
+            let state = JobState::new(id, messages, diag_dedupe, rmeta_required, warning_handling);
             state.run_to_finish(job);
         };
-
-        match is_fresh {
-            true => {
-                // Running a fresh job on the same thread is often much faster than spawning a new
-                // thread to run the job.
-                doit(Some(&self.diag_dedupe));
-            }
-            false => {
-                self.workers.insert(id);
-                scope.spawn(move || doit(None));
-            }
+        if build {
+            self.workers.insert(id);
+            thread::Builder::new()
+                .spawn_scoped(scope, move || doit(None))
+                .context("failed to spawn build worker")?;
+        } else {
+            doit(Some(&self.diag_dedupe));
         }
+        Ok(())
     }
 
     fn emit_log_messages(
@@ -1335,6 +1500,18 @@ impl<'gctx> DrainState<'gctx> {
         Ok(())
     }
 
+    fn note_blocking(gctx: &GlobalContext, unit: &Unit, path: &Path) -> CargoResult<()> {
+        let name = unit.pkg.name();
+        let msg = if gctx.extra_verbose() {
+            format!("waiting for unit lock on {name} ({})", path.display())
+        } else {
+            format!("waiting for unit lock on {name}")
+        };
+        gctx.shell()
+            .status_with_color("Blocking", &msg, &style::NOTE)?;
+        Ok(())
+    }
+
     // This isn't super trivial because we don't want to print loads and
     // loads of information to the console, but we also want to produce a
     // faithful representation of what's happening. This is somewhat nuanced
@@ -1349,8 +1526,11 @@ impl<'gctx> DrainState<'gctx> {
         gctx: &GlobalContext,
         ws_root: &Path,
         unit: &Unit,
-        fresh: &Freshness,
+        dirty_reason: Option<&DirtyReason>,
     ) -> CargoResult<()> {
+        // A package is fresh only if every target reached this point.
+        // Leave failed admissions outstanding when continuing other jobs.
+        *self.counts.get_mut(&unit.pkg.package_id()).unwrap() -= 1;
         if (self.compiled.contains(&unit.pkg.package_id())
             && !unit.mode.is_doc()
             && !unit.mode.is_doc_scrape())
@@ -1360,10 +1540,10 @@ impl<'gctx> DrainState<'gctx> {
             return Ok(());
         }
 
-        match fresh {
+        match dirty_reason {
             // Any dirty stage which runs at least one command gets printed as
             // being a compiled package.
-            Dirty(dirty_reason) => {
+            Some(dirty_reason) => {
                 if !dirty_reason.is_fresh_build() {
                     gctx.shell().verbose(|shell| {
                         dirty_reason.present_to(shell, unit, ws_root, &self.index_to_unit)
@@ -1387,7 +1567,7 @@ impl<'gctx> DrainState<'gctx> {
                     }
                 }
             }
-            Fresh => {
+            None => {
                 // If doc test are last, only print "Fresh" if nothing has been printed.
                 if self.counts[&unit.pkg.package_id()] == 0
                     && !(unit.mode.is_doc_test() && self.compiled.contains(&unit.pkg.package_id()))
@@ -1444,11 +1624,13 @@ feature resolver. Try updating to diesel 1.4.8 to fix this error.
 
 impl ErrorsDuringDrain {
     fn to_error(&self) -> Option<anyhow::Error> {
-        match self.count {
-            0 => None,
-            1 => Some(format_err!("1 job failed")),
-            n => Some(format_err!("{} jobs failed", n)),
-        }
+        let error = match self.count {
+            0 => return None,
+            1 => format_err!("1 job failed"),
+            n => format_err!("{} jobs failed", n),
+        };
+        // The queue already displayed the individual diagnostics.
+        Some(AlreadyPrintedError::new(error).into())
     }
 }
 
@@ -1458,7 +1640,6 @@ mod tests {
 
     use super::*;
     use crate::compiler::fingerprint::{TestUnit, TestUnitOutputs};
-    use crate::compiler::locking::{LockKey, LockManager, UnitLocking};
     use crate::compiler::shared_storage::SharedStorage;
 
     #[track_caller]
@@ -1484,38 +1665,7 @@ mod tests {
             Ok(())
         });
         let outputs = TestUnitOutputs::Stored(Arc::clone(storage));
-        run(unit
-            .dirty_job(UnitLocking::Directory, outputs, body)
-            .unwrap())
-    }
-
-    #[test]
-    fn failed_unit_lock_preserves_published_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let unit = TestUnit::new(dir.path());
-        unit.seed_previous_build();
-        // The manager has no entry for this key, so trying to take the
-        // exclusive lock fails before the job can touch any files.
-        let key = LockKey::for_test(dir.path().join(".lock"));
-        let error = format!("lock was not found in lock manager: {key}");
-        let outputs = TestUnitOutputs::Stored(Arc::new(SharedStorage::for_test(dir.path())));
-        let body = Work::new(|_| panic!("ran without a lock"));
-        let job = unit
-            .dirty_job(UnitLocking::PerUnit { key }, outputs, body)
-            .unwrap();
-        assert_failed_without_storage_output(&run(job), &error);
-        assert_eq!(
-            fs::read_to_string(unit.hash_path).unwrap(),
-            "0123456789abcdef"
-        );
-        assert_eq!(
-            fs::read_to_string(unit.message_cache_path).unwrap(),
-            "old diagnostics"
-        );
-        assert_eq!(
-            fs::read_to_string(unit.output_hash_path).unwrap(),
-            "old reference"
-        );
+        run(unit.dirty_job(outputs, body).unwrap())
     }
 
     /// Runs `job` to completion and returns the messages it sent, in order.
@@ -1526,11 +1676,89 @@ mod tests {
             Arc::clone(&messages),
             None,
             false,
-            Arc::new(LockManager::new()),
             WarningHandling::Warn,
         );
-        state.run_to_finish(job);
+        state.run_to_finish(job.admit(None).unwrap());
         messages.try_pop_all()
+    }
+
+    #[test]
+    fn metadata_then_panic_sends_one_terminal_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = TestUnit::new(dir.path());
+        let id = JobId(1);
+        let body = Work::new(|state| {
+            state.rmeta_produced();
+            state.rmeta_produced();
+            panic!("worker failure after metadata");
+        });
+        let job = unit.dirty_job(TestUnitOutputs::Diagnostics, body).unwrap();
+        let messages = Arc::new(Queue::new(1));
+        let state = JobState::new(id, messages.clone(), None, true, WarningHandling::Warn);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            state.run_to_finish(job.admit(None).unwrap());
+        }));
+        assert!(result.is_err());
+        assert!(matches!(
+            &messages.try_pop_all()[..],
+            [
+                Message::Finish(JobId(1), Artifact::Metadata, Ok(None)),
+                Message::Finish(JobId(1), Artifact::All, Err(_)),
+            ]
+        ));
+    }
+
+    #[test]
+    fn shared_reference_tracks_successful_publications() {
+        use crate::compiler::locking::UnitLocks;
+
+        for order in [[0, 1], [1, 0]] {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = Arc::new(SharedStorage::for_test(dir.path()));
+            let mut units = [TestUnit::new(dir.path()), TestUnit::new(dir.path())];
+            units[1].hash_path = dir.path().join("bin-foo");
+            let mut locks = UnitLocks::default();
+            locks.share_outputs(&[UnitIndex(0), UnitIndex(1)], None, None);
+            let mut manifest = BTreeSet::new();
+            let mut hashes = Vec::new();
+            for (sequence, index) in order.into_iter().enumerate() {
+                let unit = &units[index];
+                let id = JobId(sequence as u32);
+                let index = UnitIndex(index as u64);
+                let Admission::Ready(None) = locks.admit(index, id, UnitAccess::Write).unwrap()
+                else {
+                    panic!("expected directory authority");
+                };
+                let reference = unit.output_hash_path.clone();
+                let out = unit.out_dir.join("artifact");
+                let body = Work::new(move |_| {
+                    assert!(!reference.try_exists()?);
+                    if out.try_exists()? {
+                        fs::remove_file(&out)?;
+                    }
+                    SharedStorage::write_test_output(out, index.to_string());
+                    Ok(())
+                });
+                let job = unit
+                    .dirty_job(TestUnitOutputs::Stored(storage.clone()), body)
+                    .unwrap();
+                let messages = Arc::new(Queue::new(100));
+                let state = JobState::new(id, messages.clone(), None, false, WarningHandling::Warn);
+                state.run_to_finish(job.admit(None).unwrap());
+                let mut messages = messages.try_pop_all();
+                let [Message::Finish(actual, Artifact::All, result)] = &mut messages[..] else {
+                    panic!("expected a single terminal message");
+                };
+                assert_eq!(*actual, id);
+                let hash = result.as_ref().unwrap().as_ref().unwrap().clone();
+                assert_eq!(fs::read_to_string(&unit.output_hash_path).unwrap(), hash);
+                assert!(manifest.is_empty());
+                locks.settle(index, id, result, &mut manifest).unwrap();
+                hashes.push(hash);
+            }
+            assert_ne!(hashes[0], hashes[1]);
+            assert_eq!(manifest, BTreeSet::from([hashes[1].clone()]));
+        }
     }
 
     #[test]
@@ -1568,11 +1796,10 @@ mod tests {
         let messages = build(&unit, &storage, || {});
         let hash = fs::read_to_string(&unit.output_hash_path).unwrap();
         match &messages[..] {
-            [
-                Message::ObjectStorageOutput(reported),
-                Message::Finish(_, Artifact::All, Ok(())),
-            ] => assert_eq!(reported, &hash),
-            _ => panic!("expected a storage output followed by a successful finish"),
+            [Message::Finish(_, Artifact::All, Ok(Some(reported)))] => {
+                assert_eq!(reported.to_string(), hash)
+            }
+            _ => panic!("expected a successful finish carrying the stored output"),
         }
         assert_eq!(fs::read_to_string(&unit.hash_path).unwrap().len(), 16);
     }

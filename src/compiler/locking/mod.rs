@@ -1,0 +1,450 @@
+//! Scheduler-owned protection for a single compilation attempt.
+//!
+//! Several graph nodes can share a physical lock. Keep a single descriptor
+//! for each such group, including on platforms with process-scoped locks.
+//! Workers never open, convert or release these locks.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{bail, ensure};
+use cargo_util::collections::{HashMap, HashSet};
+
+use super::UnitIndex;
+use super::fingerprint::UnitStoragePublisher;
+use super::inspection::{LockKey, UnitKeys};
+use super::job_queue::JobId;
+use crate::CargoResult;
+use crate::util::flock::{UnitAccess, UnitGuard, UnitProbe, probe_unit};
+
+mod budget;
+#[cfg(test)]
+mod tests;
+pub(super) use self::budget::GuardBudget;
+use self::budget::{DESCRIPTORS_PER_WORKER, worker_capacity, worker_slots};
+
+#[derive(Debug)]
+pub(crate) enum RetryReason {
+    Conflict(PathBuf),
+    DescriptorPressure,
+    SkippedInput,
+}
+
+impl fmt::Display for RetryReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Conflict(path) => write!(f, "contention on unit lock `{}`", path.display()),
+            Self::DescriptorPressure => f.write_str("insufficient file descriptors for unit locks"),
+            Self::SkippedInput => {
+                f.write_str("a skipped input that needs protection with `--compile-time-deps`")
+            }
+        }
+    }
+}
+
+pub(crate) struct Recovery {
+    pub(crate) reason: RetryReason,
+    pub(super) unresolved: HashSet<UnitIndex>,
+}
+
+/// A plan identifies a job, but conveys no permission to write. The allocation
+/// remains live while any job can still refer to this attempt.
+pub(super) struct Identity {
+    attempt: Arc<()>,
+    unit: UnitIndex,
+    key: LockKey,
+}
+
+pub(super) struct WriteReservation(Identity);
+
+impl WriteReservation {
+    pub(super) fn check(self, expected: Identity) -> CargoResult<()> {
+        ensure!(
+            Arc::ptr_eq(&self.0.attempt, &expected.attempt)
+                && self.0.unit == expected.unit
+                && self.0.key == expected.key,
+            "unit write reservation does not match the pending job"
+        );
+        Ok(())
+    }
+}
+
+pub(super) enum Admission {
+    Ready(Option<WriteReservation>),
+    Local(JobId),
+    External(UnitAccess),
+    Retry(RetryReason),
+}
+
+enum Protection {
+    Held { guard: UnitGuard },
+    Idle,
+    Unsupported,
+}
+
+impl Protection {
+    fn access(&self) -> Option<UnitAccess> {
+        match self {
+            Self::Held { guard } => Some(guard.access()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Owner {
+    id: JobId,
+    unit: UnitIndex,
+}
+
+struct Group {
+    protection: Protection,
+    owner: Option<Owner>,
+    exposed: bool,
+}
+
+/// Several jobs may replace the same local output reference even under
+/// directory exclusion. Only the last replacement contributes to the set.
+struct SharedOutput {
+    owner: Option<JobId>,
+    remaining: usize,
+    candidate: Option<String>,
+    repair: Option<UnitStoragePublisher>,
+}
+
+#[derive(Default)]
+struct Outputs {
+    aliases: HashMap<UnitIndex, usize>,
+    groups: Vec<SharedOutput>,
+}
+
+impl Outputs {
+    fn get_mut(&mut self, unit: UnitIndex) -> Option<&mut SharedOutput> {
+        self.aliases
+            .get(&unit)
+            .map(|&index| &mut self.groups[index])
+    }
+
+    fn settle(
+        &mut self,
+        unit: UnitIndex,
+        id: JobId,
+        result: &mut CargoResult<Option<String>>,
+    ) -> CargoResult<Option<String>> {
+        let Some(output) = self.get_mut(unit) else {
+            return Ok(result.as_mut().ok().and_then(Option::take));
+        };
+        ensure!(output.owner == Some(id), "unexpected job for shared output");
+        output.owner = None;
+        output.remaining -= 1;
+        match result {
+            Err(_) => {
+                output.repair = None;
+                output.candidate = None;
+            }
+            Ok(hash @ Some(_)) => output.candidate = hash.take(),
+            Ok(None) => {}
+        }
+        if output.remaining == 0 {
+            if let Some(repair) = output.repair.take() {
+                output.candidate = repair.store()?;
+            }
+            return Ok(output.candidate.take());
+        }
+        Ok(None)
+    }
+}
+
+/// There is at most one command per unit in an attempt. Even a pipelined
+/// consumer can only start after its producer has started. Thus their two
+/// successful terminal events suffice to discharge an edge in either order.
+#[derive(Default)]
+struct Inputs {
+    consumers: HashMap<UnitIndex, Vec<UnitIndex>>,
+    provisional: HashSet<UnitIndex>,
+    committed: HashSet<UnitIndex>,
+}
+
+impl Inputs {
+    fn unresolved(&self) -> HashSet<UnitIndex> {
+        let mut unresolved = HashSet::default();
+        for producer in &self.provisional {
+            if let Some(consumers) = self.consumers.get(producer) {
+                for consumer in consumers {
+                    if !self.committed.contains(producer) || !self.committed.contains(consumer) {
+                        unresolved.insert(*consumer);
+                    }
+                }
+            }
+        }
+        unresolved
+    }
+}
+
+#[derive(Default)]
+pub(super) struct UnitLocks {
+    attempt: Option<Arc<()>>,
+    keys: Option<UnitKeys>,
+    groups: Vec<Group>,
+    outputs: Outputs,
+    inputs: Inputs,
+    unresolved: HashSet<UnitIndex>,
+    worker_limit: Option<usize>,
+    retained_writers: usize,
+}
+
+impl UnitLocks {
+    pub(super) fn add_input(&mut self, consumer: UnitIndex, producer: UnitIndex) {
+        self.inputs
+            .consumers
+            .entry(producer)
+            .or_default()
+            .push(consumer);
+    }
+
+    pub(super) fn admit(
+        &mut self,
+        unit: UnitIndex,
+        id: JobId,
+        access: UnitAccess,
+    ) -> CargoResult<Admission> {
+        let output = self.outputs.get_mut(unit);
+        if let Some(owner) = output.as_ref().and_then(|o| o.owner) {
+            return Ok(Admission::Local(owner));
+        }
+        let mut reservation = None;
+        if let Some(keys) = &self.keys {
+            let key = keys.key(unit);
+            let group = &mut self.groups[key.0];
+            if let Some(owner) = group.owner {
+                return Ok(Admission::Local(owner.id));
+            }
+            if access == UnitAccess::Write {
+                match group.protection {
+                    Protection::Idle => match probe_unit(keys.path(key), access)? {
+                        UnitProbe::Acquired { guard } => {
+                            group.protection = Protection::Held { guard };
+                            self.retained_writers += 1;
+                        }
+                        UnitProbe::Skipped => bail!(
+                            "locking became unsupported for `{}`",
+                            keys.path(key).display()
+                        ),
+                        UnitProbe::Busy { blocker } => return Ok(Admission::External(blocker)),
+                        UnitProbe::Exhausted => {
+                            return Ok(Admission::Retry(RetryReason::DescriptorPressure));
+                        }
+                    },
+                    Protection::Held { ref guard } if guard.access() == UnitAccess::Read => {
+                        bail!("cannot upgrade a live shared unit lock")
+                    }
+                    Protection::Held { .. } | Protection::Unsupported => {}
+                }
+                reservation = Some(WriteReservation(Identity {
+                    attempt: self.attempt.as_ref().unwrap().clone(),
+                    unit,
+                    key,
+                }));
+            }
+            // A doctest has no outputs. Actual reuse checks the matching
+            // validated unit and its live read protection before dispatch.
+            group.owner = Some(Owner { id, unit });
+        }
+        if let Some(output) = output {
+            output.owner = Some(id);
+            if access == UnitAccess::Write {
+                output.candidate = None;
+                output.repair = None;
+            }
+        }
+        Ok(Admission::Ready(reservation))
+    }
+
+    /// A skipped input has no job to reacquire a released guard.
+    /// Unsupported keys had no guard to lose.
+    pub(super) fn can_keep_skipped_input(&self, unit: UnitIndex, provisional: &[bool]) -> bool {
+        self.keys
+            .as_ref()
+            .is_none_or(|keys| !provisional[keys.key(unit).0] || !self.holds_guard(unit))
+    }
+
+    pub(super) fn consumers(&self, producer: UnitIndex) -> &[UnitIndex] {
+        self.inputs
+            .consumers
+            .get(&producer)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn expose(&mut self, unit: UnitIndex) {
+        if let Some(keys) = &self.keys {
+            self.groups[keys.key(unit).0].exposed = true;
+        }
+    }
+
+    pub(super) fn holds_guard(&self, unit: UnitIndex) -> bool {
+        self.keys.as_ref().is_some_and(|keys| {
+            matches!(
+                self.groups[keys.key(unit).0].protection,
+                Protection::Held { .. }
+            )
+        })
+    }
+
+    pub(super) fn holds_writer(&self) -> bool {
+        self.retained_writers != 0
+    }
+
+    pub(super) fn identity(&self, unit: UnitIndex) -> Option<Identity> {
+        self.keys.as_ref().map(|keys| Identity {
+            attempt: self.attempt.as_ref().unwrap().clone(),
+            unit,
+            key: keys.key(unit),
+        })
+    }
+
+    pub(super) fn inspect(
+        &mut self,
+        keys: UnitKeys,
+        mut budget: GuardBudget,
+    ) -> CargoResult<Option<RetryReason>> {
+        if budget
+            .slots()
+            .is_some_and(|slots| slots < DESCRIPTORS_PER_WORKER)
+        {
+            return Ok(Some(RetryReason::DescriptorPressure));
+        }
+        self.groups.reserve(keys.len());
+        for index in 0..keys.len() {
+            let key = LockKey(index);
+            let probe = probe_unit(keys.path(key), UnitAccess::Read)?;
+            if !budget.account(&probe) {
+                return Ok(Some(RetryReason::DescriptorPressure));
+            }
+            let protection = match probe {
+                UnitProbe::Acquired { guard } => Protection::Held { guard },
+                UnitProbe::Busy { .. } => {
+                    return Ok(Some(RetryReason::Conflict(keys.path(key).to_owned())));
+                }
+                UnitProbe::Exhausted => return Ok(Some(RetryReason::DescriptorPressure)),
+                UnitProbe::Skipped => Protection::Unsupported,
+            };
+            self.groups.push(Group {
+                protection,
+                owner: None,
+                exposed: false,
+            });
+        }
+        self.worker_limit = budget.slots().map(worker_capacity);
+        self.attempt = Some(Arc::new(()));
+        self.keys = Some(keys);
+        Ok(None)
+    }
+
+    pub(super) fn is_readable(&self, unit: UnitIndex) -> bool {
+        self.keys.as_ref().is_none_or(|keys| {
+            let group = &self.groups[keys.key(unit).0];
+            !matches!(group.protection, Protection::Idle)
+                && group.owner.is_none_or(|owner| owner.unit == unit)
+        })
+    }
+
+    pub(super) fn keys(&self) -> Option<&UnitKeys> {
+        self.keys.as_ref()
+    }
+
+    pub(super) fn matches(&self, unit: UnitIndex, identity: Option<&Identity>) -> bool {
+        match (&self.keys, identity) {
+            (None, None) => true,
+            (Some(keys), Some(identity)) => {
+                Arc::ptr_eq(self.attempt.as_ref().unwrap(), &identity.attempt)
+                    && unit == identity.unit
+                    && keys.key(unit) == identity.key
+                    && self.is_readable(unit)
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn must_rebuild(&self, unit: UnitIndex) -> bool {
+        self.unresolved.contains(&unit)
+    }
+
+    pub(super) fn recover(&mut self, recovery: Recovery, layouts: usize) {
+        // Directory exclusion removes the unit guards, but concurrent
+        // commands still need descriptors. Measure again under the new locks.
+        self.worker_limit = worker_slots(0, layouts).map(worker_capacity);
+        self.unresolved = recovery.unresolved;
+    }
+
+    pub(super) fn recovery(&self, reason: RetryReason) -> Recovery {
+        Recovery {
+            reason,
+            unresolved: self.inputs.unresolved(),
+        }
+    }
+
+    pub(super) fn release(&mut self, key: LockKey) {
+        let group = &mut self.groups[key.0];
+        if group.protection.access() == Some(UnitAccess::Read) {
+            group.protection = Protection::Idle;
+        }
+        // A peer may replace these inputs even if we never admit a writer.
+        self.inputs
+            .provisional
+            .extend(self.keys.as_ref().unwrap().members(key));
+    }
+
+    pub(super) fn settle(
+        &mut self,
+        unit: UnitIndex,
+        id: JobId,
+        result: &mut CargoResult<Option<String>>,
+        manifest: &mut BTreeSet<String>,
+    ) -> CargoResult<()> {
+        if let Some(keys) = &self.keys {
+            let group = &mut self.groups[keys.key(unit).0];
+            ensure!(
+                group.owner == Some(Owner { id, unit }),
+                "unexpected job for unit lock"
+            );
+            group.owner = None;
+            if result.is_ok() {
+                group.exposed = true;
+                if self.inputs.provisional.contains(&unit) {
+                    self.inputs.committed.insert(unit);
+                }
+            } else if !group.exposed && group.protection.access() == Some(UnitAccess::Write) {
+                group.protection = Protection::Idle;
+                self.retained_writers -= 1;
+            }
+        }
+        if let Some(hash) = self.outputs.settle(unit, id, result)? {
+            manifest.insert(hash);
+        }
+        Ok(())
+    }
+
+    pub(super) fn share_outputs(
+        &mut self,
+        members: &[UnitIndex],
+        hash: Option<String>,
+        repair: Option<UnitStoragePublisher>,
+    ) {
+        let index = self.outputs.groups.len();
+        self.outputs.groups.push(SharedOutput {
+            owner: None,
+            remaining: members.len(),
+            candidate: hash,
+            repair,
+        });
+        for &unit in members {
+            assert!(self.outputs.aliases.insert(unit, index).is_none());
+        }
+    }
+
+    pub(super) fn worker_limit(&self) -> usize {
+        self.worker_limit.unwrap_or(usize::MAX)
+    }
+}
