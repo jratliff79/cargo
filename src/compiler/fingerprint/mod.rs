@@ -490,6 +490,34 @@ fn prepare_fingerprint_update(
     }))
 }
 
+/// A fingerprint comparison before Cargo reports freshness, touches the
+/// hash file or prepares to replace any outputs.
+struct UnitObservation {
+    fingerprint: Arc<Fingerprint>,
+    hash_path: PathBuf,
+    dirty_reason: Option<DirtyReason>,
+}
+
+/// Compare the unit's inputs without committing to a rebuild or reuse.
+fn inspect_unit(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+    rebuild: RebuildPolicy,
+) -> CargoResult<UnitObservation> {
+    let hash_path = build_runner.files().fingerprint_file_path(unit, "");
+    debug!("fingerprint at: {}", hash_path.display());
+    let fingerprint = calculate(build_runner, unit)?;
+    let dirty_reason = match compare_old_fingerprint(unit, &hash_path, &fingerprint, rebuild) {
+        FingerprintComparison::Fresh => None,
+        FingerprintComparison::Dirty { reason } => Some(reason),
+    };
+    Ok(UnitObservation {
+        fingerprint,
+        hash_path,
+        dirty_reason,
+    })
+}
+
 /// Determines if a [`Unit`] is up-to-date, and if not prepares to replace its
 /// outputs and persist its new fingerprint.
 ///
@@ -524,24 +552,12 @@ pub(super) fn prepare_unit(
         matches!(&preparation, UnitPreparation::BuildScriptRun),
         unit.mode.is_run_custom_build()
     );
-    let rebuild = preparation.rebuild();
+    let UnitObservation {
+        fingerprint,
+        hash_path,
+        dirty_reason,
+    } = inspect_unit(build_runner, unit, preparation.rebuild())?;
     let bcx = build_runner.bcx;
-    let hash_path = build_runner.files().fingerprint_file_path(unit, "");
-
-    debug!("fingerprint at: {}", hash_path.display());
-
-    // Figure out if this unit is up to date. After calculating the fingerprint
-    // compare it to an old version, if any, and attempt to print diagnostic
-    // information about failed comparisons to aid in debugging.
-    let fingerprint = calculate(build_runner, unit)?;
-    if bcx.gctx.cli_unstable().mtime_on_use {
-        touch_fingerprint(&hash_path);
-    }
-    let dirty_reason = match compare_old_fingerprint(unit, &hash_path, &fingerprint, rebuild) {
-        FingerprintComparison::Fresh => None,
-        FingerprintComparison::Dirty { reason } => Some(reason),
-    };
-
     if let Some(logger) = bcx.logger {
         let index = bcx.unit_to_index[unit];
         let mut cause = None;
@@ -561,6 +577,9 @@ pub(super) fn prepare_unit(
     }
 
     let Some(dirty_reason) = dirty_reason else {
+        if bcx.gctx.cli_unstable().mtime_on_use {
+            touch_fingerprint(&hash_path);
+        }
         return Ok(PreparedUnit::Fresh);
     };
 
