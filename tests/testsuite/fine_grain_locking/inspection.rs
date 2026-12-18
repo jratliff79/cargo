@@ -197,12 +197,12 @@ fn shared_output_paths_are_classified() {
     std::fs::remove_file(bin).unwrap();
     let mixed = doc();
     assert_eq!(lookup_count(&mixed), 0, "{mixed}");
-    assert!(
-        !mixed
-            .lines()
-            .any(|line| line.contains("mtime-on-use forcing") && line.contains("doc-lib-d")),
-        "{mixed}"
-    );
+    // Only a protected writer can revalidate the unaffected sibling.
+    let touches = mixed
+        .lines()
+        .filter(|line| line.contains("mtime-on-use forcing") && line.contains("doc-lib-d"))
+        .count();
+    assert_eq!(touches, usize::from(locking_supported()), "{mixed}");
 }
 
 #[cargo_test]

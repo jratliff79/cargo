@@ -71,11 +71,41 @@ impl WriteReservation {
     }
 }
 
+/// Which checks remain before admitting a provisional job.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AdmissionProbe {
+    Initial,
+    Retry,
+}
+
 pub(super) enum Admission {
     Ready(Option<WriteReservation>),
     Local(JobId),
     External(UnitAccess),
     Retry(RetryReason),
+}
+
+/// Local waits have a terminal event. Only external waits need another probe.
+pub(super) enum SharedProbe<T> {
+    Ready(T),
+    Local(JobId),
+    External,
+    Unavailable,
+}
+
+/// Whether a consumer can validate a finished input.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum InputAccess {
+    Ready,
+    Local(JobId),
+    Unavailable,
+}
+
+/// Which protection to restore when a temporary reader is released.
+pub(super) enum Reader {
+    Busy,
+    Idle,
+    Retained,
 }
 
 enum Protection {
@@ -125,6 +155,10 @@ struct Outputs {
 }
 
 impl Outputs {
+    fn get(&self, unit: UnitIndex) -> Option<&SharedOutput> {
+        self.aliases.get(&unit).map(|&index| &self.groups[index])
+    }
+
     fn get_mut(&mut self, unit: UnitIndex) -> Option<&mut SharedOutput> {
         self.aliases
             .get(&unit)
@@ -277,12 +311,48 @@ impl UnitLocks {
         }
         if let Some(output) = output {
             output.owner = Some(id);
-            if access == UnitAccess::Write {
-                output.candidate = None;
-                output.repair = None;
-            }
         }
         Ok(Admission::Ready(reservation))
+    }
+
+    /// Borrow the current guard or try a temporary reader without upgrading
+    /// or opening a second descriptor on a process-scoped lock.
+    pub(super) fn borrow_reader(&mut self, unit: UnitIndex) -> CargoResult<SharedProbe<Reader>> {
+        if let Some(owner) = self.outputs.get(unit).and_then(|output| output.owner) {
+            return Ok(SharedProbe::Local(owner));
+        }
+        let keys = self.keys.as_ref().unwrap();
+        let key = keys.key(unit);
+        let group = &mut self.groups[key.0];
+        if let Some(owner) = group.owner {
+            return Ok(SharedProbe::Local(owner.id));
+        }
+        match group.protection {
+            Protection::Held { ref guard } => match guard.access() {
+                UnitAccess::Write => Ok(SharedProbe::Ready(Reader::Retained)),
+                UnitAccess::Read => unreachable!("provisional unit retained a reader"),
+            },
+            Protection::Unsupported => Ok(SharedProbe::Unavailable),
+            Protection::Idle | Protection::Busy => {
+                match probe_unit(keys.path(key), UnitAccess::Read)? {
+                    UnitProbe::Acquired { guard } => {
+                        let prior = if matches!(group.protection, Protection::Busy) {
+                            Reader::Busy
+                        } else {
+                            Reader::Idle
+                        };
+                        group.protection = Protection::Held { guard };
+                        Ok(SharedProbe::Ready(prior))
+                    }
+                    UnitProbe::Busy { .. } => Ok(SharedProbe::External),
+                    UnitProbe::Exhausted => Ok(SharedProbe::Unavailable),
+                    UnitProbe::Skipped => bail!(
+                        "locking became unsupported for `{}`",
+                        keys.path(key).display()
+                    ),
+                }
+            }
+        }
     }
 
     /// A skipped input has no job to repeat a missing inspection or
@@ -298,6 +368,17 @@ impl UnitLocks {
             .consumers
             .get(&producer)
             .map_or(&[], Vec::as_slice)
+    }
+
+    fn drop_guard(&mut self, key: LockKey) {
+        let group = &mut self.groups[key.0];
+        assert!(group.owner.is_none());
+        if let Some(access) = group.protection.access() {
+            if access == UnitAccess::Write {
+                self.retained_writers -= 1;
+            }
+            group.protection = Protection::Idle;
+        }
     }
 
     pub(super) fn expose(&mut self, unit: UnitIndex) {
@@ -325,6 +406,22 @@ impl UnitLocks {
             unit,
             key: keys.key(unit),
         })
+    }
+
+    /// A consumer can own its input's guard when both are in the same
+    /// group. Another sibling must finish before we read that input.
+    pub(super) fn input_access(&self, consumer: UnitIndex, input: UnitIndex) -> InputAccess {
+        let Some(keys) = &self.keys else {
+            return InputAccess::Unavailable;
+        };
+        let group = &self.groups[keys.key(input).0];
+        if !matches!(group.protection, Protection::Held { .. }) {
+            return InputAccess::Unavailable;
+        }
+        match group.owner {
+            Some(owner) if owner.unit != consumer => InputAccess::Local(owner.id),
+            _ => InputAccess::Ready,
+        }
     }
 
     pub(super) fn inspect(
@@ -407,6 +504,14 @@ impl UnitLocks {
         self.unresolved.contains(&unit)
     }
 
+    /// Aliases can replace the same reference until the last replay. A
+    /// successful replacement has already supplied the final candidate.
+    pub(super) fn needs_reference(&self, unit: UnitIndex) -> bool {
+        self.outputs
+            .get(unit)
+            .is_none_or(|output| output.remaining == 1 && output.candidate.is_none())
+    }
+
     /// Each writer must prepare its own directories, even when another
     /// member of the group has already acquired or released the lock.
     pub(super) fn needs_setup(&self, unit: UnitIndex) -> bool {
@@ -428,14 +533,42 @@ impl UnitLocks {
     }
 
     pub(super) fn release(&mut self, key: LockKey) {
-        let group = &mut self.groups[key.0];
-        if group.protection.access() == Some(UnitAccess::Read) {
-            group.protection = Protection::Idle;
+        if self.groups[key.0].protection.access() == Some(UnitAccess::Read) {
+            self.drop_guard(key);
         }
         // A peer may replace these inputs even if we never admit a writer.
         self.inputs
             .provisional
             .extend(self.keys.as_ref().unwrap().members(key));
+    }
+
+    pub(super) fn replacing(&mut self, unit: UnitIndex) {
+        if let Some(output) = self.outputs.get_mut(unit) {
+            output.candidate = None;
+            output.repair = None;
+        }
+    }
+
+    pub(super) fn return_reader(&mut self, unit: UnitIndex, reader: Reader) {
+        let key = self.keys.as_ref().unwrap().key(unit);
+        self.groups[key.0].protection = match reader {
+            Reader::Busy => Protection::Busy,
+            Reader::Idle => Protection::Idle,
+            Reader::Retained => return,
+        };
+    }
+
+    pub(super) fn reused(
+        &mut self,
+        unit: UnitIndex,
+        hash: String,
+        manifest: &mut BTreeSet<String>,
+    ) {
+        if let Some(output) = self.outputs.get_mut(unit) {
+            output.candidate = Some(hash);
+        } else {
+            manifest.insert(hash);
+        }
     }
 
     pub(super) fn settle(
@@ -446,7 +579,8 @@ impl UnitLocks {
         manifest: &mut BTreeSet<String>,
     ) -> CargoResult<()> {
         if let Some(keys) = &self.keys {
-            let group = &mut self.groups[keys.key(unit).0];
+            let key = keys.key(unit);
+            let group = &mut self.groups[key.0];
             ensure!(
                 group.owner == Some(Owner { id, unit }),
                 "unexpected job for unit lock"
@@ -457,9 +591,13 @@ impl UnitLocks {
                 if self.inputs.provisional.contains(&unit) {
                     self.inputs.committed.insert(unit);
                 }
-            } else if !group.exposed && group.protection.access() == Some(UnitAccess::Write) {
-                group.protection = Protection::Idle;
-                self.retained_writers -= 1;
+            } else if !group.exposed
+                && (group.protection.access() == Some(UnitAccess::Write)
+                    || self.inputs.provisional.contains(&unit))
+            {
+                // A failed job can hold either a writer or a reader acquired
+                // for replay. Keep readers used for planning intact.
+                self.drop_guard(key);
             }
         }
         if let Some(hash) = self.outputs.settle(unit, id, result)? {

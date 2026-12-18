@@ -55,6 +55,10 @@ impl<'a> FingerprintLog<'a> {
             *planned = reason.cloned();
         }
     }
+
+    pub(in crate::compiler) fn reused(&mut self, index: UnitIndex) {
+        self.plan(index, None);
+    }
 }
 
 impl Drop for FingerprintLog<'_> {

@@ -136,7 +136,7 @@ use super::DirtyReason;
 use super::Unit;
 use super::UnitIndex;
 use super::custom_build::Severity;
-use super::locking::{Admission, RetryReason};
+use super::locking::{Admission, AdmissionProbe, RetryReason, SharedProbe};
 use super::timings::SectionTiming;
 use super::timings::Timings;
 use crate::compiler::descriptive_pkg_name;
@@ -724,18 +724,47 @@ impl<'gctx> DrainState<'gctx> {
             let unit = &pending.unit;
             let index = runner.bcx.unit_to_index[unit];
             let id = JobId(self.next_id);
-            let access = if pending.job.is_dirty() {
-                UnitAccess::Write
-            } else {
-                self.pending_fresh -= 1;
-                UnitAccess::Read
-            };
+            let dirty = pending.job.is_dirty();
+            self.pending_fresh -= usize::from(!dirty);
             if let Some(owner) = self.conflicting_job(runner, unit) {
                 trace!(%owner, "waiting for a job with overlapping outputs");
                 self.local.entry(owner).or_default().push(pending);
                 continue;
             }
-            let reservation = match runner.locks.admit(index, id, access) {
+            let mut promoted = false;
+            let admission = if dirty {
+                let probe = if pending.blocked_by.is_some() {
+                    AdmissionProbe::Retry
+                } else {
+                    AdmissionProbe::Initial
+                };
+                match super::fingerprint::Reuse::try_shared(runner, unit, probe) {
+                    Ok(SharedProbe::Local(owner)) => Ok(Admission::Local(owner)),
+                    Ok(SharedProbe::External) => Ok(Admission::External(UnitAccess::Write)),
+                    Ok(SharedProbe::Ready(job)) => {
+                        // The probe checked both owners on this thread.
+                        // Admission must succeed without another wait.
+                        match runner.locks.admit(index, id, UnitAccess::Read) {
+                            ready @ Ok(Admission::Ready(None)) => {
+                                pending.job = job;
+                                promoted = true;
+                                ready
+                            }
+                            Ok(_) => {
+                                Err(internal("validated unit could not be admitted for replay"))
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Ok(SharedProbe::Unavailable) => {
+                        runner.locks.admit(index, id, UnitAccess::Write)
+                    }
+                    Err(err) => Err(err),
+                }
+            } else {
+                runner.locks.admit(index, id, UnitAccess::Read)
+            };
+            let reservation = match admission {
                 Ok(Admission::Local(owner)) => {
                     self.local.entry(owner).or_default().push(pending);
                     continue;
@@ -761,18 +790,29 @@ impl<'gctx> DrainState<'gctx> {
             self.next_id = self.next_id.checked_add(1).unwrap();
             self.blocked_since = None;
             let start = (|| {
+                if reservation.is_some()
+                    && let Some(job) =
+                        super::fingerprint::Reuse::try_reuse(runner, unit, UnitAccess::Write)?
+                {
+                    pending.job = job;
+                    promoted = true;
+                }
                 pending.job.check(runner, index)?;
                 if let Some(log) = &mut runner.fingerprint_log
-                    && pending.job.is_dirty()
+                    && dirty
                 {
-                    log.command(index);
+                    if promoted {
+                        log.reused(index);
+                    } else {
+                        log.command(index);
+                    }
                 }
-                if reservation.is_some() && runner.locks.needs_setup(index) {
+                if reservation.is_some()
+                    && pending.job.is_dirty()
+                    && runner.locks.needs_setup(index)
+                {
                     super::fingerprint::prepare_init(runner, unit)?;
                     cargo_util::paths::create_dir_all(&runner.files().out_dir(unit))?;
-                }
-                if reservation.is_some() && unit.mode.is_run_custom_build() {
-                    super::fingerprint::refresh_script(runner, unit)?;
                 }
                 // Overlap token acquisition for ready commands with replay.
                 // This turn ends as soon as the cached job finishes.
@@ -788,6 +828,16 @@ impl<'gctx> DrainState<'gctx> {
                     unit,
                     pending.job.dirty_reason(),
                 )?;
+                if pending.job.is_dirty() {
+                    runner.locks.replacing(index);
+                } else if promoted && runner.locks.needs_reference(index) {
+                    let storage = super::fingerprint::prepare_fresh_storage(runner, unit)?;
+                    if let Some(hash) = storage.hash {
+                        runner
+                            .locks
+                            .reused(index, hash, &mut self.object_storage_outputs);
+                    }
+                }
                 let job = pending.job.admit(reservation)?;
                 self.run(id, unit, job, runner, scope)
             })();
@@ -802,7 +852,7 @@ impl<'gctx> DrainState<'gctx> {
             }
             // Replay prints diagnostics inline. Process its warning counts
             // and terminal message before printing the next unit's output.
-            if access == UnitAccess::Read {
+            if !dirty || promoted {
                 break;
             }
         }
@@ -902,6 +952,9 @@ impl<'gctx> DrainState<'gctx> {
                             &mut result,
                             &mut self.object_storage_outputs,
                         )?;
+                        if result.is_ok() {
+                            super::fingerprint::Reuse::complete(build_runner, &unit);
+                        }
                         // An error could add an entry for a `Unit`
                         // with 0 warnings but having fixable
                         // warnings be disallowed

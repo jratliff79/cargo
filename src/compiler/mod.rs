@@ -138,6 +138,9 @@ pub trait Executor: Send + Sync + 'static {
     /// Called after a rustc process invocation is prepared up-front for a given
     /// unit of work (may still be modified for runtime-known dependencies, when
     /// the work is actually executed).
+    ///
+    /// With fine-grained locking, Cargo may reuse another build's result
+    /// after this call and skip [`Executor::exec`].
     fn init(&self, _build_runner: &BuildRunner<'_, '_>, _unit: &Unit) {}
 
     /// In case of an `Err`, Cargo will not continue with the build process for
@@ -256,6 +259,24 @@ fn plan<'gctx>(
         provisional = keys.provisional(writers, |index| build_runner.locks.consumers(index));
         for job in &mut planned {
             if provisional[keys.key(job.index).0] {
+                match &job.work {
+                    PlannedWork::Doctest => {}
+                    PlannedWork::BuildScript { observation } => build_runner.reuse.plan(
+                        job.index,
+                        &build_runner.locks,
+                        RebuildPolicy::IfStale,
+                        observation,
+                    ),
+                    PlannedWork::Compile {
+                        observation,
+                        rebuild,
+                    } => build_runner.reuse.plan(
+                        job.index,
+                        &build_runner.locks,
+                        *rebuild,
+                        observation,
+                    ),
+                }
                 job.work.reject();
                 if job.unit.mode.is_run_custom_build() {
                     build_runner.fingerprints[&job.unit].discard_script_inputs();
@@ -305,16 +326,7 @@ fn plan<'gctx>(
                 };
                 match fingerprint::prepare_unit(build_runner, &unit, observation, preparation)? {
                     PreparedUnit::Fresh => {
-                        let output_options = OutputOptions::for_fresh(build_runner, &unit);
-                        let manifest = ManifestErrorContext::new(build_runner, &unit);
-                        let work = replay_output_cache(
-                            unit.pkg.package_id(),
-                            manifest,
-                            &unit.target,
-                            message_cache_path,
-                            output_options,
-                        )
-                        .then(link_targets(build_runner, &unit, true)?);
+                        let work = replay(build_runner, &unit, message_cache_path)?;
                         let repair = if shared.contains(&index) {
                             None
                         } else {
@@ -357,6 +369,24 @@ fn plan<'gctx>(
         }
     }
     Ok(PlanOutcome::Ready)
+}
+
+/// Lazily assemble replay only after accepting a protected result.
+fn replay(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+    message_cache_path: PathBuf,
+) -> CargoResult<Work> {
+    let output_options = OutputOptions::for_fresh(build_runner, unit);
+    let manifest = ManifestErrorContext::new(build_runner, unit);
+    let work = replay_output_cache(
+        unit.pkg.package_id(),
+        manifest,
+        &unit.target,
+        message_cache_path,
+        output_options,
+    );
+    Ok(work.then(link_targets(build_runner, unit, true)?))
 }
 
 /// Coordinate publication when several targets share one storage reference.
@@ -827,6 +857,11 @@ fn link_targets(
                 continue;
             };
             destinations.push(dst.clone());
+            // Replaying JSON documentation skips rustdoc setup. The build
+            // directory may be shared with a different target directory.
+            if fresh && unit_mode.is_doc() {
+                paths::create_dir_all(dst.parent().unwrap())?;
+            }
             paths::link_or_copy(src, dst)?;
             if let Some(ref path) = output.export_path {
                 let export_dir = export_dir.as_ref().unwrap();

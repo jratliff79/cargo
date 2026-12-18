@@ -1767,8 +1767,13 @@ Cargo keeps the locks protecting completed outputs until it finishes using
 them.
 
 If another build is writing a unit, Cargo can continue planning and building
-independent units while it waits. Cargo may rebuild the busy unit and its
-dependents once the lock becomes available.
+independent units while it waits. Once the lock becomes available, Cargo
+can reuse the other build's output if it is fresh and accounts for changes
+to its dependencies. If Cargo cannot establish this, it rebuilds the unit.
+For example, another build may still hold exclusive locks on both a unit
+and its dependency when Cargo first checks them. Even if that build has
+finished writing both, Cargo may have to rebuild the unit with identical
+inputs.
 
 Cargo can retry once with exclusive access to the build directory if
 concurrent builds might be waiting on one another, if Cargo cannot safely

@@ -16,10 +16,12 @@ use cargo_test_support::registry::Package;
 use cargo_test_support::{Execs, Project, basic_manifest, paths, project, str};
 
 mod admission;
+mod executor;
 mod inspection;
 mod layout;
 mod planning;
 mod recovery;
+mod reuse;
 mod storage;
 mod write;
 

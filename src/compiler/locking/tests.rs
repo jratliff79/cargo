@@ -14,6 +14,7 @@ fn admit(locks: &mut UnitLocks, unit: UnitIndex, id: JobId) -> Option<WriteReser
     let Admission::Ready(reservation) = locks.admit(unit, id, UnitAccess::Write).unwrap() else {
         panic!("expected a ready writer");
     };
+    locks.replacing(unit);
     reservation
 }
 
@@ -203,6 +204,10 @@ fn mixed_doc_key_has_one_owner() {
     first.check(expected).unwrap();
     assert!(locks.is_readable(FIRST));
     assert!(!locks.is_readable(SECOND));
+    assert_eq!(
+        locks.input_access(OTHER, FIRST),
+        InputAccess::Local(JobId(1))
+    );
     assert!(matches!(
         locks.admit(SECOND, JobId(2), UnitAccess::Write).unwrap(),
         Admission::Local(JobId(1))
@@ -213,11 +218,70 @@ fn mixed_doc_key_has_one_owner() {
         .unwrap();
     admit(&mut locks, SECOND, JobId(2)).unwrap();
     assert_eq!(locks.retained_writers, 1);
+    assert!(!locks.is_readable(FIRST));
+    assert_eq!(locks.input_access(SECOND, FIRST), InputAccess::Ready);
+    assert_eq!(
+        locks.input_access(OTHER, FIRST),
+        InputAccess::Local(JobId(2))
+    );
     let mut failure = Err(anyhow::anyhow!("spawn failed"));
     locks
         .settle(SECOND, JobId(2), &mut failure, &mut manifest)
         .unwrap();
     assert!(locks.holds_writer());
+}
+
+#[cfg(not(any(target_os = "solaris", target_os = "illumos")))]
+#[test]
+fn reader_restores_the_previous_protection() {
+    let dir = tempfile::tempdir().unwrap();
+    if !crate::util::flock::test_support::locking_supported(dir.path()) {
+        return;
+    }
+    let path = dir.path().join("lock");
+    let UnitProbe::Acquired { guard } = probe_unit(&path, UnitAccess::Write).unwrap() else {
+        panic!("expected a writer");
+    };
+    let mut locks = UnitLocks::default();
+    assert!(
+        locks
+            .inspect(aliases(path.clone()), GuardBudget::Unlimited)
+            .unwrap()
+            .is_none()
+    );
+    drop(guard);
+    locks.release(LockKey(1));
+
+    for unit in [FIRST, OTHER] {
+        let SharedProbe::Ready(reader) = locks.borrow_reader(unit).unwrap() else {
+            panic!("expected a temporary reader");
+        };
+        assert!(locks.holds_guard(unit));
+        locks.return_reader(unit, reader);
+        let keys = locks.keys().unwrap();
+        assert!(matches!(
+            probe_unit(keys.path(keys.key(unit)), UnitAccess::Write).unwrap(),
+            UnitProbe::Acquired { .. }
+        ));
+    }
+    assert!(locks.is_busy(FIRST));
+    assert!(!locks.is_busy(OTHER));
+
+    // The unfinished sibling keeps the completed writer exclusive.
+    let id = JobId(0);
+    admit(&mut locks, FIRST, id).unwrap();
+    locks
+        .settle(FIRST, id, &mut Ok(None), &mut BTreeSet::new())
+        .unwrap();
+    let SharedProbe::Ready(reader) = locks.borrow_reader(SECOND).unwrap() else {
+        panic!("expected a retained writer");
+    };
+    locks.return_reader(SECOND, reader);
+    assert!(locks.holds_writer());
+    assert!(matches!(
+        probe_unit(&path, UnitAccess::Read).unwrap(),
+        UnitProbe::Busy { .. }
+    ));
 }
 
 #[test]
@@ -271,6 +335,27 @@ fn retry_preserves_unresolved_input() {
         inputs.committed.insert(order[1]);
         assert!(inputs.unresolved().is_empty());
     }
+}
+
+#[test]
+fn reused_sibling_registers_only_the_final_reference() {
+    let mut locks = UnitLocks::default();
+    locks.share_outputs(&[FIRST, SECOND], None, None);
+    let mut manifest = BTreeSet::new();
+    for (unit, id) in [(FIRST, JobId(0)), (SECOND, JobId(1))] {
+        let admission = locks.admit(unit, id, UnitAccess::Read).unwrap();
+        assert!(matches!(admission, Admission::Ready(None)));
+        assert_eq!(locks.needs_reference(unit), unit == SECOND);
+        if unit == SECOND {
+            locks.reused(unit, "a".repeat(64), &mut manifest);
+            assert!(!locks.needs_reference(unit));
+        }
+        assert!(manifest.is_empty());
+        locks
+            .settle(unit, id, &mut Ok(None), &mut manifest)
+            .unwrap();
+    }
+    assert_eq!(manifest, BTreeSet::from(["a".repeat(64)]));
 }
 
 #[test]

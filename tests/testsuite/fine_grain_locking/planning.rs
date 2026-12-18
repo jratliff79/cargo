@@ -136,6 +136,12 @@ fn busy_override_never_runs_script() {
     let warm = WrapperControls::new();
     check(&warm, "two").run();
     assert!(warm.invocations().is_empty());
+
+    // An override has no invocation timestamp. Its configured value is
+    // part of the fingerprint even when the run's lock was busy.
+    let repeat = WrapperControls::new();
+    while_writing(&p, &script_dir(&p), &repeat, check(&repeat, "two"), |_| {});
+    assert_eq!(repeat.invocations(), ["other"]);
 }
 
 /// A busy run with unknown directives may later turn out to watch the
@@ -230,6 +236,9 @@ fn recursive_busy_input_has_no_reads() {
             "{log}"
         );
         assert!(checked.next().is_none(), "{log}");
+        // A failed peer leaves no valid result. The follower must
+        // rebuild the leaf even though its source has not changed.
+        fs::remove_file(leaf.fingerprint_hash()).unwrap();
     });
     for name in ["leaf", "middle", "app", "other"] {
         assert!(controls.compiled(name), "{:?}", controls.invocations());
@@ -270,11 +279,13 @@ fn script_snapshot_requires_run_guard() {
             fs::rename(&saved, &run).unwrap();
         },
     );
+    // Inspect the peer's publication once as a reader. After rejecting
+    // the changed directives, refresh them under the newly acquired writer.
     assert_eq!(
         stderr
             .matches("reading previous build script output")
             .count(),
-        1,
+        2,
         "{stderr}"
     );
     assert!(
@@ -288,6 +299,98 @@ fn script_snapshot_requires_run_guard() {
     let changed = WrapperControls::new();
     check(&changed, "SECOND", "three").run();
     assert!(changed.compiled("foo"));
+}
+
+#[cargo_test]
+fn compatible_busy_script_replays_directives_once() {
+    if !locking_supported() {
+        return;
+    }
+    let wrapper = recording_wrapper();
+    let p = script_project();
+    let check = |controls: &WrapperControls| {
+        let mut cmd = cargo(&p, &wrapper, controls, CHECK);
+        cmd.env("WATCH", "SECOND").env("SECOND", "two");
+        cmd
+    };
+    check(&WrapperControls::new()).run();
+    let dir = script_dir(&p);
+    let stdout = dir.join("run/stdout");
+    stdout.move_into_the_past();
+    let modified = || fs::metadata(&stdout).unwrap().modified().unwrap();
+    let previous = modified();
+    // The consumer needs the script's rustc-env output when compiled.
+    let consumer = UnitFiles::find(&p.build_dir(), "foo");
+    fs::remove_file(consumer.fingerprint_hash()).unwrap();
+    let controls = WrapperControls::new();
+    let stderr = while_writing(&p, &dir, &controls, check(&controls), |_| {});
+    assert_eq!(modified(), previous, "{stderr}");
+    assert!(controls.compiled("foo"), "{stderr}");
+    assert_eq!(
+        stderr
+            .matches("reading previous build script output")
+            .count(),
+        1,
+        "{stderr}"
+    );
+}
+
+/// A readable but incompatible script remains blocked by the same reader
+/// through the final conflict check. Its protected marker never changes.
+#[cargo_test]
+fn unchanged_rejected_script_is_parsed_once() {
+    if !locking_supported() {
+        return;
+    }
+    let wrapper = recording_wrapper();
+    let p = script_project();
+    let check = |controls: &WrapperControls, value: &str| {
+        let mut cmd = cargo(&p, &wrapper, controls, CHECK);
+        cmd.env("WATCH", "FIRST").env("FIRST", value);
+        cmd
+    };
+    // The old result is either readable at planning or first observed
+    // after a busy probe. In either case the rejected publication should
+    // be parsed just once while waiting for an exclusive lock.
+    for access in [Probe::Shared, Probe::Exclusive] {
+        check(&WrapperControls::new(), "old").run();
+        fs::remove_file(UnitFiles::find(&p.build_dir(), "other").fingerprint_hash()).unwrap();
+        let directory = UnitReader::lock(&p.build_dir().join("debug/.cargo-build-lock"));
+        let lock = script_dir(&p).join(".lock");
+        let guard = access.try_lock(&lock).unwrap();
+        let controls = WrapperControls::new();
+        let mut cmd = check(&controls, "new");
+        cmd.arg("-j1").env("WRAPPER_PAUSE", "other").env(
+            "CARGO_LOG",
+            "cargo::compiler::custom_build=debug,cargo::util::flock=trace",
+        );
+        let mut build = CargoProcess::spawn(cmd, &controls);
+        // With the only worker occupied, the run cannot take a writer
+        // between releasing our lock and acquiring a reader.
+        build.wait_entered("other");
+        drop(guard);
+        let reader = UnitReader::lock(&lock);
+        controls.resume("other");
+        build.wait_for_stderr("waiting for file lock on build directory");
+        let log = build.stderr();
+        assert!(
+            log.lines()
+                .filter(|line| line.contains("probing unit lock access=Write")
+                    && log_contains(line, lock.to_str().unwrap()))
+                .count()
+                > 1,
+            "{log}"
+        );
+        assert_eq!(
+            log.matches("reading previous build script output").count(),
+            1,
+            "{log}"
+        );
+        drop(reader);
+        drop(directory);
+        build.wait_success();
+        assert!(controls.compiled("foo"));
+    }
 }
 
 #[cargo_test]
@@ -368,7 +471,7 @@ fn slow_writer_keeps_shared_directory_access() {
     assert_eq!(controls.invocations(), ["foo"]);
 }
 
-fn lock_writer(dir: &Path) -> ProbeGuard {
+pub(super) fn lock_writer(dir: &Path) -> ProbeGuard {
     Probe::Exclusive.try_lock(&dir.join(".lock")).unwrap()
 }
 

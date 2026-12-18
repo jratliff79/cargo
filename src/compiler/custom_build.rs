@@ -305,11 +305,7 @@ pub fn prepare(
         }
         build_work(build_runner, unit)?
     };
-    let fresh = match previous {
-        PreviousRun::Observed(output) => Some(reuse_work(build_runner, unit, output)),
-        PreviousRun::Overridden => Some(Work::noop()),
-        PreviousRun::Unavailable => None,
-    };
+    let fresh = replay(build_runner, unit, previous);
     let prepared = fingerprint::prepare_unit(
         build_runner,
         unit,
@@ -720,6 +716,18 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
     });
 
     Ok(dirty)
+}
+
+pub(super) fn replay(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    previous: PreviousRun,
+) -> Option<Work> {
+    match previous {
+        PreviousRun::Observed(output) => Some(reuse_work(build_runner, unit, output)),
+        PreviousRun::Overridden => Some(Work::noop()),
+        PreviousRun::Unavailable => None,
+    }
 }
 
 /// Replay the very output from which we calculated the fingerprint. Preserve
@@ -1371,6 +1379,22 @@ pub fn build_map(build_runner: &mut BuildRunner<'_, '_>) -> CargoResult<()> {
 /// An override has no disk inputs. A missing or invalid output supplies no
 /// directives and still carries its original error if replay is requested.
 pub(super) fn read_previous_run(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) {
+    let Some(ScriptSnapshot { previous, deps }) = snapshot(build_runner, unit) else {
+        build_runner
+            .previous_runs
+            .insert(unit.clone(), PreviousRun::Unavailable);
+        return;
+    };
+    build_runner.previous_runs.insert(unit.clone(), previous);
+    build_runner.build_explicit_deps.insert(unit.clone(), deps);
+}
+
+pub(super) struct ScriptSnapshot {
+    pub(super) previous: PreviousRun,
+    pub(super) deps: BuildDeps,
+}
+
+pub(super) fn snapshot(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ScriptSnapshot> {
     let metadata = build_runner.get_run_build_script_metadata(unit);
     let overridden = build_runner
         .build_script_outputs
@@ -1378,10 +1402,7 @@ pub(super) fn read_previous_run(build_runner: &mut BuildRunner<'_, '_>, unit: &U
         .unwrap()
         .contains_key(metadata);
     if !overridden && build_runner.is_busy(unit) {
-        build_runner
-            .previous_runs
-            .insert(unit.clone(), PreviousRun::Unavailable);
-        return;
+        return None;
     }
     let output = (!overridden).then(|| prev_build_output(UnitRead::require(build_runner, unit)));
     let stdout = build_runner
@@ -1390,8 +1411,7 @@ pub(super) fn read_previous_run(build_runner: &mut BuildRunner<'_, '_>, unit: &U
         .join("stdout");
     let deps = BuildDeps::new(&stdout, output.as_ref().and_then(|run| run.as_ref().ok()));
     let previous = output.map_or(PreviousRun::Overridden, PreviousRun::Observed);
-    build_runner.previous_runs.insert(unit.clone(), previous);
-    build_runner.build_explicit_deps.insert(unit.clone(), deps);
+    Some(ScriptSnapshot { previous, deps })
 }
 
 fn prev_build_output(read: UnitRead<'_, '_, '_>) -> CargoResult<BuildOutput> {

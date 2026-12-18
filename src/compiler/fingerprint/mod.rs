@@ -381,6 +381,9 @@ mod dep_info;
 mod dirty_reason;
 mod log;
 pub(super) use self::log::FingerprintLog;
+mod publication;
+mod reuse;
+pub(super) use self::reuse::Reuse;
 mod rustdoc;
 mod unit;
 
@@ -492,6 +495,7 @@ fn prepare_fingerprint_update(
 /// hash file or prepares to replace any outputs.
 pub(super) struct UnitObservation {
     fingerprint: Arc<Fingerprint>,
+    publication: publication::Observation,
     hash_path: PathBuf,
     pub(super) dirty_reason: Option<DirtyReason>,
 }
@@ -506,23 +510,43 @@ pub(super) fn inspect_unit(
     if build_runner.locks.is_deferred(fingerprint.index) {
         // The path is needed for eventual publication, but there is no
         // complete observation to compare or commit during planning.
+        let publication = if build_runner.is_busy(unit) || rebuild == RebuildPolicy::Always {
+            publication::Observation::Unavailable
+        } else {
+            publication::Observation::read(&UnitRead::require(build_runner, unit))
+        };
         return Ok(UnitObservation {
             fingerprint,
+            publication,
             hash_path: build_runner.files().fingerprint_file_path(unit, ""),
             dirty_reason: Some(DirtyReason::Forced),
         });
     }
     let hash_path = UnitRead::require(build_runner, unit).marker();
     debug!("fingerprint at: {}", hash_path.display());
-    let dirty_reason = match compare_old_fingerprint(unit, &hash_path, &fingerprint, rebuild) {
-        FingerprintComparison::Fresh => None,
-        FingerprintComparison::Dirty {
-            reason: DirtyReason::FsStatusOutdated(FsStatus::Stale),
-        } if build_runner.locks.must_rebuild(fingerprint.index) => Some(DirtyReason::Forced),
-        FingerprintComparison::Dirty { reason } => Some(reason),
+    let stored = paths::read(&hash_path);
+    let publication = if build_runner.locks.keys().is_some() {
+        publication::Observation::from_publication(&stored, || {
+            if let FsStatus::UpToDate { mtime } = fingerprint.fs_status {
+                mtime
+            } else {
+                paths::mtime(&build_runner.files().timestamp_file(unit)).ok()
+            }
+        })
+    } else {
+        publication::Observation::Unavailable
     };
+    let dirty_reason =
+        match compare_old_fingerprint(unit, &hash_path, &fingerprint, rebuild, stored) {
+            FingerprintComparison::Fresh => None,
+            FingerprintComparison::Dirty {
+                reason: DirtyReason::FsStatusOutdated(FsStatus::Stale),
+            } if build_runner.locks.must_rebuild(fingerprint.index) => Some(DirtyReason::Forced),
+            FingerprintComparison::Dirty { reason } => Some(reason),
+        };
     Ok(UnitObservation {
         fingerprint,
+        publication,
         hash_path,
         dirty_reason,
     })
@@ -566,6 +590,7 @@ pub(super) fn prepare_unit(
         fingerprint,
         hash_path,
         dirty_reason,
+        ..
     } = observation;
     let bcx = build_runner.bcx;
     if let Some(logger) = bcx.logger {
@@ -1773,28 +1798,12 @@ fn calculate_normal(
     })
 }
 
-/// A script writer may have waited for another Cargo process to publish a
-/// different set of directives. Recompute its inputs on the scheduler,
-/// where package sources are available. Keep the same fingerprint object
-/// already referenced by consumers and the publication callback.
-pub(super) fn refresh_script(
-    build_runner: &mut BuildRunner<'_, '_>,
-    unit: &Unit,
-) -> CargoResult<()> {
-    super::custom_build::read_previous_run(build_runner, unit);
-    let local = script_inputs(build_runner, unit);
-    build_runner.previous_runs.remove(unit);
-    build_runner.build_explicit_deps.remove(unit);
-    *build_runner.fingerprints[unit].local.lock().unwrap() = local?;
-    Ok(())
-}
-
 fn script_inputs(
-    build_runner: &mut BuildRunner<'_, '_>,
+    build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
+    deps: &BuildDeps,
 ) -> CargoResult<Vec<LocalFingerprint>> {
     let gen_local = build_script_local_fingerprints(build_runner, unit)?;
-    let deps = &build_runner.build_explicit_deps[unit];
     let local = (gen_local)(
         deps,
         Some(&|| {
@@ -1845,10 +1854,12 @@ fn calculate_run_custom_build(
     let previous = &build_runner.previous_runs[unit];
     let overridden = matches!(previous, PreviousRun::Overridden);
     let local = match previous {
-        // refresh_script installs the real inputs before execution. In
-        // particular, do not infer a whole-package scan from a busy lock.
+        // Install the real inputs at dispatch. In particular, do not
+        // infer a whole-package scan from a busy lock.
         PreviousRun::Unavailable => Vec::new(),
-        PreviousRun::Overridden | PreviousRun::Observed(_) => script_inputs(build_runner, unit)?,
+        PreviousRun::Overridden | PreviousRun::Observed(_) => {
+            script_inputs(build_runner, unit, &build_runner.build_explicit_deps[unit])?
+        }
     };
     let output = script_output_path(build_runner, unit);
 
@@ -1903,7 +1914,7 @@ type LocalFingerprintGenerator = Box<
 ///
 /// FIXME(#6779): Allow the worker to refresh the package fingerprint.
 fn build_script_local_fingerprints(
-    build_runner: &mut BuildRunner<'_, '_>,
+    build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
 ) -> CargoResult<LocalFingerprintGenerator> {
     assert!(unit.mode.is_run_custom_build());
@@ -1960,7 +1971,7 @@ fn build_script_local_fingerprints(
 /// Create a [`LocalFingerprint`] for an overridden build script.
 /// Returns None if it is not overridden.
 fn build_script_override_fingerprint(
-    build_runner: &mut BuildRunner<'_, '_>,
+    build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
 ) -> Option<LocalFingerprint> {
     // Build script output is only populated at this stage when it is
@@ -2077,8 +2088,10 @@ fn compare_old_fingerprint(
     hash_path: &Path,
     fingerprint: &Fingerprint,
     rebuild: RebuildPolicy,
+    stored: CargoResult<String>,
 ) -> FingerprintComparison {
-    let compare = _compare_old_fingerprint(hash_path, fingerprint);
+    let compare =
+        stored.and_then(|contents| _compare_old_fingerprint(hash_path, fingerprint, &contents));
 
     match compare.as_ref() {
         Ok(FingerprintComparison::Fresh) => {}
@@ -2114,9 +2127,8 @@ fn compare_old_fingerprint(
 fn _compare_old_fingerprint(
     old_hash_path: &Path,
     new_fingerprint: &Fingerprint,
+    old_fingerprint_short: &str,
 ) -> CargoResult<FingerprintComparison> {
-    let old_fingerprint_short = paths::read(old_hash_path)?;
-
     let new_hash = new_fingerprint.hash_u64();
 
     if util::to_hex(new_hash) == old_fingerprint_short && new_fingerprint.fs_status.up_to_date() {
