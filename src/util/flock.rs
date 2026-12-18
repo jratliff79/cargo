@@ -28,6 +28,106 @@ pub(crate) use self::imp::try_lock_exclusive;
 pub(crate) use self::imp::try_lock_shared;
 pub(crate) use self::imp::unlock;
 
+/// Mount classification of a lock directory or an opened lock file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LockMount {
+    Nfs,
+    Other,
+}
+
+impl LockMount {
+    pub(crate) fn for_path(path: &Path) -> Self {
+        if is_on_nfs_mount(path) {
+            Self::Nfs
+        } else {
+            Self::Other
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LockSkipReason {
+    NfsFile,
+    UnsupportedOperation,
+}
+
+/// Result of a single non-blocking probe.
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LockAttempt {
+    Acquired,
+    WouldBlock,
+    Skipped { reason: LockSkipReason },
+}
+
+impl LockAttempt {
+    fn into_best_effort(self, path: PathBuf, file: File) -> Option<FileLock> {
+        match self {
+            Self::Acquired | Self::Skipped { .. } => Some(FileLock {
+                f: Some(file),
+                path,
+            }),
+            Self::WouldBlock => None,
+        }
+    }
+}
+
+/// Keep any opened file alive with the layout. There is nothing to unlock.
+#[must_use]
+pub(crate) enum SkippedLock {
+    NfsRoot,
+    NfsFile { _file: File },
+    UnsupportedOperation { _file: File },
+}
+
+impl SkippedLock {
+    pub(crate) fn description(&self) -> &'static str {
+        match self {
+            Self::NfsRoot => "the directory is on NFS",
+            Self::NfsFile { .. } => "the lock file is on NFS",
+            Self::UnsupportedOperation { .. } => "the filesystem does not support locking",
+        }
+    }
+}
+
+/// A completed directory lock request. Only an acquired guard protects data.
+#[must_use]
+pub(crate) enum LockOpen {
+    Acquired { guard: FileLock },
+    Skipped { skipped: SkippedLock },
+}
+
+/// Keep the path until the caller selects the best-effort or typed interface.
+struct OpenedLock {
+    file: File,
+    path: PathBuf,
+    skip: Option<LockSkipReason>,
+}
+
+impl OpenedLock {
+    fn into_best_effort(self) -> FileLock {
+        FileLock {
+            f: Some(self.file),
+            path: self.path,
+        }
+    }
+
+    fn into_outcome(self) -> LockOpen {
+        let skipped = match self.skip {
+            None => {
+                return LockOpen::Acquired {
+                    guard: self.into_best_effort(),
+                };
+            }
+            Some(LockSkipReason::NfsFile) => SkippedLock::NfsFile { _file: self.file },
+            Some(LockSkipReason::UnsupportedOperation) => {
+                SkippedLock::UnsupportedOperation { _file: self.file }
+            }
+        };
+        LockOpen::Skipped { skipped }
+    }
+}
+
 /// A locked file.
 ///
 /// This provides access to file while holding a lock on the file. This type
@@ -245,13 +345,38 @@ impl Filesystem {
     where
         P: AsRef<Path>,
     {
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true);
-        let (path, f) = self.open(path.as_ref(), &opts, true)?;
-        acquire(gctx, msg, &path, &|| imp::try_lock_exclusive(&f), &|| {
-            imp::lock_exclusive(&f)
-        })?;
-        Ok(FileLock { f: Some(f), path })
+        Ok(self
+            .open_exclusive_create(path.as_ref(), gctx, msg)?
+            .into_best_effort())
+    }
+
+    /// Like [`Self::open_rw_exclusive_create`], preserving the reason for a skipped lock.
+    pub(crate) fn open_rw_exclusive_create_with_outcome<P: AsRef<Path>>(
+        &self,
+        path: P,
+        gctx: &GlobalContext,
+        msg: &str,
+    ) -> CargoResult<LockOpen> {
+        Ok(self
+            .open_exclusive_create(path.as_ref(), gctx, msg)?
+            .into_outcome())
+    }
+
+    fn open_exclusive_create(
+        &self,
+        path: &Path,
+        gctx: &GlobalContext,
+        msg: &str,
+    ) -> CargoResult<OpenedLock> {
+        let (path, file) = self.open_create(path)?;
+        let skip = acquire(
+            gctx,
+            msg,
+            &path,
+            &|| imp::try_lock_exclusive(&file),
+            &|| imp::lock_exclusive(&file),
+        )?;
+        Ok(OpenedLock { file, path, skip })
     }
 
     /// A non-blocking version of [`Filesystem::open_rw_exclusive_create`].
@@ -262,14 +387,9 @@ impl Filesystem {
         &self,
         path: P,
     ) -> CargoResult<Option<FileLock>> {
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true);
-        let (path, f) = self.open(path.as_ref(), &opts, true)?;
-        if try_acquire(&path, &|| imp::try_lock_exclusive(&f))? {
-            Ok(Some(FileLock { f: Some(f), path }))
-        } else {
-            Ok(None)
-        }
+        let (path, f) = self.open_create(path.as_ref())?;
+        let attempt = try_acquire(&path, &|| imp::try_lock_exclusive(&f))?;
+        Ok(attempt.into_best_effort(path, f))
     }
 
     /// Opens read-only shared access to a file, returning the locked version of a file.
@@ -308,13 +428,34 @@ impl Filesystem {
         gctx: &GlobalContext,
         msg: &str,
     ) -> CargoResult<FileLock> {
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true);
-        let (path, f) = self.open(path.as_ref(), &opts, true)?;
-        acquire(gctx, msg, &path, &|| imp::try_lock_shared(&f), &|| {
-            imp::lock_shared(&f)
+        Ok(self
+            .open_shared_create(path.as_ref(), gctx, msg)?
+            .into_best_effort())
+    }
+
+    /// Like [`Self::open_ro_shared_create`], preserving the reason for a skipped lock.
+    pub(crate) fn open_ro_shared_create_with_outcome<P: AsRef<Path>>(
+        &self,
+        path: P,
+        gctx: &GlobalContext,
+        msg: &str,
+    ) -> CargoResult<LockOpen> {
+        Ok(self
+            .open_shared_create(path.as_ref(), gctx, msg)?
+            .into_outcome())
+    }
+
+    fn open_shared_create(
+        &self,
+        path: &Path,
+        gctx: &GlobalContext,
+        msg: &str,
+    ) -> CargoResult<OpenedLock> {
+        let (path, file) = self.open_create(path)?;
+        let skip = acquire(gctx, msg, &path, &|| imp::try_lock_shared(&file), &|| {
+            imp::lock_shared(&file)
         })?;
-        Ok(FileLock { f: Some(f), path })
+        Ok(OpenedLock { file, path, skip })
     }
 
     /// A non-blocking version of [`Filesystem::open_ro_shared_create`].
@@ -325,14 +466,9 @@ impl Filesystem {
         &self,
         path: P,
     ) -> CargoResult<Option<FileLock>> {
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true);
-        let (path, f) = self.open(path.as_ref(), &opts, true)?;
-        if try_acquire(&path, &|| imp::try_lock_shared(&f))? {
-            Ok(Some(FileLock { f: Some(f), path }))
-        } else {
-            Ok(None)
-        }
+        let (path, f) = self.open_create(path.as_ref())?;
+        let attempt = try_acquire(&path, &|| imp::try_lock_shared(&f))?;
+        Ok(attempt.into_best_effort(path, f))
     }
 
     fn open(&self, path: &Path, opts: &OpenOptions, create: bool) -> CargoResult<(PathBuf, File)> {
@@ -353,6 +489,14 @@ impl Filesystem {
             .with_context(|| format!("failed to open: {}", path.display()))?;
         Ok((path, f))
     }
+
+    fn open_create(&self, path: &Path) -> CargoResult<(PathBuf, File)> {
+        self.open(
+            path,
+            OpenOptions::new().read(true).write(true).create(true),
+            true,
+        )
+    }
 }
 
 impl PartialEq<Path> for Filesystem {
@@ -367,7 +511,18 @@ impl PartialEq<Filesystem> for Path {
     }
 }
 
-fn try_acquire(path: &Path, lock_try: &dyn Fn() -> Result<(), TryLockError>) -> CargoResult<bool> {
+fn try_acquire(
+    path: &Path,
+    lock_try: &dyn Fn() -> Result<(), TryLockError>,
+) -> CargoResult<LockAttempt> {
+    try_acquire_on_mount(path, LockMount::for_path(path), lock_try)
+}
+
+fn try_acquire_on_mount(
+    path: &Path,
+    mount: LockMount,
+    lock_try: &dyn Fn() -> Result<(), TryLockError>,
+) -> CargoResult<LockAttempt> {
     // File locking on Unix is currently implemented via `flock`, which is known
     // to be broken on NFS. We could in theory just ignore errors that happen on
     // NFS, but apparently the failure mode [1] for `flock` on NFS is **blocking
@@ -378,18 +533,22 @@ fn try_acquire(path: &Path, lock_try: &dyn Fn() -> Result<(), TryLockError>) -> 
     // there anyway.
     //
     // [1]: https://github.com/rust-lang/cargo/issues/2615
-    if is_on_nfs_mount(path) {
+    if mount == LockMount::Nfs {
         tracing::debug!("{path:?} appears to be an NFS mount, not trying to lock");
-        return Ok(true);
+        return Ok(LockAttempt::Skipped {
+            reason: LockSkipReason::NfsFile,
+        });
     }
 
     match lock_try() {
-        Ok(()) => Ok(true),
+        Ok(()) => Ok(LockAttempt::Acquired),
 
         // In addition to ignoring NFS which is commonly not working we also
         // just ignore locking on filesystems that look like they don't
         // implement file locking.
-        Err(TryLockError::Error(e)) if error_unsupported(&e) => Ok(true),
+        Err(TryLockError::Error(e)) if error_unsupported(&e) => Ok(LockAttempt::Skipped {
+            reason: LockSkipReason::UnsupportedOperation,
+        }),
 
         Err(TryLockError::Error(e)) => {
             let e = anyhow::Error::from(e);
@@ -397,7 +556,7 @@ fn try_acquire(path: &Path, lock_try: &dyn Fn() -> Result<(), TryLockError>) -> 
             Err(e.context(cx))
         }
 
-        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(LockAttempt::WouldBlock),
     }
 }
 
@@ -414,20 +573,22 @@ fn try_acquire(path: &Path, lock_try: &dyn Fn() -> Result<(), TryLockError>) -> 
 /// status message based on `msg` to [`GlobalContext`]'s shell, and then use `block` to
 /// block waiting to acquire a lock.
 ///
-/// Returns an error if the lock could not be acquired or if any error other
-/// than a contention error happens.
+/// Returns a reason only when the initial probe skipped locking. A failed
+/// wait is always an error, even when the wait reports unsupported locking.
 fn acquire(
     gctx: &GlobalContext,
     msg: &str,
     path: &Path,
     lock_try: &dyn Fn() -> Result<(), TryLockError>,
     lock_block: &dyn Fn() -> io::Result<()>,
-) -> CargoResult<()> {
+) -> CargoResult<Option<LockSkipReason>> {
     // Ensure `shell` is not already in use,
     // regardless of whether we hit contention or not
     gctx.debug_assert_shell_not_borrowed();
-    if try_acquire(path, lock_try)? {
-        return Ok(());
+    match try_acquire(path, lock_try)? {
+        LockAttempt::Acquired => return Ok(None),
+        LockAttempt::Skipped { reason } => return Ok(Some(reason)),
+        LockAttempt::WouldBlock => {}
     }
 
     let msg = if gctx.extra_verbose() {
@@ -440,7 +601,7 @@ fn acquire(
         .status_with_color("Blocking", &msg, &style::NOTE)?;
 
     lock_block().with_context(|| format!("failed to lock file: {}", path.display()))?;
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
@@ -585,5 +746,273 @@ mod imp {
     fn is_would_block(error: &io::Error) -> bool {
         matches!(error.raw_os_error(), Some(libc::EACCES | libc::EAGAIN))
             || error.kind() == io::ErrorKind::WouldBlock
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use cargo_util_terminal::Shell;
+
+    pub(crate) fn context(root: &Path) -> GlobalContext {
+        let mut gctx = GlobalContext::new(Shell::new(), root.to_owned(), root.join("home"));
+        gctx.set_search_stop_path(root);
+        gctx.set_env(Default::default());
+        gctx
+    }
+
+    /// Contention tests require a filesystem that implements file locking.
+    pub(crate) fn locking_supported(root: &Path) -> bool {
+        let file = tempfile::NamedTempFile::new_in(root).unwrap();
+        match try_acquire(file.path(), &|| imp::try_lock_exclusive(file.as_file())).unwrap() {
+            LockAttempt::Acquired => true,
+            LockAttempt::Skipped { .. } => {
+                eprintln!("file locking is unavailable in {}", root.display());
+                false
+            }
+            LockAttempt::WouldBlock => panic!("a private lock is already held"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cargo_util_terminal::Shell;
+    use std::cell::Cell;
+    use std::fs;
+
+    #[test]
+    fn directory_lock_compatibility_helpers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Filesystem::new(tmp.path().to_owned());
+        let gctx = test_support::context(tmp.path());
+        let path = tmp.path().join("lock");
+        for reason in [
+            LockSkipReason::NfsFile,
+            LockSkipReason::UnsupportedOperation,
+        ] {
+            let opened = OpenedLock {
+                file: File::create(&path).unwrap(),
+                path: path.clone(),
+                skip: Some(reason),
+            };
+            assert_eq!(opened.into_best_effort().path(), path);
+            let attempt = LockAttempt::Skipped { reason };
+            assert_eq!(
+                attempt
+                    .into_best_effort(path.clone(), File::open(&path).unwrap())
+                    .unwrap()
+                    .path(),
+                path
+            );
+        }
+        if !test_support::locking_supported(tmp.path()) {
+            return;
+        }
+        let shared = dir
+            .open_ro_shared_create("lock", &gctx, "build directory")
+            .unwrap();
+        assert_eq!(shared.path(), path);
+        assert_eq!(
+            dir.open_ro_shared("lock", &gctx, "build directory")
+                .unwrap()
+                .path(),
+            path
+        );
+        assert!(dir.try_open_ro_shared_create("lock").unwrap().is_some());
+        // Solaris uses process-wide fcntl locks.
+        if !cfg!(target_os = "solaris") {
+            assert!(dir.try_open_rw_exclusive_create("lock").unwrap().is_none());
+        }
+        drop(shared);
+        let exclusive = dir
+            .open_rw_exclusive_create("lock", &gctx, "build directory")
+            .unwrap();
+        if !cfg!(target_os = "solaris") {
+            assert!(dir.try_open_ro_shared_create("lock").unwrap().is_none());
+        }
+        drop(exclusive);
+        assert!(dir.try_open_rw_exclusive_create("lock").unwrap().is_some());
+    }
+
+    #[test]
+    fn directory_lock_contention_preserves_diagnostics() {
+        let tmp = tempfile::tempdir().unwrap();
+        if LockMount::for_path(tmp.path()) == LockMount::Nfs {
+            return;
+        }
+        for verbose in [0, 2] {
+            let path = tmp.path().join("lock");
+            let log = tmp.path().join("stderr");
+            let mut gctx = test_support::context(tmp.path());
+            gctx.configure(verbose, false, None, false, false, false, &None, &[], &[])
+                .unwrap();
+            *gctx.shell() = Shell::from_write(Box::new(File::create(&log).unwrap()));
+            let file = File::create(&path).unwrap();
+            let waits = Cell::new(0);
+            let wait = || {
+                waits.set(waits.get() + 1);
+                Ok(())
+            };
+            let label = "artifact directory";
+            assert_eq!(
+                acquire(&gctx, label, &path, &|| Ok(()), &wait).unwrap(),
+                None
+            );
+            assert_eq!(waits.get(), 0);
+            assert!(fs::read(&log).unwrap().is_empty());
+            let skip = acquire(
+                &gctx,
+                label,
+                &path,
+                &|| Err(TryLockError::WouldBlock),
+                &wait,
+            )
+            .unwrap();
+            assert_eq!(waits.get(), 1);
+            let stderr = fs::read_to_string(&log).unwrap();
+            assert_eq!(stderr.lines().count(), 1);
+            assert!(stderr.contains("Blocking waiting for file lock on artifact directory"));
+            assert_eq!(
+                stderr.contains(&format!("({})", path.display())),
+                verbose == 2
+            );
+            assert!(matches!(
+                OpenedLock { file, path, skip }.into_outcome(),
+                LockOpen::Acquired { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn directory_lock_open_and_permission_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        if LockMount::for_path(tmp.path()) == LockMount::Nfs {
+            return;
+        }
+        let dir = Filesystem::new(tmp.path().to_owned());
+        let gctx = test_support::context(tmp.path());
+        let err = dir
+            .open_rw_exclusive_create_with_outcome(".", &gctx, "build directory")
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains(&tmp.path().display().to_string()));
+        let path = tmp.path().join("lock");
+        let denied = || Err(TryLockError::Error(io::ErrorKind::PermissionDenied.into()));
+        let err =
+            acquire(&gctx, "build directory", &path, &denied, &|| unreachable!()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("failed to lock file: {}", path.display())
+        );
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn directory_lock_skipped_after_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("lock");
+        let file = File::create(&path).unwrap();
+        let attempt =
+            try_acquire_on_mount(&path, LockMount::Nfs, &|| panic!("probe on NFS")).unwrap();
+        let LockAttempt::Skipped { reason } = attempt else {
+            panic!("expected skip")
+        };
+        let opened = OpenedLock {
+            file,
+            path,
+            skip: Some(reason),
+        };
+        let LockOpen::Skipped {
+            skipped: SkippedLock::NfsFile { _file: file },
+        } = opened.into_outcome()
+        else {
+            panic!("expected retained NFS file");
+        };
+        file.metadata().unwrap();
+    }
+
+    #[test]
+    fn directory_lock_unsupported_after_contention() {
+        let tmp = tempfile::tempdir().unwrap();
+        if LockMount::for_path(tmp.path()) == LockMount::Nfs {
+            return;
+        }
+        let path = tmp.path().join("lock");
+        let gctx = test_support::context(tmp.path());
+        *gctx.shell() = Shell::from_write(Box::new(io::sink()));
+        let err = acquire(
+            &gctx,
+            "build directory",
+            &path,
+            &|| Err(TryLockError::WouldBlock),
+            &|| Err(io::ErrorKind::Unsupported.into()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("failed to lock file: {}", path.display())
+        );
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
+
+    #[test]
+    fn directory_lock_unsupported_operation() {
+        let tmp = tempfile::tempdir().unwrap();
+        if LockMount::for_path(tmp.path()) == LockMount::Nfs {
+            return;
+        }
+        let path = tmp.path().join("lock");
+        let file = File::create(&path).unwrap();
+        let gctx = test_support::context(tmp.path());
+        let unsupported = || Err(TryLockError::Error(io::ErrorKind::Unsupported.into()));
+        let skip = acquire(&gctx, "build directory", &path, &unsupported, &|| {
+            panic!("unexpected wait")
+        })
+        .unwrap();
+        let opened = OpenedLock { file, path, skip };
+        let LockOpen::Skipped {
+            skipped: SkippedLock::UnsupportedOperation { _file: file },
+        } = opened.into_outcome()
+        else {
+            panic!("expected retained file without a lock");
+        };
+        file.metadata().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropping_skipped_file_does_not_unlock() {
+        let tmp = tempfile::tempdir().unwrap();
+        if !test_support::locking_supported(tmp.path()) {
+            return;
+        }
+        for reason in [
+            LockSkipReason::NfsFile,
+            LockSkipReason::UnsupportedOperation,
+        ] {
+            let dir = Filesystem::new(tmp.path().to_owned());
+            let path = tmp.path().join("lock");
+            // A duplicate keeps the same flock alive unless drop explicitly unlocks it.
+            let file = File::create(&path).unwrap();
+            imp::try_lock_exclusive(&file).unwrap();
+            let duplicate = file.try_clone().unwrap();
+            let opened = OpenedLock {
+                file,
+                path,
+                skip: Some(reason),
+            };
+            drop(opened.into_outcome());
+            assert!(dir.try_open_ro_shared_create("lock").unwrap().is_none());
+            imp::unlock(&duplicate).unwrap();
+            assert!(dir.try_open_ro_shared_create("lock").unwrap().is_some());
+        }
     }
 }

@@ -120,8 +120,8 @@ use cargo_util::paths;
 
 use crate::GlobalContext;
 use crate::compiler::CompileTarget;
-use crate::util::flock::is_on_nfs_mount;
-use crate::util::{CargoResult, FileLock};
+use crate::util::flock::{LockMount, LockOpen, SkippedLock};
+use crate::util::{CargoResult, FileLock, Filesystem};
 use crate::workspace::Workspace;
 
 /// How the runner coordinates writes to intermediate outputs.
@@ -148,6 +148,62 @@ pub(crate) enum ArtifactDirUse {
     Exclusive,
 }
 
+/// Access actually obtained for this build destination.
+#[must_use]
+pub(super) enum BuildDirAccess {
+    Shared { _guard: FileLock },
+    Exclusive { _guard: FileLock },
+    Skipped { skipped: SkippedLock },
+}
+
+/// The root and the lock file may reside on different mounts. Skip opening
+/// entirely for an NFS root, otherwise the file still needs its own check.
+struct LockDir<'a> {
+    dir: &'a Filesystem,
+    description: &'static str,
+    mount: LockMount,
+    gctx: &'a GlobalContext,
+}
+
+impl LockDir<'_> {
+    fn build_access(&self, request: BuildDirUse) -> CargoResult<BuildDirAccess> {
+        let path = ".cargo-build-lock";
+        Ok(match request {
+            BuildDirUse::Exclusive => match self.exclusive(path)? {
+                LockOpen::Acquired { guard } => BuildDirAccess::Exclusive { _guard: guard },
+                LockOpen::Skipped { skipped } => BuildDirAccess::Skipped { skipped },
+            },
+            BuildDirUse::FineGrained => match self.shared(path)? {
+                LockOpen::Acquired { guard } => BuildDirAccess::Shared { _guard: guard },
+                LockOpen::Skipped { skipped } => BuildDirAccess::Skipped { skipped },
+            },
+        })
+    }
+
+    fn exclusive(&self, path: &str) -> CargoResult<LockOpen> {
+        self.open(|| {
+            self.dir
+                .open_rw_exclusive_create_with_outcome(path, self.gctx, self.description)
+        })
+    }
+
+    fn open(&self, acquire: impl FnOnce() -> CargoResult<LockOpen>) -> CargoResult<LockOpen> {
+        match self.mount {
+            LockMount::Nfs => Ok(LockOpen::Skipped {
+                skipped: SkippedLock::NfsRoot,
+            }),
+            LockMount::Other => acquire(),
+        }
+    }
+
+    fn shared(&self, path: &str) -> CargoResult<LockOpen> {
+        self.open(|| {
+            self.dir
+                .open_ro_shared_create_with_outcome(path, self.gctx, self.description)
+        })
+    }
+}
+
 /// Contains the paths of all target output locations.
 ///
 /// See module docs for more information.
@@ -155,7 +211,7 @@ pub struct Layout {
     artifact_dir: Option<ArtifactDirLayout>,
     build_dir: BuildDirLayout,
     /// Result of requesting shared access to the legacy artifact lock, even for checks.
-    _legacy_lock: Option<FileLock>,
+    _legacy_lock: LockOpen,
 }
 
 impl Layout {
@@ -196,47 +252,32 @@ impl Layout {
         // actual destination (sub)subdirectory.
         paths::create_dir_all(dest.as_path_unlocked())?;
 
-        let build_dir_lock = if is_on_nfs_mount(build_root.as_path_unlocked()) {
-            None
-        } else {
-            Some(match build_dir_use {
-                BuildDirUse::FineGrained => build_dest.open_ro_shared_create(
-                    ".cargo-build-lock",
-                    ws.gctx(),
-                    "build directory",
-                )?,
-                BuildDirUse::Exclusive => build_dest.open_rw_exclusive_create(
-                    ".cargo-build-lock",
-                    ws.gctx(),
-                    "build directory",
-                )?,
-            })
-        };
+        let build_mount = LockMount::for_path(build_root.as_path_unlocked());
+        let access = LockDir {
+            dir: &build_dest,
+            description: "build directory",
+            mount: build_mount,
+            gctx: ws.gctx(),
+        }
+        .build_access(build_dir_use)?;
         let build_root = build_root.into_path_unlocked();
         let build_dest = build_dest.as_path_unlocked();
 
-        // We take a shared lock on `.cargo-lock` to make sure we don't run concurrently with
-        // older versions of Cargo (including tools that use Cargo as a library) that don't support
-        // `.cargo-build-lock`.
-        let lock = if is_on_nfs_mount(root.as_path_unlocked()) {
-            None
-        } else {
-            Some(dest.open_ro_shared_create(".cargo-lock", ws.gctx(), "artifact directory")?)
-        };
-
-        let artifact_dir = if artifact_dir_use == ArtifactDirUse::Exclusive {
-            // For now we don't do any more finer-grained locking on the artifact
-            // directory, so just lock the entire thing for the duration of this
-            // compile.
-            let artifact_dir_lock = if is_on_nfs_mount(root.as_path_unlocked()) {
-                None
+        let artifact_locks = LockDir {
+            dir: &dest,
+            description: "artifact directory",
+            mount: if root.as_path_unlocked() == build_root {
+                build_mount
             } else {
-                Some(dest.open_rw_exclusive_create(
-                    ".cargo-artifact-lock",
-                    ws.gctx(),
-                    "artifact directory",
-                )?)
-            };
+                LockMount::for_path(root.as_path_unlocked())
+            },
+            gctx: ws.gctx(),
+        };
+        // Coordinate with older Cargo versions and library clients that only
+        // know about `.cargo-lock` and take it exclusively.
+        let legacy_lock = artifact_locks.shared(".cargo-lock")?;
+        let artifact_dir = if artifact_dir_use == ArtifactDirUse::Exclusive {
+            let artifact_dir_lock = artifact_locks.exclusive(".cargo-artifact-lock")?;
             let root = root.into_path_unlocked();
             let dest = dest.into_path_unlocked();
             Some(ArtifactDirLayout {
@@ -256,9 +297,9 @@ impl Layout {
                 build: build_dest.join("build"),
                 incremental: build_dest.join("incremental"),
                 tmp: build_root.join("tmp"),
-                _lock: build_dir_lock,
+                access,
             },
-            _legacy_lock: lock,
+            _legacy_lock: legacy_lock,
         })
     }
 
@@ -296,7 +337,7 @@ pub struct ArtifactDirLayout {
     /// The directory for --timings output
     timings: PathBuf,
     /// Result of requesting exclusive access to `.cargo-artifact-lock`.
-    _lock: Option<FileLock>,
+    _lock: LockOpen,
 }
 
 impl ArtifactDirLayout {
@@ -334,13 +375,20 @@ pub struct BuildDirLayout {
     incremental: PathBuf,
     /// The directory for temporary data of integration tests and benches
     tmp: PathBuf,
-    /// Lock on `.cargo-build-lock`, even when both roots coincide.
-    _lock: Option<FileLock>,
+    /// Access obtained for `.cargo-build-lock`, even when both roots coincide.
+    access: BuildDirAccess,
 }
 
 impl BuildDirLayout {
+    pub(super) fn access(&self) -> &BuildDirAccess {
+        &self.access
+    }
+
     /// Makes sure all directories stored in the Layout exist on the filesystem.
     pub fn prepare(&mut self) -> CargoResult<()> {
+        if let BuildDirAccess::Skipped { skipped } = self.access() {
+            tracing::debug!(path = %self.build.display(), "skipped build directory lock: {}", skipped.description());
+        }
         paths::create_dir_all(&self.incremental)?;
         paths::create_dir_all(&self.build)?;
 
@@ -415,5 +463,59 @@ impl SharedStorageLayout {
     /// Returns the path of the last-used timestamp for the build manifest with the given hash.
     pub fn build_index_entry(&self, hash: &str) -> PathBuf {
         self.build_index.join(&hash[..2]).join(&hash[2..])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_lock_skipped_before_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Filesystem::new(tmp.path().to_owned());
+        let gctx = crate::util::flock::test_support::context(tmp.path());
+        let nfs = LockDir {
+            dir: &dir,
+            description: "build directory",
+            mount: LockMount::Nfs,
+            gctx: &gctx,
+        };
+        for result in [
+            nfs.shared(".cargo-lock"),
+            nfs.exclusive(".cargo-artifact-lock"),
+        ] {
+            assert!(matches!(
+                result.unwrap(),
+                LockOpen::Skipped {
+                    skipped: SkippedLock::NfsRoot
+                }
+            ));
+        }
+        for request in [BuildDirUse::Exclusive, BuildDirUse::FineGrained] {
+            assert!(matches!(
+                nfs.build_access(request).unwrap(),
+                BuildDirAccess::Skipped {
+                    skipped: SkippedLock::NfsRoot
+                }
+            ));
+        }
+        assert!(tmp.path().read_dir().unwrap().next().is_none());
+
+        if !crate::util::flock::test_support::locking_supported(tmp.path()) {
+            return;
+        }
+        let local = LockDir {
+            mount: LockMount::Other,
+            ..nfs
+        };
+        assert!(matches!(
+            local.build_access(BuildDirUse::Exclusive).unwrap(),
+            BuildDirAccess::Exclusive { .. }
+        ));
+        assert!(matches!(
+            local.build_access(BuildDirUse::FineGrained).unwrap(),
+            BuildDirAccess::Shared { .. }
+        ));
     }
 }
