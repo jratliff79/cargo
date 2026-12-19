@@ -84,6 +84,12 @@ enum Fetch {
 
 /// A single worker owns the connection. Fetches write only to private files.
 trait Tier: Send {
+    /// Open an independent reader in the same trust domain. Only the
+    /// original worker negotiates startup or publishes data.
+    fn reader(&self) -> Option<Box<dyn Tier>> {
+        None
+    }
+
     /// Stable repository identity. Read-only tiers have no upload destination.
     fn repository(&mut self) -> CargoResult<Option<ContentHash>>;
     fn get(&mut self, blob: Blob, into: &mut File) -> CargoResult<Fetch>;

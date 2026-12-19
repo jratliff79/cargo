@@ -32,6 +32,10 @@ fn copy(blob: Blob, path: &Path, dest: &mut File) -> CargoResult<Fetch> {
 }
 
 impl Tier for Directory {
+    fn reader(&self) -> Option<Box<dyn Tier>> {
+        Some(Box::new(Self::new(&self.layout.root)))
+    }
+
     fn repository(&mut self) -> CargoResult<Option<ContentHash>> {
         // Replacing a directory at the same path starts a new trust domain.
         let path = self.layout.root.join(".repository");

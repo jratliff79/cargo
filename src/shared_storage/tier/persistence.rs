@@ -33,6 +33,7 @@ const MAX_KEYS: usize = 128;
 /// Hand the first few results back before starting the scheduler. Later
 /// results are useful only if they arrive before their command starts.
 const INITIAL_LOOKUPS: usize = 4;
+const MAX_READERS: usize = 4;
 const MAX_UPLOADED: usize = 4096;
 const CHANNEL: usize = 32;
 
@@ -180,7 +181,8 @@ enum Delivery {
 enum Work {
     Fetch {
         keys: Vec<LookupKey>,
-        interested: Box<dyn Fn(&Candidate) -> bool + Send>,
+        readers: usize,
+        interested: Box<dyn Fn(&Candidate) -> bool + Send + Sync>,
         deadline: Instant,
         reply: SyncSender<Ready>,
     },
@@ -226,6 +228,18 @@ struct Totals {
 }
 
 impl Totals {
+    fn add_reads(&mut self, other: Self) {
+        self.prefetched += other.prefetched;
+        self.misses += other.misses;
+        self.unavailable += other.unavailable;
+        self.invalid += other.invalid;
+        self.cancelled += other.cancelled;
+        self.index_reads += other.index_reads;
+        self.blob_reads += other.blob_reads;
+        self.io_time += other.io_time;
+        self.bytes_read += other.bytes_read;
+    }
+
     fn failure(&mut self, error: &anyhow::Error) {
         let kind = error.downcast_ref::<io::Error>().map(io::Error::kind);
         match kind {
@@ -396,7 +410,7 @@ impl Persistence {
     }
 
     pub(crate) fn prefetch(&self, store: &Store, keys: impl Iterator<Item = LookupKey>) {
-        self.prefetch_matching(store, keys, |_| true);
+        self.prefetch_matching(store, keys, 1, |_| true);
     }
 
     /// Filter before moving any payload. The consumer still rechecks all
@@ -405,13 +419,15 @@ impl Persistence {
         &self,
         store: &Store,
         keys: impl Iterator<Item = LookupKey>,
-        interested: impl Fn(&Candidate) -> bool + Send + 'static,
+        jobs: u32,
+        interested: impl Fn(&Candidate) -> bool + Send + Sync + 'static,
     ) {
         let deadline = Instant::now() + PREFETCH;
         let keys = keys.unique().take(MAX_KEYS).collect();
         let (reply, results) = mpsc::sync_channel(0);
         let task = Work::Fetch {
             keys,
+            readers: (jobs as usize).clamp(1, MAX_READERS),
             interested: Box::new(interested),
             deadline,
             reply,
@@ -463,6 +479,103 @@ impl Drop for Persistence {
     }
 }
 
+/// One invocation supplies a fixed deadline and predicate to every
+/// connection. Readers share neither file handles nor transport state.
+struct Lookups<'a> {
+    store: &'a Store,
+    interested: &'a (dyn Fn(&Candidate) -> bool + Sync),
+    deadline: Instant,
+    cancelled: &'a OnceLock<()>,
+    stop: &'a OnceLock<Instant>,
+}
+
+impl Lookups<'_> {
+    fn expired(&self) -> bool {
+        self.cancelled.get().is_some() || Instant::now() >= self.deadline
+    }
+
+    fn read(
+        &self,
+        tier: &mut dyn Tier,
+        keys: impl Iterator<Item = LookupKey>,
+        reply: Option<&SyncSender<Ready>>,
+        totals: &mut Totals,
+    ) {
+        let mut uploaded = BTreeSet::new();
+        for key in keys {
+            if self.expired() {
+                break;
+            }
+            let mut transfer = Transfer {
+                tier,
+                totals,
+                uploaded: &mut uploaded,
+                stop: self.stop,
+                deadline: Some(self.deadline),
+                operations: 0,
+            };
+            match fetch(&mut transfer, self.store, key, self.interested) {
+                Ok(_) if self.expired() => {
+                    totals.cancelled += 1;
+                    break;
+                }
+                Ok(index) if index.candidates.is_empty() => totals.misses += 1,
+                Ok(index) => {
+                    let ready = Ready { key, index };
+                    if let Some(reply) = reply {
+                        if reply.send(ready).is_err() {
+                            totals.cancelled += 1;
+                            break;
+                        }
+                    } else {
+                        ready.import(self.store);
+                    }
+                    totals.prefetched += 1;
+                }
+                Err(error) => {
+                    totals.failure(&error);
+                    tracing::debug!("storage lookup failed");
+                }
+            }
+        }
+    }
+
+    fn background(
+        &self,
+        tier: &mut dyn Tier,
+        keys: &[LookupKey],
+        readers: usize,
+        totals: &mut Totals,
+    ) {
+        let next = AtomicUsize::new(0);
+        let claim = || keys.get(next.fetch_add(1, Ordering::Relaxed)).copied();
+        std::thread::scope(|scope| {
+            let mut helpers = Vec::new();
+            for _ in 1..readers.min(keys.len()) {
+                let Some(mut reader) = tier.reader() else {
+                    break;
+                };
+                let worker = std::thread::Builder::new().name("cargo-storage-read".into());
+                let Ok(handle) = worker.spawn_scoped(scope, move || {
+                    let mut stats = Totals::default();
+                    self.read(reader.as_mut(), std::iter::from_fn(claim), None, &mut stats);
+                    stats
+                }) else {
+                    break;
+                };
+                helpers.push(handle);
+            }
+            self.read(tier, std::iter::from_fn(claim), None, totals);
+            for helper in helpers {
+                match helper.join() {
+                    Ok(stats) => totals.add_reads(stats),
+                    Err(_) => totals.unavailable += 1,
+                }
+            }
+        });
+    }
+}
+
 struct Worker {
     store: Arc<Store>,
     outbox: Arc<OnceLock<Outbox>>,
@@ -503,54 +616,23 @@ impl Worker {
                 Work::Fetch {
                     keys,
                     interested,
+                    readers,
                     deadline,
                     reply,
                 } => {
-                    let mut reply = Some(reply);
-                    for (position, key) in keys.into_iter().enumerate() {
-                        if position == INITIAL_LOOKUPS {
-                            // Closing the channel releases the planner. No
-                            // unit writer or jobserver slot waits on the tail.
-                            reply.take();
-                        }
-                        if Instant::now() >= deadline || self.cancelled.get().is_some() {
-                            break;
-                        }
-                        let mut transfer = Transfer {
-                            tier,
-                            totals: &mut self.totals,
-                            uploaded: &mut self.uploaded,
-                            stop: &self.stop,
-                            deadline: Some(deadline),
-                            operations: 0,
-                        };
-                        match fetch(&mut transfer, &self.store, key, &interested) {
-                            Ok(_)
-                                if Instant::now() >= deadline || self.cancelled.get().is_some() =>
-                            {
-                                self.totals.cancelled += 1;
-                                break;
-                            }
-                            Ok(index) if index.candidates.is_empty() => self.totals.misses += 1,
-                            Ok(index) => {
-                                let ready = Ready { key, index };
-                                if let Some(reply) = &reply {
-                                    if reply.send(ready).is_err() {
-                                        self.totals.cancelled += 1;
-                                        break;
-                                    }
-                                } else {
-                                    // Merge only into the shared store. The compiler
-                                    // validates the candidate before installation.
-                                    ready.import(&self.store);
-                                }
-                                self.totals.prefetched += 1;
-                            }
-                            Err(error) => {
-                                self.totals.failure(&error);
-                                tracing::debug!("storage lookup failed");
-                            }
-                        }
+                    let batch = Lookups {
+                        store: &self.store,
+                        deadline,
+                        interested: &interested,
+                        cancelled: &self.cancelled,
+                        stop: &self.stop,
+                    };
+                    let (first, remaining) = keys.split_at(keys.len().min(INITIAL_LOOKUPS));
+                    batch.read(tier, first.iter().copied(), Some(&reply), &mut self.totals);
+                    // Release the planner. No writer or jobserver slot waits on the tail.
+                    drop(reply);
+                    if !remaining.is_empty() && !batch.expired() {
+                        batch.background(tier, remaining, readers, &mut self.totals);
                     }
                 }
                 Work::Publish(path) => self.deliver(tier, &path),
@@ -619,6 +701,7 @@ mod tests {
         queue
             .try_send(Work::Fetch {
                 keys: vec![key],
+                readers: 1,
                 interested: Box::new(|_| true),
                 deadline: Instant::now() + Duration::from_secs(30),
                 reply,
@@ -632,6 +715,31 @@ mod tests {
         assert_eq!(totals.cancelled, 1);
         assert!(store.object_present(ContentHash::of_bytes(b"payload")));
         assert!(store.current_index(key)?.candidates.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_readers_claim_each_key_once() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(&tmp.path().join("local"))?;
+        let mut tier = Directory::new(&tmp.path().join("remote"));
+        let keys: Vec<_> = (0..33_u32)
+            .map(|n| LookupKey::from_hash(ContentHash::of_bytes(&n.to_le_bytes())))
+            .collect();
+        let batch = Lookups {
+            store: &store,
+            interested: &|_| true,
+            deadline: Instant::now() + Duration::from_secs(30),
+            cancelled: &OnceLock::new(),
+            stop: &OnceLock::new(),
+        };
+        for readers in [1, MAX_READERS] {
+            let mut totals = Totals::default();
+            batch.background(&mut tier, &keys, readers, &mut totals);
+            assert_eq!(totals.index_reads, keys.len());
+            assert_eq!(totals.misses, keys.len());
+            assert_eq!(totals.index_writes, 0);
+        }
         Ok(())
     }
 
@@ -651,9 +759,13 @@ mod tests {
         let worker = Persistence::spawn(store.clone(), path, Box::new(remote))?;
         let (resume, hold) = mpsc::channel();
         let (started, waiting) = mpsc::channel();
-        worker.prefetch_matching(&store, keys.into_iter(), move |_| {
+        let hold = Mutex::new(hold);
+        worker.prefetch_matching(&store, keys.into_iter(), 1, move |_| {
             started.send(()).unwrap();
-            hold.recv_timeout(Duration::from_secs(5)).unwrap();
+            hold.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
             true
         });
         waiting.recv_timeout(Duration::from_secs(5))?;

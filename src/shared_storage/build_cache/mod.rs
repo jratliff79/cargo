@@ -116,6 +116,7 @@ impl UnitCache {
                         |_| tracing::trace!(target = %unit.target.name(), "build cache lookup"),
                     )
             });
+            let jobs = runner.bcx.build_config.jobs;
             // Script directives and [env] can override the inherited
             // environment. Defer those decisions to the prepared command.
             if runner.bcx.gctx.env_config().is_ok_and(|env| env.is_empty())
@@ -126,11 +127,11 @@ impl UnitCache {
                     .any(|unit| unit.mode.is_run_custom_build())
             {
                 let inherited = runner.bcx.gctx.env_snapshot();
-                tier.prefetch_matching(&self.store, keys, move |candidate| {
+                tier.prefetch_matching(&self.store, keys, jobs, move |candidate| {
                     matches_inherited_env(candidate, &inherited)
                 });
             } else {
-                tier.prefetch(&self.store, keys);
+                tier.prefetch_matching(&self.store, keys, jobs, |_| true);
             }
         }
     }

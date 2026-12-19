@@ -2234,8 +2234,9 @@ Use `-v` to see which commands actually run. With
 lookups, hashing and storage transfers. At shutdown the storage worker
 reports bytes read and written, uploads, misses, conflicts, cancellations
 and pending work. Read and write counts include completed index and blob
-operations, including absent keys and conflicting writes. I/O time includes
-failed operations. Bytes count payloads, excluding transport framing.
+operations, including absent keys and conflicting writes. I/O time sums the
+time spent on each operation, including failures. At most four concurrent
+readers prefetch later results, bounded by the build's job count. Bytes count payloads, excluding transport framing.
 A prefetch only makes a candidate available for checking.
 The `build cache summary` reports compiler and script hits after installation
 and misses when an eligible request falls back to execution. Locally fresh
