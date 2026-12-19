@@ -36,6 +36,43 @@ use crate::CargoResult;
 use crate::ops::CleanContext;
 use crate::workspace::gc::GcOpts;
 
+/// Logical sizes and counts of the records managed by local storage GC.
+/// Staging, locks and provider data are excluded.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct StorageReport {
+    build_roots: usize,
+    named_roots: usize,
+    objects: usize,
+    manifests: usize,
+    content_bytes: u64,
+}
+
+/// Sample one consistent, idle store without opening a provider or decoding
+/// user-controlled manifests. Never create a missing cache for a report.
+pub fn report(root: &Path) -> CargoResult<StorageReport> {
+    if !root.try_exists()? {
+        return Ok(StorageReport::default());
+    }
+    check_directory(root)?;
+    let layout = SharedStorageLayout::new(root);
+    let Some(_exclusive) = locking::try_lock_exclusive(&layout.gc_lock)? else {
+        anyhow::bail!("shared storage is in use, try again when builds have finished");
+    };
+    let objects = entries(&layout.objects)?;
+    let manifests = entries(&layout.manifests)?;
+    let mut content_bytes = 0u64;
+    for path in objects.values().chain(manifests.values()) {
+        content_bytes = content_bytes.saturating_add(path.symlink_metadata()?.len());
+    }
+    Ok(StorageReport {
+        build_roots: entries(&layout.build_index)?.len(),
+        named_roots: entries_with_suffix(&layout.index, ".json")?.len(),
+        objects: objects.len(),
+        manifests: manifests.len(),
+        content_bytes,
+    })
+}
+
 /// Collect shared storage without holding the package cache lock.
 pub fn collect(root: &Path, opts: &GcOpts, clean: &mut CleanContext<'_>) -> CargoResult<()> {
     if !root.try_exists()? {

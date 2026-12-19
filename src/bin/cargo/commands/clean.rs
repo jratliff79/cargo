@@ -133,6 +133,10 @@ pub fn cli() -> Command {
                     .value_name("SIZE")
                     .value_parser(parse_human_size),
                 )
+                .arg(flag(
+                    "storage-report",
+                    "Print local shared storage usage as JSON without collecting (unstable)",
+                ))
                 .arg(
                     opt(
                         "max-shared-storage-age",
@@ -223,6 +227,22 @@ fn gc(gctx: &GlobalContext, args: &ArgMatches) -> CliResult {
     };
     if let Some(age) = duration_opt("max-download-age") {
         gc_opts.set_max_download_age(age);
+    }
+    if args.flag("storage-report") {
+        if gc_opts.is_download_cache_opt_set() || gc_opts.is_shared_storage_opt_set() {
+            return Err(anyhow::anyhow!(
+                "`--storage-report` cannot be combined with collection limits"
+            )
+            .into());
+        }
+        let Some(root) = gctx.shared_storage_dir() else {
+            return Err(
+                anyhow::anyhow!("`--storage-report` requires `-Zshared-object-storage`").into(),
+            );
+        };
+        let report = cargo::shared_storage::report(&root)?;
+        gctx.shell().print_json(&report)?;
+        return Ok(());
     }
     // If the user sets any options, then only perform the options requested.
     // If no options are set, do the default behavior.
