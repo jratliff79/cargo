@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cargo_util::{ProcessBuilder, paths};
@@ -24,7 +25,27 @@ use super::tier::Persistence;
 use crate::compiler::{BuildRunner, CompileMode, Unit, UnitIndex, fingerprint};
 use crate::{CargoResult, GlobalContext};
 
+/// Count decisions only when the worker installs a result or commits to
+/// running the command. Speculative lookups and lease probes do neither.
+#[derive(Default)]
+pub(crate) struct Outcomes {
+    hits: AtomicUsize,
+    misses: AtomicUsize,
+}
+
+impl Outcomes {
+    pub(crate) fn hit(&self) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn miss(&self) {
+        self.misses.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 pub(crate) struct UnitCache {
+    compilations: Outcomes,
+    scripts: Outcomes,
     persistence: Option<Persistence>,
     store: Arc<Store>,
     // One compiler and sysroot per build. Avoid reading the driver for every unit.
@@ -33,9 +54,23 @@ pub(crate) struct UnitCache {
     completed: Mutex<BTreeSet<UnitIndex>>,
 }
 
+impl Drop for UnitCache {
+    fn drop(&mut self) {
+        tracing::debug!(
+            compiler_hits = self.compilations.hits.load(Ordering::Relaxed),
+            compiler_misses = self.compilations.misses.load(Ordering::Relaxed),
+            script_hits = self.scripts.hits.load(Ordering::Relaxed),
+            script_misses = self.scripts.misses.load(Ordering::Relaxed),
+            "build cache summary"
+        );
+    }
+}
+
 impl UnitCache {
     pub(crate) fn new(store: Arc<Store>, gctx: &GlobalContext) -> CargoResult<Self> {
         Ok(Self {
+            compilations: Outcomes::default(),
+            scripts: Outcomes::default(),
             persistence: Persistence::start(gctx, store.clone())?,
             store,
             compiler: OnceLock::new(),
@@ -498,6 +533,10 @@ fn env_digest(cmd: &ProcessBuilder, name: &str) -> Option<ContentHash> {
 }
 
 impl Request {
+    pub(crate) fn outcomes(&self) -> &Outcomes {
+        &self.recipe.cache.compilations
+    }
+
     fn unchanged(&self) -> bool {
         self.recipe.dependencies.digest(&self.recipe.cache) == Some(self.dependencies)
             && snapshot(&self.recipe.package).as_ref() == Some(&self.sources)

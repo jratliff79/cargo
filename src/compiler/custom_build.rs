@@ -645,6 +645,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                         timestamp,
                     )?;
                     staged.install(&script_out_dir, &run_files.root)?;
+                    request.outcomes().hit();
                     tracing::trace!(%id, "restored cached build script");
                     if extra_verbose {
                         for line in staged.stdout.lines() {
@@ -659,6 +660,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                 Ok(None) => {}
                 Err(error) => tracing::debug!(%error, "ignoring cached build script"),
             }
+            request.outcomes().miss();
         }
 
         state.running(&cmd);

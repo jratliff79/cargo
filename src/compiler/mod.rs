@@ -709,12 +709,14 @@ fn rustc(
                             &mut output_options,
                         )?;
                     }
+                    request.outcomes().hit();
                     tracing::trace!(%package_id, "restored cached compilation");
                     return Ok(());
                 }
                 Ok(None) => {}
                 Err(error) => tracing::debug!(%error, "failed to stage cached compilation"),
             }
+            request.outcomes().miss();
         }
         state.running(&rustc);
         let timestamp = paths::set_invocation_time(&timestamp_file)?;

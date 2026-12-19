@@ -2234,6 +2234,10 @@ Use `-v` to see which commands actually run. With
 lookups, hashing and storage transfers. At shutdown the storage worker
 reports bytes read and written, uploads, misses, conflicts, cancellations
 and pending work. A prefetch only makes a candidate available for checking.
+The `build cache summary` reports compiler and script hits after installation
+and misses when an eligible request falls back to execution. Locally fresh
+units and unsupported commands count as neither. A hit saves one command,
+even if a later step in the build fails.
 
 ### Trusting a deterministic build script
 
