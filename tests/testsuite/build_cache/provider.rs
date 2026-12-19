@@ -30,6 +30,7 @@ pub(super) enum Fault {
     Malformed,
     WrongType,
     Unavailable,
+    RejectWrites,
     Oversized,
     Disconnect,
     WrongService,
@@ -50,6 +51,7 @@ impl State {
         *self.requests.entry(method.to_string()).or_default() += 1;
         match self.fault? {
             Fault::WrongService | Fault::ReadOnly => self.fault,
+            Fault::RejectWrites if method == "Put" || method == "PutIf" => Some(Fault::Unavailable),
             Fault::Conflict | Fault::LostReply if method == "PutIf" => self.fault.take(),
             Fault::Corrupt | Fault::Missing if method == "Get" && key.starts_with("object/") => {
                 self.fault.take()

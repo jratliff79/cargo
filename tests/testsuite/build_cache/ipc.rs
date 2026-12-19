@@ -111,6 +111,45 @@ fn reuse_after_provider_restart() {
 }
 
 #[cargo_test]
+fn requested_publication_reports_failure_and_replays_after_restart() {
+    library();
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("socket");
+    let repo = paths::root().join("shared");
+    let server = Server::start(&socket, &repo);
+    server.fault(Fault::RejectWrites);
+    let producer = app("producer");
+    build(&producer, &socket)
+        .arg("--config")
+        .arg("storage.build-cache-wait=10")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] storage publication incomplete [..]")
+        .run();
+    assert!(server.count("Put") > 0);
+    assert_eq!(server.count("PutIf"), 0);
+    drop(server);
+
+    // A fresh command has no new results. Its explicit wait still
+    // covers durable intents left by the previous invocation.
+    let server = Server::start(&socket, &repo);
+    build(&producer, &socket)
+        .arg("--config")
+        .arg("storage.build-cache-wait=10")
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name [..]")
+        .run();
+    assert_eq!(server.count("PutIf"), 1);
+    evict();
+    let consumer = app("fresh");
+    build(&consumer, &socket)
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .run();
+    consumer
+        .process(consumer.bin("app"))
+        .with_stdout_data("alpha\n")
+        .run();
+}
+
+#[cargo_test]
 fn failed_transfers_fall_back_to_the_compiler() {
     library();
     let temp = tempfile::tempdir().unwrap();

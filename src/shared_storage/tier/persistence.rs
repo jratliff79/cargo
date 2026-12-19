@@ -1018,6 +1018,23 @@ mod tests {
     }
 
     #[test]
+    fn reprioritizing_a_full_queue_never_duplicates_work() {
+        let keys: Vec<_> = (0..MAX_KEYS)
+            .map(|n| LookupKey::from_hash(ContentHash::of_bytes(&n.to_le_bytes())))
+            .collect();
+        let mut schedule = Schedule::new(&keys);
+        let mut observed = BTreeSet::new();
+        for &key in keys.iter().rev() {
+            schedule.prioritize(key, usize::MAX);
+            assert_eq!(schedule.claim(), Some(key));
+            assert!(observed.insert(key));
+            schedule.prioritize(key, 1);
+        }
+        assert_eq!(observed.len(), MAX_KEYS);
+        assert!(schedule.claim().is_none());
+    }
+
+    #[test]
     fn concurrent_readers_claim_each_key_once() -> CargoResult<()> {
         let tmp = tempfile::tempdir()?;
         let store = Store::open(&tmp.path().join("local"))?;
