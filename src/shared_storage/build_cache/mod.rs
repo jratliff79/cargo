@@ -6,13 +6,14 @@ mod dependencies;
 pub(crate) mod lease;
 pub(crate) mod script;
 mod stage;
+mod toolchain;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use cargo_util::collections::HashSet;
 use cargo_util::{ProcessBuilder, paths};
@@ -49,8 +50,7 @@ pub(crate) struct UnitCache {
     scripts: Outcomes,
     persistence: Option<Persistence>,
     store: Arc<Store>,
-    // One compiler and sysroot per build. Avoid reading the driver for every unit.
-    compiler: OnceLock<Option<ContentHash>>,
+    toolchains: toolchain::Toolchains,
     /// Metadata readiness does not imply that all objects have been published.
     completed: Mutex<BTreeSet<UnitIndex>>,
 }
@@ -74,7 +74,7 @@ impl UnitCache {
             scripts: Outcomes::default(),
             persistence: Persistence::start(gctx, store.clone())?,
             store,
-            compiler: OnceLock::new(),
+            toolchains: toolchain::Toolchains::default(),
             completed: Mutex::default(),
         })
     }
@@ -248,6 +248,7 @@ pub(crate) struct Recipe {
     output: PathBuf,
     outputs: BTreeSet<PathBuf>,
     sysroot: PathBuf,
+    target_libdir: PathBuf,
     trim: TomlTrimPaths,
     messages: PathBuf,
 }
@@ -287,6 +288,12 @@ impl Recipe {
             build: runner.bcx.ws.build_dir().into_path_unlocked(),
             output,
             sysroot: runner.bcx.target_data.info(unit.kind).sysroot.clone(),
+            target_libdir: runner
+                .bcx
+                .target_data
+                .info(unit.kind)
+                .sysroot_target_libdir
+                .clone(),
             trim: unit.profile.trim_paths.clone(),
             messages: runner.files().message_cache_path(unit),
         })
@@ -303,10 +310,10 @@ impl Recipe {
             tracing::trace!("build cache bypass: dependency inputs not ready");
             return None;
         };
-        let compiler = (*self
+        let compiler = self
             .cache
-            .compiler
-            .get_or_init(|| compiler_digest(cmd, &self.sysroot)))?;
+            .toolchains
+            .digest(cmd, &self.sysroot, &self.target_libdir)?;
         let mut hash = KeyHasher::new("rustc-request-v1");
         hash.hash_field("index", b"", self.key.as_hash());
         hash.hash_field("compiler", b"", compiler);
@@ -439,31 +446,6 @@ fn file_digest(path: &Path) -> Option<ContentHash> {
         tracing::trace!(bytes = hasher.count(), elapsed = ?started.elapsed(), "build cache input hashed");
     }
     Some(hasher.finalize().into())
-}
-
-fn compiler_digest(cmd: &ProcessBuilder, sysroot: &Path) -> Option<ContentHash> {
-    let mut hash = KeyHasher::new("rustc-tools-v1");
-    let exe = paths::resolve_executable(Path::new(cmd.get_program())).ok()?;
-    hash.hash_field("rustc", b"", file_digest(&exe)?);
-    hash.field("sysroot", sysroot.as_os_str().as_encoded_bytes());
-    let mut drivers = Vec::new();
-    for subdir in ["lib", "bin"] {
-        for entry in fs::read_dir(sysroot.join(subdir)).ok()? {
-            let path = entry.ok()?.path();
-            if path.file_name()?.to_str()?.contains("rustc_driver") {
-                drivers.push(path);
-            }
-        }
-    }
-    drivers.sort();
-    for driver in drivers {
-        hash.hash_field(
-            "driver",
-            driver.file_name()?.as_encoded_bytes(),
-            file_digest(&driver)?,
-        );
-    }
-    Some(hash.finish_hash())
 }
 
 /// Capture the entire unpacked package before invoking rustc. This covers
@@ -808,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn changed_package_and_driver_bytes_change_identity() {
+    fn changed_package_bytes_change_identity() {
         let tmp = tempfile::tempdir().unwrap();
         let package = tmp.path().join("pkg");
         fs::create_dir(&package).unwrap();
@@ -816,17 +798,5 @@ mod tests {
         let before = snapshot(&package).unwrap();
         fs::write(package.join("input"), "two").unwrap();
         assert_ne!(before, snapshot(&package).unwrap());
-
-        let sysroot = tmp.path();
-        fs::create_dir(sysroot.join("lib")).unwrap();
-        fs::create_dir(sysroot.join("bin")).unwrap();
-        let rustc = sysroot.join("bin/rustc");
-        fs::write(&rustc, "rustc").unwrap();
-        let cmd = ProcessBuilder::new(rustc);
-        let driver = sysroot.join("lib/librustc_driver.so");
-        fs::write(&driver, "before").unwrap();
-        let before = compiler_digest(&cmd, sysroot).unwrap();
-        fs::write(&driver, "after").unwrap();
-        assert_ne!(before, compiler_digest(&cmd, sysroot).unwrap());
     }
 }
