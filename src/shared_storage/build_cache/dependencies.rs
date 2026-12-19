@@ -134,7 +134,7 @@ impl Inputs {
         }
         if let Some(generated) = &self.generated {
             hash.hash_field("directives", b"", file_digest(&generated.stdout)?);
-            for (path, digest) in snapshot(&generated.out_dir)? {
+            for (path, digest) in snapshot(&generated.out_dir, |_| true)? {
                 hash.hash_field("generated", path.as_os_str().as_encoded_bytes(), digest);
             }
         }

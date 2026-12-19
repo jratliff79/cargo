@@ -3,12 +3,13 @@
 //! | Input class | Reuse | Compile |
 //! | --- | --- | --- |
 //! | Registry library | Pinned source | Changed package, tool, flags or environment |
+//! | Git library | Same resolved commit | Different commit or source |
 //! | Path dependency | Trimmed workspace child | Untrimmed, incremental, root, wrapper |
 //! | Transitive dependencies | Finished leaf outputs | Changed bytes or metadata only so far |
 //! | Build script | Same stdout and generated files | Changed directives, files or missing evidence |
 //! | Other targets | Never | Binaries, docs, macros and scripts |
 
-use cargo_test_support::{Execs, Project, project};
+use cargo_test_support::{Execs, Project, git, project};
 
 use crate::prelude::*;
 
@@ -260,4 +261,51 @@ fn pipelined_library_with_completed_inputs() {
             .with_stdout_data(&format!("{expected} [ROOT]/{root}\n"))
             .run();
     }
+}
+
+#[cargo_test]
+fn git_library_revision() {
+    let (dep, repo) = git::new_repo("repository", |p| {
+        p.file(
+            "Cargo.toml",
+            &cargo_test_support::basic_manifest("leaf", "0.1.0"),
+        )
+        .file("src/lib.rs", SOURCE)
+    });
+    let run = |root, revision, expected| {
+        let p = fixture(root, SOURCE);
+        p.change_file(
+            "mid/Cargo.toml",
+            &format!(
+                r#"
+            [package]
+            name = "mid"
+            version = "0.1.0"
+            edition = "2021"
+            [dependencies]
+            leaf = {{ git = "{}", rev = "{revision}" }}
+        "#,
+                dep.url()
+            ),
+        );
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"]);
+        if root == "consumer" {
+            cmd.with_stderr_does_not_contain(LEAF);
+        } else {
+            cmd.with_stderr_contains(LEAF);
+        }
+        cmd.run();
+        p.process(p.bin("app"))
+            .with_stdout_data(&format!("{expected} [ROOT]/{root}\n"))
+            .run();
+    };
+    let rev = repo.head().unwrap().target().unwrap();
+    run("producer", rev, 42);
+    run("consumer", rev, 42);
+    // A new revision matters even when its source tree is identical.
+    run("new-revision", git::commit(&repo), 42);
+    dep.change_file("src/lib.rs", "pub const fn value()->u32 {17}");
+    git::add(&repo);
+    run("changed", git::commit(&repo), 17);
 }

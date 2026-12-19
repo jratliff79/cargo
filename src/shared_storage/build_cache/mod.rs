@@ -155,6 +155,7 @@ enum Bypass {
     Incremental,
     Fingerprinting,
     RegistryChecksum,
+    GitRevision,
     UntrimmedPaths,
     PackageLayout,
     SourceKind,
@@ -214,6 +215,22 @@ fn lookup_key(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<LookupKey, By
                 .checksum()
                 .ok_or(Bypass::RegistryChecksum)?,
         );
+        key
+    } else if id.source_id().is_git() && matches!(unit.profile.trim_paths, TomlTrimPaths::All) {
+        // The checkout name and remapped paths use abbreviated object IDs.
+        // Always key the full revision resolved for this package.
+        let revision = id
+            .source_id()
+            .precise_git_fragment()
+            .ok_or(Bypass::GitRevision)?;
+        if revision.len() != 40 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(Bypass::GitRevision);
+        }
+        let mut key = KeyHasher::new("cargo-git-library-v1");
+        key.str_field("source", id.source_id().url().as_str());
+        key.str_field("revision", revision);
+        key.str_field("name", &id.name());
+        key.str_field("version", &id.version().to_string());
         key
     } else if id.source_id().is_path() {
         if !matches!(unit.profile.trim_paths, TomlTrimPaths::All) {
@@ -317,7 +334,7 @@ impl Recipe {
             return None;
         }
         let metadata = self.dependencies.metadata()?;
-        let sources = snapshot(&self.package)?;
+        let sources = package_snapshot(&self.package)?;
         tracing::trace!("build cache deferring publication until dependencies finish");
         Some(Compilation::Pipelined {
             recipe: self,
@@ -376,7 +393,7 @@ impl Recipe {
         for name in &self.outputs {
             hash.field("output", name.as_os_str().as_encoded_bytes());
         }
-        let sources = snapshot(&self.package)?;
+        let sources = package_snapshot(&self.package)?;
         for (path, digest) in &sources {
             hash.hash_field("source", path.as_os_str().as_encoded_bytes(), *digest);
         }
@@ -438,7 +455,9 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
             let (from, to) = rule.rsplit_once('=')?;
             let from = Path::new(from);
             if let Ok(suffix) = recipe.package.strip_prefix(from)
-                && (to.starts_with("/cargo/registry/") || (from == recipe.cwd && to == "."))
+                && (to.starts_with("/cargo/registry/")
+                    || to.starts_with("/cargo/git/")
+                    || (from == recipe.cwd && to == "."))
                 && matches!(recipe.trim, TomlTrimPaths::All)
             {
                 hash.field("registry", suffix.as_os_str().as_encoded_bytes());
@@ -482,9 +501,22 @@ fn digest_with_buffer(path: &Path, buffer: &mut [u8]) -> Option<ContentHash> {
 
 /// Capture the entire unpacked package before invoking rustc. This covers
 /// newly discovered reads, deletions and changes to shadowing module paths.
-fn snapshot(root: &Path) -> Option<BTreeMap<PathBuf, ContentHash>> {
+fn package_snapshot(root: &Path) -> Option<BTreeMap<PathBuf, ContentHash>> {
+    // The checkout's administrative files contain machine-local data. A
+    // compiler read there cannot be recorded because it won't have a digest.
+    snapshot(root, package_entry)
+}
+
+fn package_entry(entry: &walkdir::DirEntry) -> bool {
+    entry.depth() != 1 || entry.file_name() != ".git"
+}
+
+fn snapshot(
+    root: &Path,
+    include: impl FnMut(&walkdir::DirEntry) -> bool,
+) -> Option<BTreeMap<PathBuf, ContentHash>> {
     let mut sources = BTreeMap::new();
-    visit_inputs(root, |relative, digest| {
+    visit_inputs(root, include, |relative, digest| {
         sources.insert(relative.to_owned(), digest);
         Some(())
     })?;
@@ -494,20 +526,25 @@ fn snapshot(root: &Path) -> Option<BTreeMap<PathBuf, ContentHash>> {
 /// Re-read the tree without allocating a second map. Stop on the first
 /// addition or changed input. The final count also catches deletions.
 fn unchanged_inputs(root: &Path, expected: &BTreeMap<PathBuf, ContentHash>) -> bool {
-    visit_inputs(root, |relative, digest| {
+    visit_inputs(root, package_entry, |relative, digest| {
         (expected.get(relative)? == &digest).then_some(())
     }) == Some(expected.len())
 }
 
 fn visit_inputs(
     root: &Path,
+    include: impl FnMut(&walkdir::DirEntry) -> bool,
     mut visit: impl FnMut(&Path, ContentHash) -> Option<()>,
 ) -> Option<usize> {
     // Avoid clearing a large buffer for each file in packages with many
     // small modules. Every validation still reads the complete contents.
     let mut buffer = vec![0; 64 * 1024];
     let mut count = 0;
-    for entry in walkdir::WalkDir::new(root).follow_root_links(false) {
+    for entry in walkdir::WalkDir::new(root)
+        .follow_root_links(false)
+        .into_iter()
+        .filter_entry(include)
+    {
         let entry = entry.ok()?;
         if entry.file_type().is_dir() {
             continue;
@@ -908,7 +945,7 @@ mod tests {
         let bytes = vec![1; 64 * 1024 + 3];
         fs::write(&module, &bytes).unwrap();
         fs::write(root.join("empty"), "").unwrap();
-        let expected = snapshot(root).unwrap();
+        let expected = package_snapshot(root).unwrap();
         assert_eq!(
             expected[Path::new("module.rs")],
             ContentHash::of_bytes(&bytes)
@@ -929,8 +966,8 @@ mod tests {
         let package = tmp.path().join("pkg");
         fs::create_dir(&package).unwrap();
         fs::write(package.join("input"), "one").unwrap();
-        let before = snapshot(&package).unwrap();
+        let before = package_snapshot(&package).unwrap();
         fs::write(package.join("input"), "two").unwrap();
-        assert_ne!(before, snapshot(&package).unwrap());
+        assert_ne!(before, package_snapshot(&package).unwrap());
     }
 }
