@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use cargo_util::collections::HashSet;
 use cargo_util::{ProcessBuilder, paths};
 use cargo_util_schemas::core::CrateType;
 use cargo_util_schemas::manifest::TomlTrimPaths;
@@ -92,10 +93,25 @@ impl UnitCache {
 
     pub(crate) fn prefetch(&self, runner: &BuildRunner<'_, '_>, units: &[Unit]) {
         if let Some(tier) = &self.persistence {
-            let keys = units.iter().filter_map(|unit| {
-                lookup_key(runner, unit).ok().or_else(|| {
-                    script::Recipe::prepare(runner, unit).map(|recipe| recipe.lookup_key())
-                })
+            // Inspection visits consumers first. A limited prefetch budget
+            // is more useful to commands that can start immediately. Keep
+            // the planner's stable order within each group.
+            let dirty: HashSet<_> = units.iter().collect();
+            let (ready, waiting): (Vec<_>, Vec<_>) = units.iter().partition(|unit| {
+                runner
+                    .unit_deps(unit)
+                    .iter()
+                    .all(|dep| !dirty.contains(&dep.unit))
+            });
+            let keys = ready.into_iter().chain(waiting).filter_map(|unit| {
+                lookup_key(runner, unit)
+                    .ok()
+                    .or_else(|| {
+                        script::Recipe::prepare(runner, unit).map(|recipe| recipe.lookup_key())
+                    })
+                    .inspect(
+                        |_| tracing::trace!(target = %unit.target.name(), "build cache lookup"),
+                    )
             });
             // Script directives and [env] can override the inherited
             // environment. Defer those decisions to the prepared command.

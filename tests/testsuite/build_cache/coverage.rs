@@ -73,6 +73,26 @@ const LEAF: &str = "[RUNNING] [..]rustc --crate-name leaf [..]";
 const MID: &str = "[RUNNING] [..]rustc --crate-name mid [..]";
 
 #[cargo_test]
+fn prefetch_starts_with_runnable_dependencies() {
+    let output = check(&fixture("consumer", SOURCE))
+        .env(
+            "CARGO_STORAGE_DIR",
+            cargo_test_support::paths::root().join("shared"),
+        )
+        .env("CARGO_LOG", "cargo::shared_storage=trace")
+        .run();
+    let log = String::from_utf8(output.stderr).unwrap();
+    let lookups: Vec<_> = log
+        .lines()
+        .filter_map(|line| {
+            line.split_once("build cache lookup target=")
+                .map(|(_, name)| name)
+        })
+        .collect();
+    assert_eq!(lookups, ["leaf", "mid"]);
+}
+
+#[cargo_test]
 fn path_and_finished_dependency_inputs() {
     check(&fixture("one", SOURCE))
         .with_stderr_contains(LEAF)
