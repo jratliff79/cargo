@@ -36,7 +36,7 @@ use crate::CargoResult;
 const MAX_OBJECT: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_RETRIES: usize = 8;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Blob {
     Object(ContentHash),
     Manifest(ContentHash),

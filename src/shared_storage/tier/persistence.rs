@@ -4,6 +4,7 @@
 //! before notifying it. The manifest digest commits to the complete set of
 //! members, so neither the channel nor the outbox needs to hold open files.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::ensure;
 use cargo_util::paths;
+use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 
 use super::config::Destination;
@@ -28,6 +30,7 @@ const PREFETCH: Duration = Duration::from_millis(250);
 const FLUSH: Duration = Duration::from_millis(500);
 const MAX_PENDING: usize = 256;
 const MAX_KEYS: usize = 128;
+const MAX_UPLOADED: usize = 4096;
 const CHANNEL: usize = 32;
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -198,6 +201,7 @@ struct Totals {
     index_writes: usize,
     blob_reads: usize,
     blob_writes: usize,
+    reused_uploads: usize,
     io_time: Duration,
     bytes_read: u64,
     bytes_written: u64,
@@ -224,6 +228,7 @@ impl Totals {
 struct Transfer<'a> {
     tier: &'a mut dyn Tier,
     totals: &'a mut Totals,
+    uploaded: &'a mut BTreeSet<Blob>,
     stop: &'a OnceLock<Instant>,
     deadline: Option<Instant>,
     operations: usize,
@@ -264,8 +269,17 @@ impl Tier for Transfer<'_> {
     }
 
     fn put(&mut self, blob: Blob, source: &Path) -> CargoResult<()> {
+        // Each replay first checks that the connection still identifies
+        // this worker's repository. Only reuse acknowledged immutable puts.
+        if self.uploaded.contains(&blob) {
+            self.totals.reused_uploads += 1;
+            return Ok(());
+        }
         let len = source.symlink_metadata()?.len();
         self.call(|tier| tier.put(blob, source))?;
+        if self.uploaded.len() < MAX_UPLOADED {
+            self.uploaded.insert(blob);
+        }
         self.totals.blob_writes += 1;
         self.totals.bytes_written += len;
         Ok(())
@@ -341,6 +355,7 @@ impl Persistence {
             outbox: outbox.clone(),
             stop: stop.clone(),
             totals: Totals::default(),
+            uploaded: BTreeSet::new(),
         };
         std::thread::Builder::new()
             .name("cargo-storage".into())
@@ -369,11 +384,7 @@ impl Persistence {
         interested: impl Fn(&Candidate) -> bool + Send + 'static,
     ) {
         let deadline = Instant::now() + PREFETCH;
-        let keys = keys
-            .take(MAX_KEYS)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let keys = keys.unique().take(MAX_KEYS).collect();
         let (reply, results) = mpsc::sync_channel(0);
         let task = Work::Fetch {
             keys,
@@ -441,6 +452,7 @@ struct Worker {
     outbox: Arc<OnceLock<Outbox>>,
     stop: Arc<OnceLock<Instant>>,
     totals: Totals,
+    uploaded: BTreeSet<Blob>,
 }
 
 impl Worker {
@@ -484,6 +496,7 @@ impl Worker {
                         let mut transfer = Transfer {
                             tier,
                             totals: &mut self.totals,
+                            uploaded: &mut self.uploaded,
                             stop: &self.stop,
                             deadline: Some(deadline),
                             operations: 0,
@@ -529,6 +542,7 @@ impl Worker {
         let mut transfer = Transfer {
             tier,
             totals: &mut self.totals,
+            uploaded: &mut self.uploaded,
             stop: &self.stop,
             deadline: None,
             operations: 0,
@@ -567,6 +581,7 @@ mod tests {
             outbox: Arc::default(),
             stop: Arc::default(),
             totals: Totals::default(),
+            uploaded: BTreeSet::new(),
         };
         let (queue, rx) = mpsc::sync_channel(1);
         let (reply, results) = mpsc::sync_channel(0);
@@ -638,6 +653,33 @@ mod tests {
             Delivery::Obsolete
         ));
         assert!(remote.read(key)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn only_acknowledged_blobs_are_reused() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(&tmp.path().join("local"))?;
+        let mut remote = Directory::new(&tmp.path().join("remote"));
+        let item = candidate(&store, b"contents");
+        let mut totals = Totals::default();
+        let mut transfer = Transfer {
+            tier: &mut remote,
+            totals: &mut totals,
+            stop: &OnceLock::new(),
+            deadline: None,
+            uploaded: &mut BTreeSet::new(),
+            operations: 0,
+        };
+        let blob = Blob::Object(ContentHash::of_bytes(b"contents"));
+        assert!(transfer.put(blob, &tmp.path().join("missing")).is_err());
+        for id in [b"one", b"two"] {
+            let key = LookupKey::from_hash(ContentHash::of_bytes(id));
+            publish(&mut transfer, &store.layout, key, item.clone())?;
+        }
+        assert_eq!(totals.blob_writes, 2);
+        assert_eq!(totals.reused_uploads, 2);
+        assert_eq!(totals.index_writes, 2);
         Ok(())
     }
 
