@@ -40,6 +40,8 @@ fn storage_directory_after_local_eviction() {
         .with_stdout_data("first\n")
         .run();
     build(&consumer)
+        .env("CARGO_LOG", "cargo::shared_storage=debug")
+        .with_stderr_contains("[..]storage flush[..]index_reads: 0, index_writes: 0, blob_reads: 0, blob_writes: 0[..]")
         .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name [..]")
         .run();
 

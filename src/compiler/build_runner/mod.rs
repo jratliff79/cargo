@@ -329,11 +329,10 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     ) -> CargoResult<BuildAttemptOutcome<'a, 'gctx>> {
         self.lto = super::lto::generate(self.bcx)?;
         self.prepare_units()?;
-        if recovery.is_none()
-            && let Some(cache) = &self.unit_cache
-        {
-            cache.prefetch(&self);
-        }
+        let prefetch = self
+            .unit_cache
+            .clone()
+            .filter(|cache| recovery.is_none() && cache.has_provider());
         if let Some(recovery) = recovery {
             self.require_exclusive(&recovery.reason)?;
             self.locks.recover(recovery, self.files().layouts().count());
@@ -366,7 +365,8 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             RustdocFingerprint::check_rustdoc_fingerprint(&self)?
         }
 
-        if let super::PlanOutcome::RetryForSkippedInput = super::plan(&mut self, &mut queue, exec)?
+        if let super::PlanOutcome::RetryForSkippedInput =
+            super::plan(&mut self, &mut queue, exec, prefetch.as_deref())?
         {
             return Ok(self.retry(RetryReason::SkippedInput));
         }

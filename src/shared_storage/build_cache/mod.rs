@@ -86,9 +86,13 @@ impl UnitCache {
         self.completed.lock().unwrap().clear();
     }
 
-    pub(crate) fn prefetch(&self, runner: &BuildRunner<'_, '_>) {
+    pub(crate) fn has_provider(&self) -> bool {
+        self.persistence.is_some()
+    }
+
+    pub(crate) fn prefetch(&self, runner: &BuildRunner<'_, '_>, units: &[Unit]) {
         if let Some(tier) = &self.persistence {
-            let keys = runner.bcx.unit_graph.keys().filter_map(|unit| {
+            let keys = units.iter().filter_map(|unit| {
                 lookup_key(runner, unit).ok().or_else(|| {
                     script::Recipe::prepare(runner, unit).map(|recipe| recipe.lookup_key())
                 })

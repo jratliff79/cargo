@@ -277,6 +277,7 @@ fn plan<'gctx>(
     build_runner: &mut BuildRunner<'_, 'gctx>,
     jobs: &mut JobQueue<'gctx>,
     exec: &Arc<dyn Executor>,
+    prefetch: Option<&crate::shared_storage::build_cache::UnitCache>,
 ) -> CargoResult<PlanOutcome> {
     let bcx = build_runner.bcx;
     let mut planned = Vec::with_capacity(bcx.unit_to_index.len());
@@ -347,8 +348,15 @@ fn plan<'gctx>(
         }
     }
 
+    // Include provisional consumers, whose earlier observations are no
+    // longer protected. Wait until after releasing the speculative locks
+    // before asking the provider for any data.
+    let mut dirty = Vec::new();
     let shared = shared_outputs(build_runner, &planned)?;
     for PlannedJob { unit, index, work } in planned {
+        if prefetch.is_some() && work.is_dirty() {
+            dirty.push(unit.clone());
+        }
         let job = match work {
             PlannedWork::Doctest => Job::noop(),
             PlannedWork::BuildScript { observation } => {
@@ -414,6 +422,9 @@ fn plan<'gctx>(
                 build_runner.locks.release(inspection::LockKey(key));
             }
         }
+    }
+    if let Some(cache) = prefetch {
+        cache.prefetch(build_runner, &dirty);
     }
     Ok(PlanOutcome::Ready)
 }
