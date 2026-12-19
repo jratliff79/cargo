@@ -32,7 +32,11 @@ const FLUSH: Duration = Duration::from_millis(500);
 // Only fixed-size intents are durable. Even a full outbox has at most
 // two MiB of intent data per writer, independent of payload sizes.
 const MAX_PENDING: usize = 4096;
-const MAX_KEYS: usize = 128;
+// Bound the key list independently of staged bytes. Each group uses the
+// same unary protocol, so the service never needs to interpret a batch.
+const MAX_KEYS: usize = 4096;
+const LOOKUP_BATCH: usize = 128;
+const BACKGROUND: Duration = Duration::from_secs(2);
 /// Hand the first few results back before starting the scheduler. Later
 /// results are useful only if they arrive before their command starts.
 const INITIAL_LOOKUPS: usize = 4;
@@ -225,6 +229,8 @@ impl Ready {
 
 #[derive(Debug, Default)]
 struct Totals {
+    offered: usize,
+    batches: usize,
     prefetched: usize,
     misses: usize,
     unavailable: usize,
@@ -625,7 +631,8 @@ impl Worker {
                     deadline,
                     reply,
                 } => {
-                    let batch = Lookups {
+                    self.totals.offered += keys.len();
+                    let mut batch = Lookups {
                         store: &self.store,
                         deadline,
                         interested: &interested,
@@ -636,8 +643,17 @@ impl Worker {
                     batch.read(tier, first.iter().copied(), Some(&reply), &mut self.totals);
                     // Release the planner. No writer or jobserver slot waits on the tail.
                     drop(reply);
-                    if !remaining.is_empty() && !batch.expired() {
-                        batch.background(tier, remaining, readers, &mut self.totals);
+                    // Larger builds can use more than one group while
+                    // compilation is running. Never extend the initial wait.
+                    // A slow group may consume the planner's entire
+                    // budget. The tail has its own single, shared deadline.
+                    batch.deadline = Instant::now() + BACKGROUND;
+                    for group in remaining.chunks(LOOKUP_BATCH) {
+                        if batch.expired() {
+                            break;
+                        }
+                        self.totals.batches += 1;
+                        batch.background(tier, group, readers, &mut self.totals);
                     }
                 }
                 Work::Publish => {}
@@ -719,6 +735,43 @@ mod tests {
         assert_eq!(totals.cancelled, 1);
         assert!(store.object_present(ContentHash::of_bytes(b"payload")));
         assert!(store.current_index(key)?.candidates.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn background_groups_consider_keys_beyond_the_first_batch() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(&tmp.path().join("local"))?);
+        let path = tmp.path().join("remote");
+        let mut tier = Directory::new(&path);
+        let count = INITIAL_LOOKUPS + 2 * LOOKUP_BATCH + 1;
+        let keys = (0..count)
+            .map(|n| LookupKey::from_hash(ContentHash::of_bytes(&n.to_le_bytes())))
+            .collect();
+        let (queue, rx) = mpsc::sync_channel(1);
+        let (reply, _results) = mpsc::sync_channel(0);
+        queue
+            .try_send(Work::Fetch {
+                keys,
+                readers: 1,
+                interested: Box::new(|_| true),
+                // Simulate a caller that has already stopped waiting.
+                deadline: Instant::now(),
+                reply,
+            })
+            .unwrap();
+        drop(queue);
+        let worker = Worker {
+            store,
+            outbox: Arc::default(),
+            stop: Arc::default(),
+            cancelled: Arc::default(),
+            totals: Totals::default(),
+            uploaded: BTreeSet::new(),
+        };
+        let totals = worker.run(&mut tier, path, rx);
+        assert_eq!(totals.batches, 3);
+        assert_eq!(totals.index_reads, count - INITIAL_LOOKUPS);
         Ok(())
     }
 

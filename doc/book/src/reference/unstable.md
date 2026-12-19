@@ -2237,6 +2237,9 @@ and pending work. Read and write counts include completed index and blob
 operations, including absent keys and conflicting writes. I/O time sums the
 time spent on each operation, including failures. At most four concurrent
 readers prefetch later results, bounded by the build's job count. Bytes count payloads, excluding transport framing.
+Cargo waits up to 250 ms for the first four lookups. It can continue
+prefetching in groups of 128 while compilation runs, up to 4,096 keys in
+total and two seconds of background work. Each request is independent.
 A prefetch only makes a candidate available for checking.
 The `build cache summary` reports compiler and script hits after installation
 and misses when an eligible request falls back to execution. Locally fresh
