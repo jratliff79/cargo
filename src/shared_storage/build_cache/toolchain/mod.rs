@@ -51,12 +51,14 @@ impl Toolchain {
     fn digest(&self, storage: &Path) -> Option<ContentHash> {
         let libraries = self.libraries()?;
         #[cfg(target_os = "linux")]
-        if let Some(memo) = memo::Memo::open(storage, self, &libraries) {
-            return memo.digest(self, &libraries);
+        {
+            memo::digest(storage, self, &libraries)
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = storage;
-        self.hash_inputs(&libraries)
+        {
+            let _ = storage;
+            self.hash_inputs(&libraries)
+        }
     }
 
     fn hash_inputs(&self, libraries: &[PathBuf]) -> Option<ContentHash> {

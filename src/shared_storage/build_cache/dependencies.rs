@@ -129,7 +129,7 @@ impl Inputs {
             hash.hash_field(
                 "artifact",
                 relative.as_os_str().as_encoded_bytes(),
-                cache.artifacts.digest(path)?,
+                cache.artifacts.digest(path, &cache.store.layout.root)?,
             );
         }
         if let Some(generated) = &self.generated {
@@ -163,12 +163,12 @@ impl Artifacts {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn digest(&self, path: &Path) -> Option<ContentHash> {
+    fn digest(&self, path: &Path, _storage: &Path) -> Option<ContentHash> {
         file_digest(path)
     }
 
     #[cfg(target_os = "linux")]
-    fn digest(&self, path: &Path) -> Option<ContentHash> {
+    fn digest(&self, path: &Path, storage: &Path) -> Option<ContentHash> {
         use super::file_identity::identity;
 
         let Some(before) = identity(path) else {
@@ -183,7 +183,28 @@ impl Artifacts {
             .or_default()
             .clone();
         *entry.digest.get_or_init(|| {
-            let digest = file_digest(path)?;
+            let file = std::fs::File::open(path).ok()?;
+            let memo = if super::file_identity::local_identity(path, &file) == Some(before) {
+                // Direct-mapped, at most 4096 records. The full identity
+                // checks the selected slot even after a collision.
+                super::memo::Memo::open(
+                    storage.join(".artifacts"),
+                    &before.to_hex().as_str()[..3],
+                    before,
+                )
+            } else {
+                None
+            };
+            if let Some(hit) = memo.as_ref().and_then(super::memo::Memo::read) {
+                tracing::trace!("reused dependency artifact digest");
+                return (identity(path)? == before).then_some(hit);
+            }
+            let digest = super::digest_with_buffer(file, &mut [0; 64 * 1024])?;
+            if let Some(memo) = memo
+                && identity(path)? == before
+            {
+                let _ = memo.write(digest);
+            }
             (identity(path)? == before).then_some(digest)
         })
     }
@@ -195,14 +216,34 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn retained_digest_checks_identity_and_checksum() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("dependency.rlib");
+        fs::write(&path, vec![1; 128 * 1024]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let digest = || Artifacts::default().digest(&path, temp.path()).unwrap();
+        let first = digest();
+        assert_eq!(first, digest());
+        if let Ok(records) = fs::read_dir(temp.path().join(".artifacts")) {
+            for record in records {
+                fs::write(record.unwrap().path(), [b'0'; 128]).unwrap();
+            }
+            assert_eq!(first, digest());
+        }
+        fs::write(&path, vec![2; 128 * 1024]).unwrap();
+        assert_ne!(first, digest());
+        assert_eq!(Some(digest()), file_digest(&path));
+    }
+
+    #[test]
     fn shared_digest_requires_unchanged_identity_and_attempt() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("dependency.rlib");
         fs::write(&path, "original").unwrap();
         let mtime = path.metadata().unwrap().modified().unwrap();
         let artifacts = Artifacts::default();
-        let first = artifacts.digest(&path).unwrap();
-        assert_eq!(artifacts.digest(&path), Some(first));
+        let first = artifacts.digest(&path, temp.path()).unwrap();
+        assert_eq!(artifacts.digest(&path, temp.path()), Some(first));
         fs::write(&path, "replaced").unwrap();
         fs::File::options()
             .write(true)
@@ -210,16 +251,16 @@ mod tests {
             .unwrap()
             .set_modified(mtime)
             .unwrap();
-        let edited = artifacts.digest(&path).unwrap();
+        let edited = artifacts.digest(&path, temp.path()).unwrap();
         assert_ne!(edited, first);
         assert_eq!(Some(edited), file_digest(&path));
         let next = temp.path().join("next.rlib");
         fs::write(&next, "from-new").unwrap();
         fs::rename(next, &path).unwrap();
-        assert_ne!(artifacts.digest(&path).unwrap(), edited);
+        assert_ne!(artifacts.digest(&path, temp.path()).unwrap(), edited);
         artifacts.clear();
         assert!(artifacts.files.lock().unwrap().is_empty());
         fs::remove_file(&path).unwrap();
-        assert!(artifacts.digest(&path).is_none());
+        assert!(artifacts.digest(&path, temp.path()).is_none());
     }
 }

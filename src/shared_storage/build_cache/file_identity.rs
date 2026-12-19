@@ -27,7 +27,45 @@ use super::{ContentHash, KeyHasher};
 
 pub(super) fn identity(path: &Path) -> Option<ContentHash> {
     let observed = coarse_time()?;
-    let meta = fs::metadata(path).ok()?;
+    from_metadata(path, observed, fs::metadata(path).ok()?)
+}
+
+/// Only trust local filesystems with a high resolution inode change time.
+/// Pin the mount and sample the same file descriptor used for hashing.
+pub(super) fn local_identity(path: &Path, file: &fs::File) -> Option<ContentHash> {
+    use std::os::fd::AsRawFd;
+
+    let observed = coarse_time()?;
+    let meta = file.metadata().ok()?;
+    // Small inputs rarely amortize the additional filesystem checks.
+    if meta.len() < 64 * 1024 {
+        return None;
+    }
+    let mut stat = std::mem::MaybeUninit::uninit();
+    // SAFETY: the descriptor remains open and success initializes stat.
+    let stat = unsafe {
+        if libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) != 0 {
+            return None;
+        }
+        stat.assume_init()
+    };
+    const ZFS: u32 = 0x2fc12fc1;
+    const XFS: u32 = 0x58465342;
+    if ![
+        ZFS,
+        XFS,
+        libc::EXT4_SUPER_MAGIC as u32,
+        libc::BTRFS_SUPER_MAGIC as u32,
+        libc::TMPFS_MAGIC as u32,
+    ]
+    .contains(&(stat.f_type as u32))
+    {
+        return None;
+    }
+    from_metadata(path, observed, meta)
+}
+
+fn from_metadata(path: &Path, observed: Duration, meta: fs::Metadata) -> Option<ContentHash> {
     // Avoid reusing evidence from filesystems with second-resolution change
     // times. Restoring mtime after an edit still changes inode status time.
     if !meta.is_file() || meta.ino() == 0 || meta.ctime_nsec() == 0 {

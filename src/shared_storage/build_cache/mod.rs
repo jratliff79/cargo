@@ -6,6 +6,8 @@ mod dependencies;
 #[cfg(target_os = "linux")]
 mod file_identity;
 pub(crate) mod lease;
+#[cfg(target_os = "linux")]
+mod memo;
 pub(crate) mod script;
 mod stage;
 mod toolchain;
