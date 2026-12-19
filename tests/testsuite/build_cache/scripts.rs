@@ -174,17 +174,27 @@ fn input_predicates() {
         .run();
 }
 
+// Exercise transfers of script results in isolation. In particular, the
+// peer injects corruption on the first object read. Keep the executable
+// out of the cache so it cannot consume that fault.
+fn build_with_uncached_executable(p: &Project) -> Execs {
+    let mut cmd = build(p);
+    cmd.arg("--config")
+        .arg("profile.dev.build-override.debug=true");
+    cmd
+}
+
 #[cargo_test]
 fn shared_script_output() {
     let shared = paths::root().join("shared");
-    build(&fixture("seed", SCRIPT))
+    build_with_uncached_executable(&fixture("seed", SCRIPT))
         .env("CARGO_STORAGE_DIR", &shared)
         .with_stderr_contains(RUN)
         .run();
     let local = paths::cargo_home().join("storage");
     local.rm_rf();
     let second = fixture("consumer", SCRIPT);
-    build(&second)
+    build_with_uncached_executable(&second)
         .env("CARGO_STORAGE_DIR", &shared)
         .with_stderr_does_not_contain(RUN)
         .run();
@@ -194,7 +204,7 @@ fn shared_script_output() {
         .run();
     local.rm_rf();
     shared.join("cargo/v1/objects").rm_rf();
-    build(&fixture("incomplete", SCRIPT))
+    build_with_uncached_executable(&fixture("incomplete", SCRIPT))
         .env("CARGO_STORAGE_DIR", &shared)
         .with_stderr_contains(RUN)
         .run();
@@ -298,7 +308,7 @@ fn verify_objects_from_provider() {
     let socket = dir.path().join("socket");
     let server = Server::start(&socket, &paths::root().join("shared"));
     let run = |name| {
-        let mut cmd = build(&fixture(name, SCRIPT));
+        let mut cmd = build_with_uncached_executable(&fixture(name, SCRIPT));
         cmd.env("CARGO_STORAGE_ENDPOINT", &socket);
         cmd
     };

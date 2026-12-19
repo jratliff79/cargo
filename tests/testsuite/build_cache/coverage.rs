@@ -7,7 +7,8 @@
 //! | Path dependency | Trimmed workspace library | Untrimmed, incremental, wrapper |
 //! | Transitive dependencies | Finished leaf outputs | Changed bytes or metadata only so far |
 //! | Build script | Same stdout and generated files | Changed directives, files or missing evidence |
-//! | Other targets | Never | Binaries, docs, macros and scripts |
+//! | Build script executable | Standalone host compilation | Changed source or toolchain |
+//! | Other targets | Never | Binaries, docs, macros and script runs |
 
 use cargo_test_support::{Execs, Project, git, project};
 
@@ -391,6 +392,55 @@ fn primary_workspace_library() {
         };
         p.process(out.join("debug").join(p.bin("app").file_name().unwrap()))
             .with_stdout_data(&format!("{expected}\n"))
+            .run();
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn build_script_compilation_is_separate_from_execution() {
+    const SCRIPT: &str = "[RUNNING] [..]rustc --crate-name build_script_build [..]";
+    for (root, offset, input) in [
+        ("producer", 0, 42),
+        ("consumer", 0, 17),
+        ("changed", 1, 17),
+        ("custom", 0, 17),
+        ("repeated", 0, 17),
+    ] {
+        let p = fixture(
+            root,
+            r#"pub fn value()->u32 {env!("RESULT").parse().unwrap()}"#,
+        );
+        p.change_file(
+            "leaf/build.rs",
+            &format!(
+                r#"
+            fn main() {{
+                let input = std::env::var("INPUT").unwrap().parse::<u32>().unwrap();
+                println!("cargo:rustc-env=RESULT={{}}", input + {offset});
+            }}
+        "#
+            ),
+        );
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .arg("--config")
+            .arg("profile.dev.debug=false")
+            .env("INPUT", input.to_string());
+        if matches!(root, "custom" | "repeated") {
+            cmd.env("LIBRARY_PATH", p.root().with_file_name("native"));
+        }
+        if root == "consumer" {
+            cmd.with_stderr_does_not_contain(SCRIPT);
+        } else {
+            cmd.with_stderr_contains(SCRIPT);
+        }
+        cmd.with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]")
+            .run();
+
+        let expected = input + offset;
+        p.process(p.bin("app"))
+            .with_stdout_data(&format!("{expected} [ROOT]/{root}\n"))
             .run();
     }
 }

@@ -59,6 +59,12 @@ impl Request {
         );
         let dir = tempfile::tempdir_in(recipe.output.parent().unwrap())?;
         for (name, file) in &manifest.files {
+            if recipe.product == Product::BuildScript {
+                anyhow::ensure!(
+                    file.mode.is_some_and(|mode| mode & 0o100 != 0),
+                    "non-executable build script"
+                );
+            }
             recipe
                 .cache
                 .store

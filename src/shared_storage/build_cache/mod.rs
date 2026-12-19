@@ -112,8 +112,9 @@ impl UnitCache {
                     .all(|dep| !dirty.contains(&dep.unit))
             });
             let keys = ready.into_iter().chain(waiting).filter_map(|unit| {
-                lookup_key(runner, unit)
+                lookup(runner, unit)
                     .ok()
+                    .map(|lookup| lookup.key)
                     .or_else(|| {
                         script::Recipe::prepare(runner, unit).map(|recipe| recipe.lookup_key())
                     })
@@ -161,22 +162,18 @@ enum Bypass {
     SourceKind,
 }
 
+struct Lookup {
+    key: LookupKey,
+    product: Product,
+}
+
 /// A coarse lookup needs no source reads or dependency observations.
-fn lookup_key(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<LookupKey, Bypass> {
+fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     let bcx = runner.bcx;
     let compiler = bcx.rustc();
     let id = unit.pkg.package_id();
-    if !matches!(
-        unit.mode,
-        CompileMode::Build | CompileMode::Check { test: false }
-    ) || !unit.target.is_lib()
-        || !matches!(
-            &*unit.target.rustc_crate_types(),
-            [CrateType::Lib | CrateType::Rlib]
-        )
-        || unit.artifact.is_true()
-        || unit.is_std
-    {
+    let product = Product::classify(runner, unit).ok_or(Bypass::TargetKind)?;
+    if unit.pkg.manifest().metabuild().is_some() || unit.artifact.is_true() || unit.is_std {
         return Err(Bypass::TargetKind);
     }
     // A mandatory root invocation or primary compiler override (such
@@ -260,12 +257,63 @@ fn lookup_key(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<LookupKey, By
     } else {
         return Err(Bypass::SourceKind);
     };
+    if product == Product::BuildScript {
+        key.str_field("product", "build-script");
+    }
     key.str_field("version", &compiler.verbose_version);
     key.str_field("unit", &runner.files().metadata(unit).unit_id().to_string());
-    Ok(key.finish_key())
+    Ok(Lookup {
+        key: key.finish_key(),
+        product,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Product {
+    Library,
+    BuildScript,
+}
+
+impl Product {
+    fn classify(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
+        if matches!(
+            unit.mode,
+            CompileMode::Build | CompileMode::Check { test: false }
+        ) && unit.target.is_lib()
+            && matches!(
+                unit.target.rustc_crate_types().as_slice(),
+                [CrateType::Lib | CrateType::Rlib]
+            )
+        {
+            return Some(Self::Library);
+        }
+        // Linked host products have different output and tool requirements.
+        // Start with dependency-free compilations and the default GNU toolchain.
+        if unit.mode != CompileMode::Build
+            || !unit.kind.is_host()
+            || unit.profile.debuginfo.is_turned_on()
+            || runner.bcx.rustc().host.as_str() != "x86_64-unknown-linux-gnu"
+            || !runner.unit_deps(unit).is_empty()
+            || !matches!(unit.profile.trim_paths, TomlTrimPaths::All)
+        {
+            return None;
+        }
+        unit.target.is_custom_build().then_some(Self::BuildScript)
+    }
+
+    fn accepts(self, unit: &Unit, name: &Path) -> bool {
+        match self {
+            Self::Library => matches!(
+                name.extension().and_then(|ext| ext.to_str()),
+                Some("rlib" | "rmeta")
+            ),
+            Self::BuildScript => name == Path::new(unit.target.crate_name().as_str()),
+        }
+    }
 }
 
 pub(crate) struct Recipe {
+    product: Product,
     cache: Arc<UnitCache>,
     key: LookupKey,
     package: PathBuf,
@@ -284,16 +332,20 @@ pub(crate) struct Recipe {
 impl Recipe {
     pub(crate) fn prepare(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
         let cache = runner.unit_cache.clone()?;
-        let key = lookup_key(runner, unit)
+        let Lookup { key, product } = lookup(runner, unit)
             .inspect_err(|reason| tracing::trace!(?reason, target = %unit.target.name(), "build cache bypass"))
             .ok()?;
         let output = runner.files().output_dir(unit);
         let mut outputs = BTreeSet::new();
         for file in &*runner.outputs(unit).ok()? {
-            let name = file.path.strip_prefix(&output).ok()?;
-            if name.components().count() != 1
-                || !matches!(name.extension()?.to_str()?, "rlib" | "rmeta")
+            // The target description lists a possible .dwp companion
+            // even when debuginfo is disabled for the host compilation.
+            if product != Product::Library && file.flavor == crate::compiler::FileFlavor::DebugInfo
             {
+                continue;
+            }
+            let name = file.path.strip_prefix(&output).ok()?;
+            if name.components().count() != 1 || !product.accepts(unit, name) {
                 return None;
             }
             outputs.insert(name.to_owned());
@@ -306,6 +358,7 @@ impl Recipe {
             return None;
         }
         Some(Self {
+            product,
             dependencies: dependencies::Inputs::prepare(runner, unit)?,
             cwd,
             cache,
@@ -333,10 +386,7 @@ impl Recipe {
         }
         // Never wait for object files, or restore on provisional evidence.
         // Only pure library builds can use metadata for every extern.
-        if self.outputs.iter().any(|name| {
-            name.extension()
-                .is_none_or(|ext| ext != "rlib" && ext != "rmeta")
-        }) {
+        if self.product != Product::Library {
             return None;
         }
         let metadata = self.dependencies.metadata()?;
@@ -373,6 +423,9 @@ impl Recipe {
             hash.hash_field("dependencies", b"", dependencies);
         }
         hash_arguments(&mut hash, cmd, &self)?;
+        if self.product != Product::Library {
+            hash_linker(&mut hash, cmd, &self.sysroot)?;
+        }
         // Other environment reads are reported in dep-info by env!/option_env!.
         for key in [
             "RUSTC_BOOTSTRAP",
@@ -503,6 +556,45 @@ fn digest_with_buffer(path: &Path, buffer: &mut [u8]) -> Option<ContentHash> {
         tracing::trace!(bytes = hasher.count(), elapsed = ?started.elapsed(), "build cache input hashed");
     }
     Some(hasher.finalize().into())
+}
+
+// Cargo's explicit linker and link flags are rejected by hash_arguments.
+// As for rustc itself, require a stable installation during the build.
+fn hash_linker(hash: &mut KeyHasher, cmd: &ProcessBuilder, sysroot: &Path) -> Option<()> {
+    // The compiler can run in a different working directory. Only resolve
+    // the inherited search path when every entry is absolute.
+    let path = cmd.get_env("PATH")?;
+    if cmd.get_envs().contains_key("PATH")
+        || std::env::split_paths(&path).any(|entry| !entry.is_absolute())
+    {
+        return None;
+    }
+    // A custom search path can select tools or archives outside the
+    // installation we verified, even for a dependency-free crate.
+    for name in [
+        "COMPILER_PATH",
+        "GCC_EXEC_PREFIX",
+        "LIBRARY_PATH",
+        "LD_RUN_PATH",
+        "LD_PRELOAD",
+    ] {
+        if cmd.get_env(name).is_some() {
+            return None;
+        }
+    }
+    hash.field("link-path", path.as_encoded_bytes());
+    for tool in [
+        paths::resolve_executable(Path::new("cc")).ok()?,
+        paths::resolve_executable(Path::new("ld")).ok()?,
+        sysroot.join("lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"),
+    ] {
+        hash.hash_field(
+            "linker",
+            tool.as_os_str().as_encoded_bytes(),
+            file_digest(&tool)?,
+        );
+    }
+    Some(())
 }
 
 /// Capture the entire unpacked package before invoking rustc. This covers

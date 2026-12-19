@@ -2212,6 +2212,14 @@ and inputs outside the package can also prevent reuse. Cargo checks the
 compiler, command, package contents, and environment variables reported
 by rustc before accepting a match.
 
+On `x86_64-unknown-linux-gnu`, Cargo can reuse a build script executable
+compiled without dependencies or debug information with `trim-paths = "all"`. The script still
+runs under the usual freshness rules. Only share linked outputs between
+hosts with the same system libraries and default linker installation.
+Relative `PATH` entries and custom library search paths prevent reuse.
+Cargo checks the compiler driver, linker binaries, and search paths, but
+does not track every native library or linker configuration file.
+
 The registry source path normally affects the result. To make results portable
 across registry directories, consider setting
 [`trim-paths`](profiles.md#trim-paths) to `"all"` in the selected profile.
