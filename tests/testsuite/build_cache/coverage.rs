@@ -606,23 +606,29 @@ fn build_script_tracks_transitive_build_dependencies() {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-#[cargo_test]
-fn proc_macro_tracks_transitive_dependencies() {
-    for (root, value) in [("producer", 42), ("consumer", 42), ("changed", 17)] {
-        let p = fixture(
-            root,
-            r#"
+fn macro_project(root: &str, value: u32) -> Project {
+    let p = fixture(
+        root,
+        r#"
             #[proc_macro]
             pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
                 helper::value().to_string().parse().unwrap()
             }
         "#,
-        );
-        add_helpers(&p, "dependencies", value);
-        p.change_file(
-            "leaf/Cargo.toml",
-            &(p.read_file("leaf/Cargo.toml") + "\n[lib]\nproc-macro = true\n"),
-        );
+    );
+    add_helpers(&p, "dependencies", value);
+    p.change_file(
+        "leaf/Cargo.toml",
+        &(p.read_file("leaf/Cargo.toml") + "\n[lib]\nproc-macro = true\n"),
+    );
+    p
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn proc_macro_tracks_transitive_dependencies() {
+    for (root, value) in [("producer", 42), ("consumer", 42), ("changed", 17)] {
+        let p = macro_project(root, value);
         p.change_file("mid/src/lib.rs", "pub fn value()->u32 { leaf::value!() }");
         let mut cmd = p.cargo("build -v -Zbuild-cache");
         cmd.masquerade_as_nightly_cargo(&["build-cache"])
@@ -830,5 +836,59 @@ fn application_and_harness_links_require_complete_link_inputs() {
                 .run();
         }
         p.process(p.bin("app")).with_stdout_data("local\n").run();
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn shared_host_dependency_feeds_script_and_macro_in_application() {
+    const SCRIPT: &str = "[RUNNING] [..]rustc --crate-name build_script_build [..]";
+    for (root, value) in [("producer", 42), ("consumer", 42), ("changed", 17)] {
+        let p = macro_project(root, value);
+        p.change_file(
+            "mid/Cargo.toml",
+            &(p.read_file("mid/Cargo.toml")
+                + r#"
+            [build-dependencies]
+            helper = { path = "../helper" }
+        "#),
+        );
+        p.change_file(
+            "mid/build.rs",
+            r#"
+            fn main() {
+                println!("cargo:rustc-env=RESULT={}", helper::value());
+                println!("cargo:rerun-if-changed=build.rs");
+            }
+        "#,
+        );
+        p.change_file(
+            "mid/src/lib.rs",
+            r#"
+            pub fn value()->u32 { leaf::value!() + env!("RESULT").parse::<u32>().unwrap() }
+        "#,
+        );
+        let build = || {
+            let mut cmd = p.cargo("build -v -Zbuild-cache");
+            cmd.masquerade_as_nightly_cargo(&["build-cache"])
+                .arg("--config")
+                .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
+                .arg("profile.dev.debug=false");
+            cmd
+        };
+        let mut cmd = build();
+        if root == "consumer" {
+            cmd.with_stderr_does_not_contain(SCRIPT)
+                .with_stderr_does_not_contain(LEAF);
+        } else {
+            cmd.with_stderr_contains(SCRIPT).with_stderr_contains(LEAF);
+        }
+        cmd.with_stderr_contains(MID)
+            .with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]")
+            .run();
+        p.process(p.bin("app"))
+            .with_stdout_data(&format!("{} [ROOT]/{root}\n", value * 2))
+            .run();
+        build().with_stderr_does_not_contain("[RUNNING] [..]").run();
     }
 }

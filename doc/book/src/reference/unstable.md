@@ -2198,13 +2198,18 @@ The experiment covers `build` and `check` for non-incremental library
 dependencies. These may be registry libraries with a package checksum, or
 Git libraries resolved to a full commit and workspace libraries with
 `trim-paths = "all"`. A workspace library can be a primary target, including
-at the workspace root, when both output directories are outside its package.
+at the workspace root. Target and build directories can be outside the
+package or direct children of its root. Cargo omits these output directories
+from the package snapshot. Reading source inputs there prevents publication.
 Compilations with companion path mapping files still run normally. Explicit
 reads of `CARGO_MANIFEST_DIR` remain sensitive to relocation.
-With `trim-paths = "object"` and no debuginfo, Cargo can reuse workspace
+With `trim-paths = "object"`, Cargo can reuse workspace
 libraries across output directories at the same source location, including
 with an explicit target triple. Metadata can retain absolute paths, so
 moving the workspace still requires compilation in this profile.
+This also applies to builds with debug information. A configured target
+linker can be used with library checks that emit metadata alone. Changing
+its argument invalidates a match, including when checking another target.
 
 Cargo can also reuse a library that depends on a tree of Rust libraries or
 its own build script. It compares the finished dependencies' artifacts,
@@ -2218,14 +2223,18 @@ compiler, command, package contents, and environment variables reported
 by rustc before accepting a match.
 
 On `x86_64-unknown-linux-gnu`, Cargo can reuse a build script executable
-or procedural macro compiled without dependencies or debug information with `trim-paths = "all"`.
+or procedural macro compiled without debug information with `trim-paths = "all"`.
+The compilation can depend on completed Rust libraries, including transitive
+dependencies. Dependencies with build scripts, native links declared in the
+manifest or custom compiler options prevent reuse.
 Scripts still run under the usual freshness rules. Cargo compiles consumers
 of procedural macros normally so macro expansion can observe the current
 build environment. Only share linked outputs between
 hosts with the same system libraries and default linker installation.
 Relative `PATH` entries and custom library search paths prevent reuse.
 Cargo checks the compiler driver, linker binaries, and search paths, but
-does not track every native library or linker configuration file.
+does not track every native library or linker configuration file. Application
+binaries and test harnesses still require ordinary linking.
 
 The registry source path normally affects the result. To make results portable
 across registry directories, consider setting
