@@ -4,7 +4,7 @@
 //! | --- | --- | --- |
 //! | Registry library | Pinned source | Changed package, tool, flags or environment |
 //! | Path dependency | Trimmed workspace child | Untrimmed, incremental, root, wrapper |
-//! | Direct dependencies | Finished leaf outputs | Changed bytes or metadata only so far |
+//! | Transitive dependencies | Finished leaf outputs | Changed bytes or metadata only so far |
 //! | Build script | Same stdout and generated files | Changed directives, files or missing evidence |
 //! | Other targets | Never | Binaries, docs, macros and scripts |
 
@@ -195,4 +195,44 @@ fn compilation_context() {
         }
         cmd.run();
     }
+}
+
+fn chain(root: &str, source: &str) -> Project {
+    let p = fixture(root, source);
+    p.change_file(
+        "upper/Cargo.toml",
+        r#"
+        [package]
+        name = "upper"
+        version = "0.1.0"
+        edition = "2021"
+        [dependencies]
+        mid = { path = "../mid" }
+    "#,
+    );
+    p.change_file("upper/src/lib.rs", "pub fn value()->u32 { mid::value() }");
+    p.change_file(
+        "Cargo.toml",
+        &p.read_file("Cargo.toml").replace("mid", "upper"),
+    );
+    p.change_file(
+        "src/main.rs",
+        &p.read_file("src/main.rs").replace("mid", "upper"),
+    );
+    p
+}
+
+const UPPER: &str = "[RUNNING] [..]rustc --crate-name upper [..]";
+
+#[cargo_test]
+fn transitive_library_inputs() {
+    check(&chain("producer", SOURCE))
+        .with_stderr_contains(UPPER)
+        .run();
+    check(&chain("consumer", SOURCE))
+        .with_stderr_does_not_contain(UPPER)
+        .run();
+    check(&chain("changed", "pub const fn value()->u32 {17}"))
+        .with_stderr_contains(UPPER)
+        .run();
 }

@@ -1,5 +1,5 @@
 //! Fingerprint finished producer outputs, never provisional metadata.
-//! Limit the closure to direct leaf libraries and the package's own script.
+//! Include indirect libraries that rustc can find on its dependency search path.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -12,21 +12,38 @@ use super::{
     BuildRunner, ContentHash, KeyHasher, Unit, UnitCache, UnitIndex, file_digest, snapshot,
 };
 
-pub(super) fn supported(runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
-    runner.unit_deps(unit).iter().all(|dep| {
-        let dep = &dep.unit;
-        if dep.mode.is_run_custom_build() {
-            return dep.pkg.package_id() == unit.pkg.package_id();
+pub(super) fn producers<'a>(runner: &'a BuildRunner<'_, '_>, unit: &Unit) -> Option<Vec<&'a Unit>> {
+    let mut seen = BTreeSet::new();
+    let mut pending = Vec::from([unit]);
+    let mut producers = Vec::new();
+    while let Some(parent) = pending.pop() {
+        for edge in runner.unit_deps(parent) {
+            let dep = &edge.unit;
+            if dep.mode.is_run_custom_build() {
+                if parent != unit || dep.pkg.package_id() != unit.pkg.package_id() {
+                    return None;
+                }
+                producers.push(dep);
+                continue;
+            }
+            if !seen.insert(runner.bcx.unit_to_index[dep]) {
+                continue;
+            }
+            if dep.artifact.is_true()
+                || !dep.target.is_lib()
+                || dep.is_std
+                || !matches!(
+                    dep.target.rustc_crate_types().as_slice(),
+                    [CrateType::Lib | CrateType::Rlib]
+                )
+            {
+                return None;
+            }
+            pending.push(dep);
+            producers.push(dep);
         }
-        runner.unit_deps(dep).is_empty()
-            && !dep.artifact.is_true()
-            && dep.target.is_lib()
-            && !dep.is_std
-            && matches!(
-                dep.target.rustc_crate_types().as_slice(),
-                [CrateType::Lib | CrateType::Rlib]
-            )
-    })
+    }
+    Some(producers)
 }
 
 #[derive(Default)]
@@ -44,8 +61,7 @@ struct Generated {
 impl Inputs {
     pub(super) fn prepare(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
         let mut inputs = Self::default();
-        for dep in runner.unit_deps(unit) {
-            let dep = &dep.unit;
+        for dep in producers(runner, unit)? {
             inputs.producers.insert(runner.bcx.unit_to_index[dep]);
             if dep.mode.is_run_custom_build() {
                 if inputs.generated.is_some() {

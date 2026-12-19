@@ -2197,7 +2197,7 @@ $ cargo +nightly build -Zbuild-cache
 The experiment covers `build` and `check` for non-incremental library
 dependencies. These may be registry libraries with a package checksum or
 path dependencies below the workspace root with `trim-paths = "all"`.
-Cargo can also reuse a library that depends directly on leaf libraries or
+Cargo can also reuse a library that depends on a tree of Rust libraries or
 its own build script. It compares the finished dependencies' artifacts,
 script directives and generated files by content. When only metadata is
 available, Cargo can start the compiler immediately to preserve pipelining.

@@ -184,7 +184,7 @@ fn lookup_key(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<LookupKey, By
     if unit.pkg.manifest().links().is_some() {
         return Err(Bypass::NativeLinks);
     }
-    if !dependencies::supported(runner, unit) {
+    if dependencies::producers(runner, unit).is_none() {
         return Err(Bypass::Dependencies);
     }
     if compiler.wrapper.is_some() || compiler.workspace_wrapper.is_some() {
