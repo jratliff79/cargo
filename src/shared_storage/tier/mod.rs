@@ -1,0 +1,242 @@
+//! Transfer immutable file contents and conditionally replace named roots.
+//!
+//! A backend sees opaque bytes. Only Cargo can merge candidates, determine
+//! which blobs they reference, or decide whether a candidate applies.
+
+mod directory;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+use anyhow::ensure;
+use cargo_util::paths;
+use tempfile::NamedTempFile;
+
+use super::keys::{ContentHash, LookupKey};
+use super::layout::SharedStorageLayout;
+use super::store::{
+    Candidate, Index, MAX_CANDIDATES, MAX_INDEX, MAX_MANIFEST, ManifestFiles, Store, decode_index,
+    decode_manifest,
+};
+use crate::CargoResult;
+
+/// Keep metadata reads bounded even when the source is malformed.
+const MAX_OBJECT: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_RETRIES: usize = 8;
+
+#[derive(Clone, Copy, Debug)]
+enum Blob {
+    Object(ContentHash),
+    Manifest(ContentHash),
+}
+
+impl Blob {
+    fn hash(self) -> ContentHash {
+        match self {
+            Self::Object(hash) | Self::Manifest(hash) => hash,
+        }
+    }
+
+    fn path(self, layout: &SharedStorageLayout) -> PathBuf {
+        match self {
+            Self::Object(hash) => layout.object_path(hash),
+            Self::Manifest(hash) => layout.manifest_path(hash),
+        }
+    }
+
+    fn limit(self) -> u64 {
+        match self {
+            Self::Object(_) => MAX_OBJECT,
+            Self::Manifest(_) => MAX_MANIFEST,
+        }
+    }
+}
+
+/// A missing token on a write requires that the root is still absent.
+struct Root {
+    bytes: Vec<u8>,
+    token: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Publication {
+    Committed,
+    Conflict,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Fetch {
+    Present,
+    Missing,
+}
+
+/// A single worker owns the connection. Fetches write only to private files.
+trait Tier: Send {
+    fn get(&mut self, blob: Blob, into: &mut File) -> CargoResult<Fetch>;
+    fn put(&mut self, blob: Blob, source: &Path) -> CargoResult<()>;
+    fn read(&mut self, key: LookupKey) -> CargoResult<Option<Root>>;
+    fn replace(
+        &mut self,
+        key: LookupKey,
+        expected: Option<&str>,
+        bytes: &[u8],
+    ) -> CargoResult<Publication>;
+}
+
+fn regular_file(path: &Path, limit: u64) -> CargoResult<File> {
+    super::check_partition(path)?;
+    let file = super::open_regular(path)?;
+    ensure!(file.metadata()?.len() <= limit, "oversized storage entry");
+    Ok(file)
+}
+
+fn verify(blob: Blob, path: &Path) -> CargoResult<()> {
+    let mut hasher = blake3::Hasher::new();
+    let file = regular_file(path, blob.limit())?.take(blob.limit() + 1);
+    hasher.update_reader(file)?;
+    let len = hasher.count();
+    ensure!(
+        len <= blob.limit() && ContentHash::from_blake3(hasher.finalize()) == blob.hash(),
+        "invalid storage object {}",
+        blob.hash()
+    );
+    Ok(())
+}
+
+/// The winner of the installation race must satisfy the same checks as
+/// a newly fetched file. A directory or a truncated file is never a hit.
+fn install(
+    blob: Blob,
+    dest: &Path,
+    write: impl FnOnce(&mut File) -> CargoResult<Fetch>,
+) -> CargoResult<Fetch> {
+    if dest.try_exists()? {
+        verify(blob, dest)?;
+        return Ok(Fetch::Present);
+    }
+    let parent = dest.parent().unwrap();
+    paths::create_dir_all(parent)?;
+    super::check_partition(dest)?;
+    let mut staged = NamedTempFile::new_in(parent)?;
+    if write(staged.as_file_mut())? == Fetch::Missing {
+        return Ok(Fetch::Missing);
+    }
+    let staged = staged.into_temp_path();
+    verify(blob, &staged)?;
+    match staged.persist_noclobber(dest) {
+        Ok(()) => {}
+        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => verify(blob, dest)?,
+        Err(err) => return Err(err.error.into()),
+    }
+    Ok(Fetch::Present)
+}
+
+fn members(
+    layout: &SharedStorageLayout,
+    manifest: ContentHash,
+) -> CargoResult<BTreeSet<ContentHash>> {
+    let bytes = super::read_limited(&layout.manifest_path(manifest), MAX_MANIFEST)?;
+    ensure!(
+        ContentHash::of_bytes(&bytes) == manifest,
+        "invalid storage manifest {manifest}"
+    );
+    let manifest: ManifestFiles = decode_manifest(&bytes)?;
+    Ok(manifest.files.into_values().map(|file| file.hash).collect())
+}
+
+/// Transfer the exact closure for one candidate, never the entire local
+/// index. A later update may have added candidates we did not upload.
+fn publish(
+    tier: &mut dyn Tier,
+    local: &SharedStorageLayout,
+    key: LookupKey,
+    candidate: Candidate,
+) -> CargoResult<()> {
+    ensure!(
+        !candidate.is_unconditional(),
+        "cannot export a mutable snapshot"
+    );
+    for hash in members(local, candidate.entry)? {
+        let blob = Blob::Object(hash);
+        let source = blob.path(local);
+        verify(blob, &source)?;
+        tier.put(blob, &source)?;
+    }
+    tier.put(
+        Blob::Manifest(candidate.entry),
+        &local.manifest_path(candidate.entry),
+    )?;
+    merge(tier, key, candidate)
+}
+
+fn merge(tier: &mut dyn Tier, key: LookupKey, candidate: Candidate) -> CargoResult<()> {
+    for attempt in 0..MAX_RETRIES {
+        if attempt > 0 {
+            // Contended filesystem locks can otherwise consume the entire
+            // retry budget while the winning writer is still replacing a file.
+            std::thread::sleep(std::time::Duration::from_micros(250 << attempt));
+        }
+        let root = tier.read(key)?;
+        let current = match &root {
+            Some(root) => decode_index(&root.bytes)?,
+            None => Index::default(),
+        };
+        if current.candidates.contains(&candidate) {
+            return Ok(());
+        }
+        let next = Index {
+            candidates: vec![candidate.clone()],
+        };
+        let merged = current.merge_newer_with_limit(next, MAX_CANDIDATES);
+        let bytes = serde_json::to_vec(&merged)?;
+        ensure!(bytes.len() as u64 <= MAX_INDEX, "oversized storage index");
+        let expected = root.as_ref().map(|root| root.token.as_str());
+        if tier.replace(key, expected, &bytes)? == Publication::Committed {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("storage index remains busy")
+}
+
+/// Make immutable data available first. The caller can then merge the
+/// returned candidates under its short local lock without any provider I/O.
+fn fetch(tier: &mut dyn Tier, store: &Store, key: LookupKey) -> CargoResult<Index> {
+    let Some(root) = tier.read(key)? else {
+        return Ok(Index::default());
+    };
+    let local = &store.layout;
+    let known = store.read_index(key);
+    let mut fetched = Index::default();
+    'candidate: for candidate in decode_index(&root.bytes)?.candidates {
+        if candidate.is_unconditional() {
+            continue;
+        }
+        // Checking reachability suffices to skip a redundant transfer. The
+        // consumer still verifies the bytes it actually materializes.
+        if known.candidates.contains(&candidate)
+            && let Ok(files) = members(local, candidate.entry)
+            && files.iter().all(|hash| local.object_path(*hash).is_file())
+        {
+            continue;
+        }
+        let manifest = Blob::Manifest(candidate.entry);
+        if install(manifest, &manifest.path(local), |out| {
+            tier.get(manifest, out)
+        })? == Fetch::Missing
+        {
+            continue;
+        }
+        for hash in members(local, candidate.entry)? {
+            let blob = Blob::Object(hash);
+            if install(blob, &blob.path(local), |out| tier.get(blob, out))? == Fetch::Missing {
+                continue 'candidate;
+            }
+        }
+        fetched.candidates.push(candidate);
+    }
+    Ok(fetched)
+}

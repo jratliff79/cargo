@@ -1,0 +1,92 @@
+use super::directory::Directory;
+use super::*;
+use serde_json::json;
+use std::fs;
+use std::io::Write;
+
+fn candidate(store: &Store, data: &[u8]) -> Candidate {
+    let src = store.layout.root.join("output");
+    fs::write(&src, data).unwrap();
+    let hash = ContentHash::of_bytes(data);
+    let output = store.store_object(&src, hash).unwrap();
+    let payload = json!({"files": {"output": output.file}});
+    let (entry, _pin) = store.write_manifest(&payload).unwrap();
+    Candidate {
+        request: Some(hash),
+        ..Candidate::unconditional(entry)
+    }
+}
+
+#[test]
+fn competing_writers_merge_and_replay_after_unknown_completion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let first = Store::open(&tmp.path().join("first")).unwrap();
+    let second = Store::open(&tmp.path().join("second")).unwrap();
+    let third = Store::open(&tmp.path().join("third")).unwrap();
+    let remote = tmp.path().join("remote");
+    let mut a = Directory::new(&remote);
+    let mut b = Directory::new(&remote);
+    let key = LookupKey::from_hash(ContentHash::of_bytes(b"common"));
+    let x = candidate(&first, b"alpha");
+    let y = candidate(&second, b"beta");
+    assert!(a.read(key).unwrap().is_none());
+    assert!(b.read(key).unwrap().is_none());
+    publish(&mut a, &first.layout, key, x.clone()).unwrap();
+    assert_eq!(
+        b.replace(key, None, b"stale").unwrap(),
+        Publication::Conflict
+    );
+    let stale = b.read(key).unwrap().unwrap();
+    publish(&mut b, &second.layout, key, y.clone()).unwrap();
+    assert_eq!(
+        a.replace(key, Some(&stale.token), &stale.bytes).unwrap(),
+        Publication::Conflict
+    );
+    // Retrying after an unobserved success must not demote another writer.
+    publish(&mut a, &first.layout, key, x.clone()).unwrap();
+    let restored = fetch(&mut Directory::new(&remote), &third, key).unwrap();
+    assert_eq!(restored.candidates, [y, x]);
+    for data in [b"alpha".as_slice(), b"beta"] {
+        assert!(third.object_present(ContentHash::of_bytes(data)));
+    }
+}
+
+#[test]
+fn missing_or_corrupt_data_never_publishes_a_local_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(&tmp.path().join("local")).unwrap();
+    let remote = tmp.path().join("remote");
+    let mut tier = Directory::new(&remote);
+    let key = LookupKey::from_hash(ContentHash::of_bytes(b"key"));
+    let item = candidate(&store, b"value");
+    publish(&mut tier, &store.layout, key, item.clone()).unwrap();
+    let empty = Store::open(&tmp.path().join("empty")).unwrap();
+    let layout = SharedStorageLayout::new(&remote);
+    let object = layout.object_path(ContentHash::of_bytes(b"value"));
+    fs::remove_file(&object).unwrap();
+    assert!(fetch(&mut tier, &empty, key).unwrap().candidates.is_empty());
+    fs::write(&object, b"wrong").unwrap();
+    assert!(fetch(&mut tier, &empty, key).is_err());
+    assert!(publish(&mut tier, &store.layout, key, item.clone()).is_err());
+    fs::remove_file(&object).unwrap();
+    fs::create_dir(&object).unwrap();
+    assert!(fetch(&mut tier, &empty, key).is_err());
+    fs::write(layout.index_entry(key), b"bad root").unwrap();
+    assert!(fetch(&mut tier, &empty, key).is_err());
+    assert!(merge(&mut tier, key, item).is_err());
+    assert_eq!(fs::read(layout.index_entry(key)).unwrap(), b"bad root");
+}
+
+#[test]
+fn verify_existing_file_even_if_it_won_a_race() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("object");
+    let blob = Blob::Object(ContentHash::of_bytes(b"correct"));
+    let result = install(blob, &dest, |file| {
+        file.write_all(b"correct")?;
+        fs::write(&dest, b"corrupt")?;
+        Ok(Fetch::Present)
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read(&dest).unwrap(), b"corrupt");
+}

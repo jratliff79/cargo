@@ -16,6 +16,8 @@ pub(crate) mod locking;
     reason = "private named-root APIs are used by optional cache clients"
 )]
 pub(crate) mod store;
+#[cfg(test)]
+mod tier;
 #[allow(dead_code, reason = "tree snapshots have no production client yet")]
 mod tree;
 
