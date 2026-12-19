@@ -20,6 +20,8 @@ pub struct SharedStorageLayout {
     /// Per-root lock files serializing updates to `index/`, partitioned by
     /// `key[..2]/key[2..].lock` and reclaimed by GC when stale.
     pub index_locks: PathBuf,
+    /// Advisory locks for concurrent cache misses, partitioned by input hash.
+    pub leases: PathBuf,
     /// Last used timestamps of build manifests, named by the manifest's object hash.
     /// These are the roots for garbage collecting `objects`.
     pub build_index: PathBuf,
@@ -36,6 +38,7 @@ impl SharedStorageLayout {
             manifests: root.join("manifests"),
             index: root.join("index"),
             index_locks: root.join(".locks/index"),
+            leases: root.join(".locks/leases"),
             build_index: root.join("build-index"),
             staging: root.join(".staging"),
             gc_lock: root.join(".gc.lock"),

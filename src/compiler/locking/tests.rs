@@ -31,11 +31,11 @@ fn descriptor_budget_lends_vacant_slots_until_admission() {
         slots: DESCRIPTORS_PER_WORKER,
     };
     assert!(locks.inspect(keys, budget).unwrap().is_none());
-    assert_eq!(locks.worker_limit(), 1);
+    assert_eq!(locks.worker_limit(0), 1);
     for key in 0..count {
         locks.release(LockKey(key));
     }
-    assert_eq!(locks.worker_limit(), 3);
+    assert_eq!(locks.worker_limit(0), 3);
     for key in 0..count {
         let unit = UnitIndex(key as u64);
         let id = JobId(key as u32);
@@ -46,10 +46,27 @@ fn descriptor_budget_lends_vacant_slots_until_admission() {
         let vacant = count - key - 1;
         assert_eq!(locks.vacant_keys, vacant);
         assert_eq!(
-            locks.worker_limit(),
+            locks.worker_limit(0),
             1 + vacant.saturating_sub(1) / DESCRIPTORS_PER_WORKER
         );
     }
+}
+
+#[test]
+fn leases_use_the_same_descriptor_budget_as_workers() {
+    let mut locks = UnitLocks {
+        worker_slots: Some(2 * DESCRIPTORS_PER_WORKER),
+        ..Default::default()
+    };
+    assert_eq!(locks.worker_limit(0), 2);
+    assert_eq!(locks.worker_limit(1), 1);
+    locks.vacant_keys = 3;
+    assert_eq!(locks.worker_limit(2), 2);
+    locks.vacant_keys = 0;
+    locks.worker_slots = Some(DESCRIPTORS_PER_WORKER);
+    // The implicit worker can still execute without a lease.
+    assert_eq!(locks.worker_limit(1), 0);
+    assert_eq!(locks.worker_limit(0), 1);
 }
 
 #[test]
@@ -59,9 +76,9 @@ fn descriptor_budget_preserves_running_workers_as_keys_acquire_guards() {
         vacant_keys: DESCRIPTORS_PER_WORKER + 1,
         ..Default::default()
     };
-    assert_eq!(locks.worker_limit(), 2);
+    assert_eq!(locks.worker_limit(0), 2);
     locks.vacant_keys -= 1;
-    assert_eq!(locks.worker_limit(), 1);
+    assert_eq!(locks.worker_limit(0), 1);
 
     // A partial worker reserve can combine with vacant key slots.
     // Reclaim every key at the one-worker threshold and its neighbors.
@@ -70,7 +87,7 @@ fn descriptor_budget_preserves_running_workers_as_keys_acquire_guards() {
         locks.worker_slots = Some(slots);
         locks.vacant_keys = 64;
         while locks.vacant_keys != 0 {
-            if running < locks.worker_limit() {
+            if running < locks.worker_limit(0) {
                 locks.vacant_keys -= 1;
                 running += 1;
             } else {
@@ -175,7 +192,7 @@ fn descriptor_budget_keeps_the_last_worker_slot() {
         slots: DESCRIPTORS_PER_WORKER,
     };
     assert!(locks.inspect(keys(), exact).unwrap().is_none());
-    assert_eq!(locks.worker_limit(), 1);
+    assert_eq!(locks.worker_limit(0), 1);
 }
 
 #[cfg(target_os = "linux")]

@@ -3,6 +3,7 @@
 //! predicates from the compiler's dep-info can authorize reuse.
 
 mod dependencies;
+pub(crate) mod lease;
 pub(crate) mod script;
 mod stage;
 

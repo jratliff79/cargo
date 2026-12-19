@@ -200,7 +200,7 @@ mod tests {
                 worker_slots: Some(available_slots(limit, occupied, keys.len())),
                 ..Default::default()
             }
-            .worker_limit()
+            .worker_limit(0)
         };
         assert_eq!(workers(minimum - 1), 0);
         assert_eq!(workers(minimum), 1);
@@ -227,7 +227,7 @@ mod tests {
                 worker_slots: Some(available_slots(limit, 9, keys)),
                 ..Default::default()
             }
-            .worker_limit()
+            .worker_limit(0)
         };
         assert_eq!(workers(64, 20), 0);
         assert_eq!(workers(64, 0), 4);

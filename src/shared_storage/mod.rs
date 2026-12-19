@@ -107,11 +107,12 @@ fn garbage(
         });
     }
     roots.sort_unstable_by(|a, b| b.used.cmp(&a.used).then_with(|| a.path.cmp(&b.path)));
-    // The exclusive store lock rules out active index writers.
+    // The exclusive store lock rules out active writers and lease owners.
     let locks = layout.index_locks.parent().unwrap();
     if locks.try_exists()? {
         check_directory(locks)?;
         remove.extend(entries_with_suffix(&layout.index_locks, ".lock")?.into_values());
+        remove.extend(entries_with_suffix(&layout.leases, ".lock")?.into_values());
     }
     let mut objects: BTreeMap<_, _> = entries(&layout.objects)?
         .into_iter()
@@ -362,6 +363,17 @@ mod tests {
             assert!(!removed.contains(&layout.object_path(member)));
         }
         assert_eq!(garbage(&layout, None, Some(0)).unwrap().len(), 7);
+    }
+
+    #[test]
+    fn garbage_includes_reclaimable_leases() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = SharedStorageLayout::new(dir.path());
+        let key = ContentHash::of_bytes(b"inputs");
+        let path = key.partitioned_path_with_ext(&layout.leases, ".lock");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"").unwrap();
+        assert_eq!(garbage(&layout, None, None).unwrap(), [path]);
     }
 
     #[test]

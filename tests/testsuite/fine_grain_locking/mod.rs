@@ -19,6 +19,8 @@ mod admission;
 mod executor;
 mod inspection;
 mod layout;
+#[cfg(not(target_os = "solaris"))]
+mod leases;
 mod lifetime;
 mod planning;
 mod polling;
@@ -572,8 +574,8 @@ fn build_recording_wrapper() -> PathBuf {
 
                 fn main() {
                     let mut args = std::env::args_os().skip(1).collect::<Vec<_>>();
-                    // RUSTDOC selects the driver itself, unlike RUSTC_WRAPPER.
-                    if let Some(driver) = std::env::var_os("WRAPPER_RUSTDOC") {
+                    // RUSTC and RUSTDOC select the driver itself, unlike RUSTC_WRAPPER.
+                    if let Some(driver) = std::env::var_os("WRAPPER_DRIVER") {
                         args.insert(0, driver);
                     }
                     let crate_name = args
@@ -653,7 +655,7 @@ fn cargo_doc(p: &Project, controls: &WrapperControls, cmd: &str) -> Execs {
     execs
         .env("RUSTDOC", recording_wrapper())
         .env(
-            "WRAPPER_RUSTDOC",
+            "WRAPPER_DRIVER",
             std::env::var_os("RUSTDOC").unwrap_or_else(|| "rustdoc".into()),
         )
         .env("WRAPPER_DIR", &controls.dir);

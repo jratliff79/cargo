@@ -764,14 +764,19 @@ impl UnitLocks {
         }
     }
 
-    pub(super) fn worker_limit(&self) -> usize {
+    /// Charge one descriptor per live or prospective build cache lease.
+    pub(super) fn worker_limit(&self, leases: usize) -> usize {
         // A probe can reclaim one vacant slot and start a worker. Charge
         // both before admission. The next limit may fall below the number
         // running, but their descriptors still fit until a worker finishes.
         // A completion can also borrow one temporary reader to sample
         // a pending consumer. That descriptor uses the transient reserve.
         self.worker_slots.map_or(usize::MAX, |slots| {
-            worker_capacity(slots.saturating_add(self.vacant_keys.saturating_sub(1)))
+            worker_capacity(
+                slots
+                    .saturating_add(self.vacant_keys.saturating_sub(1))
+                    .saturating_sub(leases),
+            )
         })
     }
 }

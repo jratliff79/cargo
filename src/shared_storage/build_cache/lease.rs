@@ -1,0 +1,179 @@
+//! Advisory local coordination. A lease can delay a command, but it never
+//! authorizes a hit. The worker reconstructs the full request and validates
+//! every candidate after admission, even if the lease was uncontended.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{self, Read as _};
+use std::path::{Path, PathBuf};
+
+use cargo_util::paths;
+
+use super::{ContentHash, InputDigest, KeyHasher, Recipe, RootedPath, env_digest, valid_env_name};
+use crate::compiler::{BuildRunner, Unit};
+use crate::shared_storage::{check_directory, locking, open_regular};
+
+pub(crate) enum Probe {
+    Proceed,
+    Owner(File),
+    Busy,
+}
+
+/// Bound the scheduler's work even on the first build, when no dep-info is
+/// available. Discard partial evidence. Never open a path from the index.
+fn source_evidence(root: &Path) -> Option<BTreeMap<PathBuf, ContentHash>> {
+    const LIMIT: u64 = 256 * 1024;
+    let mut bytes = LIMIT;
+    let mut entries = 128usize;
+    let mut sources = BTreeMap::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        check_directory(&dir).ok()?;
+        for entry in fs::read_dir(dir).ok()? {
+            entries = entries.checked_sub(1)?;
+            let entry = entry.ok()?;
+            let path = entry.path();
+            if entry.file_type().ok()?.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let mut source = open_regular(&path).ok()?.take(bytes + 1);
+            let mut hash = blake3::Hasher::new();
+            bytes = bytes.checked_sub(io::copy(&mut source, &mut hash).ok()?)?;
+            sources.insert(
+                path.strip_prefix(root).ok()?.to_owned(),
+                hash.finalize().into(),
+            );
+        }
+    }
+    tracing::trace!(bytes = LIMIT - bytes, "build cache lease inputs hashed");
+    Some(sources)
+}
+
+/// Check for plausible local hits before waiting. The full request digest
+/// also requires the compiler, dependencies and final command. Leave those
+/// to the worker. A false positive here only permits duplicate work.
+fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> {
+    let recipe = Recipe::prepare(runner, unit)?;
+    let index = recipe.cache.store.current_index(recipe.key).ok()?;
+    let sources = source_evidence(&recipe.package)?;
+    let mut key = KeyHasher::new("cargo-rustc-lease-v1");
+    key.hash_field("unit", b"", recipe.key.as_hash());
+    for (path, digest) in &sources {
+        key.hash_field("source", path.as_os_str().as_encoded_bytes(), *digest);
+    }
+    if !index.candidates.is_empty() {
+        let cmd = runner
+            .compilation
+            .rustc_process(
+                unit,
+                runner.is_primary_package(unit),
+                runner.bcx.ws.is_member(&unit.pkg),
+            )
+            .ok()?;
+        let mut names = BTreeSet::new();
+        for candidate in &index.candidates {
+            let matches = candidate.files.iter().all(|file| {
+                let (RootedPath::Pkg(path), InputDigest::Blake3(hash)) = (&file.path, &file.digest)
+                else {
+                    return false;
+                };
+                paths::bytes2path(path).is_ok_and(|path| sources.get(&path) == Some(hash))
+            });
+            if matches
+                && candidate.env.iter().all(|env| {
+                    valid_env_name(&env.name) && env.value_hash == env_digest(&cmd, &env.name)
+                })
+            {
+                return None;
+            }
+            names.extend(
+                candidate
+                    .env
+                    .iter()
+                    .map(|env| &env.name)
+                    .filter(|name| valid_env_name(name)),
+            );
+        }
+        for name in names {
+            match env_digest(&cmd, name) {
+                Some(hash) => key.hash_field("env", name.as_bytes(), hash),
+                None => key.str_field("absent", name),
+            }
+        }
+    }
+    Some(key.finish_hash())
+}
+
+pub(crate) fn probe(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Probe {
+    let Some(cache) = &runner.unit_cache else {
+        return Probe::Proceed;
+    };
+    let leases = &cache.store.layout.leases;
+    let Some(key) = rustc_miss(runner, unit) else {
+        return Probe::Proceed;
+    };
+    if cfg!(target_os = "solaris") || crate::util::flock::is_on_nfs_mount(leases.parent().unwrap())
+    {
+        return Probe::Proceed;
+    }
+    match try_acquire(leases, key) {
+        Ok(Some(lease)) => Probe::Owner(lease),
+        Ok(None) => Probe::Busy,
+        Err(err) => {
+            tracing::debug!(?err, "skipping build cache lease");
+            Probe::Proceed
+        }
+    }
+}
+
+fn try_acquire(leases: &Path, key: ContentHash) -> io::Result<Option<File>> {
+    check_directory(leases.parent().unwrap())?;
+    let path = key.partitioned_path_with_ext(leases, ".lock");
+    for dir in [leases, path.parent().unwrap()] {
+        match std::fs::create_dir(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => check_directory(dir)?,
+            Err(e) => return Err(e),
+        }
+    }
+    locking::try_lock_exclusive(&path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_evidence_requires_a_complete_bounded_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "mod other;").unwrap();
+        let module = root.join("src/other.rs");
+        fs::write(&module, "pub const N: u8 = 1;").unwrap();
+        let first = source_evidence(root).unwrap();
+        fs::write(&module, "pub const N: u8 = 2;").unwrap();
+        assert_ne!(first, source_evidence(root).unwrap());
+        fs::write(&module, vec![0; 256 * 1024]).unwrap();
+        assert!(source_evidence(root).is_none());
+    }
+
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    #[test]
+    fn a_reclaimed_lease_uses_the_current_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let leases = &dir.path().join("leases");
+        let key = ContentHash::of_bytes(b"request");
+        let path = key.partitioned_path_with_ext(leases, ".lock");
+        let owner = try_acquire(leases, key).unwrap().unwrap();
+        assert!(try_acquire(leases, key).unwrap().is_none());
+        drop(owner);
+        let old = File::open(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let new = try_acquire(leases, key).unwrap().unwrap();
+        assert!(!locking::is_current(&old, &path).unwrap());
+        assert!(locking::is_current(&new, &path).unwrap());
+        assert!(try_acquire(leases, key).unwrap().is_none());
+    }
+}
