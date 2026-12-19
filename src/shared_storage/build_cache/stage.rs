@@ -67,7 +67,7 @@ impl Request {
         let contents = self.dep_info(&manifest, cmd, dep_info)?;
         let raw = dir.path().join(dep_info.file_name().unwrap());
         fs::write(&raw, contents)?;
-        if snapshot(&recipe.package).as_ref() != Some(&self.sources) {
+        if !self.unchanged() {
             return Ok(None);
         }
         recipe.cache.store.touch_index(recipe.key);
@@ -97,6 +97,11 @@ impl Request {
             };
             anyhow::ensure!(self.sources.get(relative) == Some(digest), "unknown source");
             let input = self.recipe.package.join(relative);
+            let input = if self.recipe.source.is_relative() {
+                input.strip_prefix(&self.recipe.cwd)?
+            } else {
+                &input
+            };
             inputs.push(input.to_str().unwrap().replace(' ', "\\ "));
         }
         anyhow::ensure!(!inputs.is_empty(), "missing dep-info");

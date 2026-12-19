@@ -2151,9 +2151,14 @@ build directories. This option works independently of
 $ cargo +nightly build -Zbuild-cache
 ```
 
-The experiment covers `build` and `check` for registry libraries with a package
-checksum and no dependencies or build script. Cargo compiles other units
-normally. Compiler wrappers, custom rustflags, and inputs outside the package
+The experiment covers `build` and `check` for non-incremental library
+dependencies. These may be registry libraries with a package checksum or
+path dependencies below the workspace root with `trim-paths = "all"`.
+Cargo can also reuse a library that depends directly on leaf libraries or
+its own build script. It compares the finished dependencies' artifacts,
+script directives and generated files by content. When only metadata is
+available, Cargo can start the compiler immediately to preserve pipelining.
+Cargo compiles other units normally. Compiler wrappers, custom rustflags, and inputs outside the package
 can also prevent reuse. Cargo checks the compiler, command, package contents,
 and environment variables reported by rustc before accepting a match.
 

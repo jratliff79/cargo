@@ -1132,6 +1132,11 @@ impl<'gctx> DrainState<'gctx> {
                 };
                 debug!("end ({:?}): {:?}", unit, result);
                 if result.is_ok() {
+                    if let Some(index) = published
+                        && let Some(cache) = &build_runner.unit_cache
+                    {
+                        cache.completed(index);
+                    }
                     self.finish(id, &unit, artifact, build_runner)?;
                 }
                 if let Some(index) = published {

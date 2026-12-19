@@ -1,0 +1,178 @@
+//! Supported library cases and their rejection controls.
+//!
+//! | Input class | Reuse | Compile |
+//! | --- | --- | --- |
+//! | Registry library | Pinned source | Changed package, tool, flags or environment |
+//! | Path dependency | Trimmed workspace child | Untrimmed, incremental, root, wrapper |
+//! | Direct dependencies | Finished leaf outputs | Changed bytes or metadata only so far |
+//! | Build script | Same stdout and generated files | Changed directives, files or missing evidence |
+//! | Other targets | Never | Binaries, docs, macros and scripts |
+
+use cargo_test_support::{Execs, Project, project};
+
+use crate::prelude::*;
+
+fn fixture(root: &str, leaf: &str) -> Project {
+    project()
+        .at(root)
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2021"
+            [dependencies]
+            mid = { path = "mid" }
+            [profile.dev]
+            trim-paths = "all"
+            incremental = false
+        "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main(){ println!("{} {}",mid::value(),env!("CARGO_MANIFEST_DIR")); }"#,
+        )
+        .file(
+            "mid/Cargo.toml",
+            r#"
+            [package]
+            name = "mid"
+            version = "0.1.0"
+            edition = "2021"
+            [dependencies]
+            leaf = { path = "../leaf" }
+            [features]
+            leaf-variant = ["leaf/variant"]
+        "#,
+        )
+        .file("mid/src/lib.rs", "pub fn value()->u32 { leaf::value() }")
+        .file(
+            "leaf/Cargo.toml",
+            r#"
+            [package]
+            name = "leaf"
+            version = "0.1.0"
+            edition = "2021"
+            [features]
+            variant = []
+        "#,
+        )
+        .file("leaf/src/lib.rs", leaf)
+        .build()
+}
+
+fn check(p: &Project) -> Execs {
+    let mut cmd = p.cargo("check -v -Zbuild-cache");
+    cmd.masquerade_as_nightly_cargo(&["build-cache"]);
+    cmd
+}
+
+const SOURCE: &str = "pub const fn value()->u32 {42}";
+const LEAF: &str = "[RUNNING] [..]rustc --crate-name leaf [..]";
+const MID: &str = "[RUNNING] [..]rustc --crate-name mid [..]";
+
+#[cargo_test]
+fn path_and_finished_dependency_inputs() {
+    check(&fixture("one", SOURCE))
+        .with_stderr_contains(LEAF)
+        .with_stderr_contains(MID)
+        .run();
+    check(&fixture("two space", SOURCE))
+        .with_stderr_does_not_contain(LEAF)
+        .with_stderr_does_not_contain(MID)
+        .run();
+
+    // Additional files change the package, but not this dependency's metadata.
+    let extra = fixture("extra", SOURCE);
+    extra.change_file("leaf/src/extra.rs", "");
+    check(&extra)
+        .with_stderr_contains(LEAF)
+        .with_stderr_does_not_contain(MID)
+        .run();
+
+    check(&fixture("changed", "pub const fn value()->u32 {1}"))
+        .with_stderr_contains(LEAF)
+        .with_stderr_contains(MID)
+        .run();
+    check(&fixture("reverted", SOURCE))
+        .with_stderr_does_not_contain(LEAF)
+        .with_stderr_does_not_contain(MID)
+        .run();
+}
+
+#[cargo_test]
+fn moved_application_keeps_its_own_paths() {
+    for name in ["first", "second"] {
+        let p = fixture(name, SOURCE);
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"]);
+        if name == "second" {
+            cmd.with_stderr_does_not_contain(LEAF);
+        }
+        cmd.with_stderr_contains("[RUNNING] [..]rustc --crate-name app [..]")
+            .run();
+        p.process(p.bin("app"))
+            .with_stdout_data(&format!("42 [ROOT]/{name}\n"))
+            .run();
+    }
+    check(&fixture("no-trim", SOURCE))
+        .arg("--config")
+        .arg(r#"profile.dev.trim-paths="none""#)
+        .env("CARGO_LOG", "cargo::shared_storage::build_cache=trace")
+        .with_stderr_contains("[..]build cache bypass: unsupported unit[..]")
+        .with_stderr_contains(LEAF)
+        .run();
+}
+
+#[cargo_test]
+fn executed_script_contributes_files_and_directives() {
+    let run = |root, input, directive| {
+        let p = fixture(root, SOURCE);
+        p.change_file(
+            "leaf/build.rs",
+            r#"
+            fn main() {
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::write(out.join("generated"),std::env::var("INPUT").unwrap()).unwrap();
+                println!("cargo:rerun-if-env-changed=INPUT");
+                println!("cargo:rerun-if-env-changed=DIRECTIVE");
+                println!("cargo:rustc-env=GENERATED={}", std::env::var("DIRECTIVE").unwrap());
+            }
+        "#,
+        );
+        let mut cmd = check(&p);
+        cmd.env("INPUT", input)
+            .env("DIRECTIVE", directive)
+            .with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]");
+        cmd
+    };
+    run("one", "a", "x").with_stderr_contains(LEAF).run();
+    run("two", "a", "x")
+        .with_stderr_does_not_contain(LEAF)
+        .run();
+    run("three", "b", "x").with_stderr_contains(LEAF).run();
+    run("four", "a", "y").with_stderr_contains(LEAF).run();
+}
+
+#[cargo_test]
+fn compilation_context() {
+    check(&fixture("initial", SOURCE))
+        .with_stderr_contains(LEAF)
+        .run();
+    check(&fixture("feature", SOURCE))
+        .arg("--features")
+        .arg("mid/leaf-variant")
+        .with_stderr_contains(LEAF)
+        .run();
+    for root in ["explicit", "explicit-again"] {
+        let mut cmd = check(&fixture(root, SOURCE));
+        cmd.arg("--target").arg(cargo_test_support::rustc_host());
+        if root == "explicit" {
+            cmd.with_stderr_contains(LEAF);
+        } else {
+            cmd.with_stderr_does_not_contain(LEAF);
+        }
+        cmd.run();
+    }
+}

@@ -1,5 +1,6 @@
 //! Reuse across private build directories.
 
+mod coverage;
 mod directory;
 #[cfg(unix)]
 mod ipc;

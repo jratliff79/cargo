@@ -304,6 +304,9 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                 })?;
                 // Keep the caller's jobserver pool and implicit slot.
                 let mut runner = Self::with_jobserver(bcx, BuildDirUse::Exclusive, jobserver)?;
+                if let Some(cache) = &unit_cache {
+                    cache.reset_attempt();
+                }
                 runner.unit_cache = unit_cache;
                 runner.collisions = collisions;
                 runner.fingerprint_log = fingerprint_log;

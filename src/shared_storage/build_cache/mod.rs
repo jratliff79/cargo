@@ -2,13 +2,14 @@
 //! computable without constructing a command. Only the full request and the
 //! predicates from the compiler's dep-info can authorize reuse.
 
+mod dependencies;
 mod stage;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cargo_util::{ProcessBuilder, paths};
 use cargo_util_schemas::core::CrateType;
@@ -18,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use super::keys::{ContentHash, InputDigest, LookupKey, RootedPath};
 use super::store::{Candidate, CandidateEnv, CandidateFile, LoadedManifest, Store, StoredFile};
 use super::tier::Persistence;
-use crate::compiler::{BuildRunner, CompileMode, Unit, fingerprint};
+use crate::compiler::{BuildRunner, CompileMode, Unit, UnitIndex, fingerprint};
 use crate::{CargoResult, GlobalContext};
 
 pub(crate) struct UnitCache {
@@ -26,6 +27,8 @@ pub(crate) struct UnitCache {
     store: Arc<Store>,
     // One compiler and sysroot per build. Avoid reading the driver for every unit.
     compiler: OnceLock<Option<ContentHash>>,
+    /// Metadata readiness does not imply that all objects have been published.
+    completed: Mutex<BTreeSet<UnitIndex>>,
 }
 
 impl UnitCache {
@@ -34,7 +37,16 @@ impl UnitCache {
             persistence: Persistence::start(gctx, store.clone())?,
             store,
             compiler: OnceLock::new(),
+            completed: Mutex::default(),
         })
+    }
+
+    pub(crate) fn completed(&self, index: UnitIndex) {
+        self.completed.lock().unwrap().insert(index);
+    }
+
+    pub(crate) fn reset_attempt(&self) {
+        self.completed.lock().unwrap().clear();
     }
 
     pub(crate) fn prefetch(&self, runner: &BuildRunner<'_, '_>) {
@@ -49,25 +61,21 @@ impl UnitCache {
     }
 }
 
-/// Only leaf libraries have no unfinished dependencies, native search paths,
-/// procedural macros, or build-script state to account for.
+/// A coarse lookup needs no source reads or dependency observations.
 pub(crate) fn lookup_key(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<LookupKey> {
     let bcx = runner.bcx;
     let compiler = bcx.rustc();
     let id = unit.pkg.package_id();
-    if !id.source_id().is_registry()
-        || !matches!(
-            unit.mode,
-            CompileMode::Build | CompileMode::Check { test: false }
-        )
-        || !matches!(
-            &*unit.target.rustc_crate_types(),
-            [CrateType::Lib | CrateType::Rlib]
-        )
-        || !unit.target.is_lib()
+    if !matches!(
+        unit.mode,
+        CompileMode::Build | CompileMode::Check { test: false }
+    ) || !matches!(
+        &*unit.target.rustc_crate_types(),
+        [CrateType::Lib | CrateType::Rlib]
+    ) || !unit.target.is_lib()
         || unit.artifact.is_true()
         || unit.is_std
-        || !runner.unit_deps(unit).is_empty()
+        || !dependencies::supported(runner, unit)
         || unit.pkg.manifest().links().is_some()
         || runner.is_primary_package(unit)
         || bcx.roots.contains(unit)
@@ -83,10 +91,29 @@ pub(crate) fn lookup_key(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Lo
     {
         return None;
     }
-    let mut key = KeyHasher::new("cargo-registry-library-v2");
-    key.str_field("package", &id.to_string());
-    key.str_field("source", id.source_id().url().as_str());
-    key.str_field("checksum", unit.pkg.summary().checksum()?);
+    let mut key = if id.source_id().is_registry() {
+        let mut key = KeyHasher::new("cargo-registry-library-v2");
+        key.str_field("package", &id.to_string());
+        key.str_field("source", id.source_id().url().as_str());
+        key.str_field("checksum", unit.pkg.summary().checksum()?);
+        key
+    } else if id.source_id().is_path() && matches!(unit.profile.trim_paths, TomlTrimPaths::All) {
+        let root = unit.pkg.root();
+        let relative = root.strip_prefix(bcx.ws.root()).ok()?;
+        if relative.as_os_str().is_empty()
+            || bcx.ws.build_dir().into_path_unlocked().starts_with(root)
+            || bcx.ws.target_dir().into_path_unlocked().starts_with(root)
+        {
+            return None;
+        }
+        let mut key = KeyHasher::new("cargo-workspace-library-v1");
+        key.str_field("name", &id.name());
+        key.str_field("version", &id.version().to_string());
+        key.field("package", relative.as_os_str().as_encoded_bytes());
+        key
+    } else {
+        return None;
+    };
     key.str_field("version", &compiler.verbose_version);
     key.str_field("unit", &runner.files().metadata(unit).unit_id().to_string());
     Some(key.finish_key())
@@ -96,6 +123,8 @@ pub(crate) struct Recipe {
     cache: Arc<UnitCache>,
     key: LookupKey,
     package: PathBuf,
+    cwd: PathBuf,
+    dependencies: dependencies::Inputs,
     source: PathBuf,
     build: PathBuf,
     output: PathBuf,
@@ -126,12 +155,18 @@ impl Recipe {
         if outputs.is_empty() {
             return None;
         }
+        let (source, cwd) = crate::util::path_args(runner.bcx.ws, unit);
+        if unit.is_local() && cwd != runner.bcx.ws.root() {
+            return None;
+        }
         Some(Self {
+            dependencies: dependencies::Inputs::prepare(runner, unit)?,
+            cwd,
             cache,
             outputs,
             key,
             package: unit.pkg.root().to_owned(),
-            source: unit.target.src_path().path()?.to_owned(),
+            source,
             build: runner.bcx.ws.build_dir().into_path_unlocked(),
             output,
             sysroot: runner.bcx.target_data.info(unit.kind).sysroot.clone(),
@@ -141,9 +176,16 @@ impl Recipe {
     }
 
     pub(crate) fn request(self, cmd: &ProcessBuilder) -> Option<Request> {
-        if cmd.get_cwd()? != self.package || self.package.to_str()?.contains(['\n', '\r', '=']) {
+        if cmd.get_cwd()? != self.cwd
+            || self.output.to_str()?.contains(['\n', '\r'])
+            || self.package.to_str()?.contains(['\n', '\r', '='])
+        {
             return None;
         }
+        let Some(dependencies) = self.dependencies.digest(&self.cache) else {
+            tracing::trace!("build cache bypass: dependency inputs not ready");
+            return None;
+        };
         let compiler = (*self
             .cache
             .compiler
@@ -151,6 +193,9 @@ impl Recipe {
         let mut hash = KeyHasher::new("rustc-request-v1");
         hash.hash_field("index", b"", self.key.as_hash());
         hash.hash_field("compiler", b"", compiler);
+        if !self.dependencies.is_empty() {
+            hash.hash_field("dependencies", b"", dependencies);
+        }
         hash_arguments(&mut hash, cmd, &self)?;
         // Other environment reads are reported in dep-info by env!/option_env!.
         for key in [
@@ -183,6 +228,7 @@ impl Recipe {
             hash.hash_field("source", path.as_os_str().as_encoded_bytes(), *digest);
         }
         Some(Request {
+            dependencies,
             recipe: self,
             digest: hash.finish_hash(),
             sources,
@@ -202,6 +248,20 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
                 return None;
             }
             hash.field("out-dir", b"");
+        } else if value == "--extern" {
+            let (name, path) = args.next()?.to_str()?.split_once('=')?;
+            let path = Path::new(path);
+            if !recipe.dependencies.contains(path) {
+                return None;
+            }
+            hash.str_field("extern", name);
+            hash.field(
+                "artifact",
+                path.strip_prefix(&recipe.build)
+                    .ok()?
+                    .as_os_str()
+                    .as_encoded_bytes(),
+            );
         } else if value == "-L" {
             let path = Path::new(args.next()?.to_str()?.strip_prefix("dependency=")?);
             hash.field(
@@ -212,10 +272,10 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
                     .as_encoded_bytes(),
             );
         } else if Path::new(arg) == recipe.source {
+            let source = recipe.cwd.join(&recipe.source);
             hash.field(
                 "input",
-                recipe
-                    .source
+                source
                     .strip_prefix(&recipe.package)
                     .ok()?
                     .as_os_str()
@@ -225,7 +285,7 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
             let (from, to) = rule.rsplit_once('=')?;
             let from = Path::new(from);
             if let Ok(suffix) = recipe.package.strip_prefix(from)
-                && to.starts_with("/cargo/registry/")
+                && (to.starts_with("/cargo/registry/") || (from == recipe.cwd && to == "."))
                 && matches!(recipe.trim, TomlTrimPaths::All)
             {
                 hash.field("registry", suffix.as_os_str().as_encoded_bytes());
@@ -238,7 +298,6 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
             }
         } else if value.starts_with('@')
             || value.starts_with("linker=")
-            || value == "--extern"
             || value == "-l"
             || value.ends_with(".json")
         {
@@ -310,6 +369,7 @@ fn snapshot(root: &Path) -> Option<BTreeMap<PathBuf, ContentHash>> {
 
 pub(crate) struct Request {
     recipe: Recipe,
+    dependencies: ContentHash,
     digest: ContentHash,
     sources: BTreeMap<PathBuf, ContentHash>,
 }
@@ -358,6 +418,11 @@ fn env_digest(cmd: &ProcessBuilder, name: &str) -> Option<ContentHash> {
 }
 
 impl Request {
+    fn unchanged(&self) -> bool {
+        self.recipe.dependencies.digest(&self.recipe.cache) == Some(self.dependencies)
+            && snapshot(&self.recipe.package).as_ref() == Some(&self.sources)
+    }
+
     fn lookup(&self, cmd: &ProcessBuilder) -> Option<Manifest> {
         let store = &self.recipe.cache.store;
         for candidate in store.read_index(self.recipe.key).candidates {
@@ -391,13 +456,13 @@ impl Request {
         let Some(diagnostics) = Diagnostics::read(&recipe.messages) else {
             return Ok(None);
         };
-        if snapshot(&recipe.package).as_ref() != Some(&self.sources) {
+        if !self.unchanged() {
             return Ok(None);
         }
         let dep = fingerprint::parse_rustc_dep_info(dep_info)?;
         let mut inputs = Vec::new();
         for path in dep.files.keys() {
-            let path = recipe.package.join(path);
+            let path = recipe.cwd.join(path);
             if paths::mtime(&path)? >= started {
                 return Ok(None);
             }
@@ -470,6 +535,7 @@ fn artifact_digest(path: &Path, recipe: &Recipe) -> io::Result<Option<ContentHas
 
     let mut roots = vec![&recipe.build, &recipe.output];
     if matches!(recipe.trim, TomlTrimPaths::All) {
+        roots.push(&recipe.cwd);
         roots.push(&recipe.package);
     }
     let patterns = roots
