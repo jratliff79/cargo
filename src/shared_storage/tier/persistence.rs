@@ -4,7 +4,7 @@
 //! before notifying it. The manifest digest commits to the complete set of
 //! members, so neither the channel nor the outbox needs to hold open files.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::ensure;
 use cargo_util::paths;
 use itertools::Itertools;
+use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 
 use super::config::Destination;
@@ -28,7 +29,9 @@ use crate::{CargoResult, GlobalContext};
 
 const PREFETCH: Duration = Duration::from_millis(250);
 const FLUSH: Duration = Duration::from_millis(500);
-const MAX_PENDING: usize = 256;
+// Only fixed-size intents are durable. Even a full outbox has at most
+// two MiB of intent data per writer, independent of payload sizes.
+const MAX_PENDING: usize = 4096;
 const MAX_KEYS: usize = 128;
 /// Hand the first few results back before starting the scheduler. Later
 /// results are useful only if they arrive before their command starts.
@@ -59,6 +62,7 @@ struct Outbox {
     dir: PathBuf,
     repository: ContentHash,
     pending: AtomicUsize,
+    ready: Mutex<VecDeque<PathBuf>>,
 }
 
 impl Outbox {
@@ -73,15 +77,22 @@ impl Outbox {
             .join(".outbox")
             .join(id.finalize().to_hex().as_str());
         paths::create_dir_all(&dir)?;
-        let count = fs::read_dir(&dir)?
+        let mut ready: VecDeque<_> = fs::read_dir(&dir)?
             .flatten()
-            .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+            .map(|e| e.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
             .take(MAX_PENDING)
-            .count();
+            .collect();
+        // A slow or permanently unavailable member must not consume
+        // every short build's retry budget in directory iteration order.
+        if ready.len() > 1 {
+            ready.make_contiguous().shuffle(&mut rand::rng());
+        }
         Ok(Self {
             dir,
             repository,
-            pending: AtomicUsize::new(count),
+            pending: AtomicUsize::new(ready.len()),
+            ready: Mutex::new(ready),
         })
     }
 
@@ -93,6 +104,7 @@ impl Outbox {
             })
             .is_err()
         {
+            tracing::debug!("storage outbox full");
             return Ok(None);
         }
         let result = (|| {
@@ -112,6 +124,10 @@ impl Outbox {
             self.pending.fetch_sub(1, Ordering::Relaxed);
         }
         result
+    }
+
+    fn next(&self) -> Option<PathBuf> {
+        self.ready.lock().unwrap().pop_front()
     }
 
     fn acknowledge(&self, path: &Path) {
@@ -186,7 +202,7 @@ enum Work {
         deadline: Instant,
         reply: SyncSender<Ready>,
     },
-    Publish(PathBuf),
+    Publish,
 }
 
 struct Ready {
@@ -449,15 +465,13 @@ impl Persistence {
         if let Some(outbox) = self.outbox.get()
             && let Some(path) = outbox.record(&Intent::new(key, candidate)?)?
         {
-            // A saturated queue leaves the intent available on restart.
-            if self
-                .queue
-                .as_ref()
-                .unwrap()
-                .try_send(Work::Publish(path))
-                .is_err()
-            {
-                tracing::debug!("storage upload queued for replay");
+            // Wake the worker only on the transition to nonempty. A full
+            // channel already guarantees a wakeup. The durable intent
+            // survives shutdown even if no more messages are processed.
+            let mut ready = outbox.ready.lock().unwrap();
+            ready.push_back(path);
+            if ready.len() == 1 {
+                let _ = self.queue.as_ref().unwrap().try_send(Work::Publish);
             }
         }
         Ok(())
@@ -593,18 +607,9 @@ impl Worker {
     }
 
     fn run(mut self, tier: &mut dyn Tier, path: PathBuf, rx: Receiver<Work>) -> Totals {
-        let mut replay = Vec::new();
         if let Ok(Some(id)) = tier.repository()
             && let Ok(outbox) = Outbox::open(&self.store, &path, id)
-            && let Ok(entries) = fs::read_dir(&outbox.dir)
         {
-            replay.extend(
-                entries
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
-                    .take(MAX_PENDING),
-            );
             let _ = self.outbox.set(outbox);
         }
         // Admission has priority over retries from an earlier process.
@@ -635,12 +640,11 @@ impl Worker {
                         batch.background(tier, remaining, readers, &mut self.totals);
                     }
                 }
-                Work::Publish(path) => self.deliver(tier, &path),
+                Work::Publish => {}
             }
-            for path in replay.drain(..) {
-                if self.expired() {
-                    break;
-                }
+            while !self.expired()
+                && let Some(path) = self.outbox.get().and_then(Outbox::next)
+            {
                 self.deliver(tier, &path);
             }
         }
@@ -854,6 +858,26 @@ mod tests {
         assert_eq!(totals.blob_writes, 2);
         assert_eq!(totals.reused_uploads, 2);
         assert_eq!(totals.index_writes, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn backlog_outlives_the_notification_channel() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(&tmp.path().join("local"))?;
+        let path = tmp.path().join("tier");
+        let id = ContentHash::of_bytes(b"repository");
+        let outbox = Outbox::open(&store, &path, id)?;
+        let item = candidate(&store, b"payload");
+        for n in 0..272_u32 {
+            let key = LookupKey::from_hash(ContentHash::of_bytes(&n.to_le_bytes()));
+            let intent = Intent::new(key, &item)?;
+            assert!(outbox.record(&intent)?.is_some());
+            assert!(outbox.record(&intent)?.is_none());
+        }
+        let reopened = Outbox::open(&store, &path, id)?;
+        assert_eq!(reopened.pending.load(Ordering::Relaxed), 272);
+        assert_eq!(std::iter::from_fn(|| reopened.next()).unique().count(), 272);
         Ok(())
     }
 
