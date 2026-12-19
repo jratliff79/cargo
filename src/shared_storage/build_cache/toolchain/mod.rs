@@ -67,13 +67,9 @@ impl Toolchain {
             self.target_libdir.as_os_str().as_encoded_bytes(),
         );
         hash.hash_field("program", b"", file_digest(&self.executable)?);
-        for path in libraries {
+        for (path, digest) in libraries.iter().zip(library_digests(libraries)?) {
             let relative = path.strip_prefix(&self.sysroot).ok()?;
-            hash.hash_field(
-                "library",
-                relative.as_os_str().as_encoded_bytes(),
-                file_digest(path)?,
-            );
+            hash.hash_field("library", relative.as_os_str().as_encoded_bytes(), digest);
         }
         Some(hash.finish_hash())
     }
@@ -127,9 +123,77 @@ impl Toolchain {
     }
 }
 
+/// Hash the largest libraries first, then fold in canonical path order.
+/// The caller serializes cold toolchain checks. Bound temporary helpers
+/// even on large hosts and let the caller drain the queue if spawning fails.
+fn library_digests(paths: &[PathBuf]) -> Option<Vec<ContentHash>> {
+    struct Input<'a> {
+        path: &'a Path,
+        size: u64,
+        digest: Option<ContentHash>,
+    }
+
+    let mut inputs = Vec::with_capacity(paths.len());
+    for path in paths {
+        let meta = path.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        inputs.push(Input {
+            path,
+            size: meta.len(),
+            digest: None,
+        });
+    }
+    let mut pending: Vec<_> = inputs.iter_mut().collect();
+    pending.sort_unstable_by_key(|input| std::cmp::Reverse(input.size));
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(3)
+        .min(pending.len());
+    let queue = Mutex::new(pending.into_iter());
+    let drain = || loop {
+        let Some(input) = queue.lock().unwrap().next() else {
+            break;
+        };
+        input.digest = file_digest(input.path);
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, drain)
+                .is_err()
+            {
+                break;
+            }
+        }
+        drain();
+    });
+    inputs.into_iter().map(|input| input.digest).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_hashes_keep_input_order_and_require_all_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let files = [
+            temp.path().join("a"),
+            temp.path().join("b"),
+            temp.path().join("c"),
+        ];
+        for (file, size) in files.iter().zip([1, 300_000, 80_000]) {
+            fs::write(file, vec![42; size]).unwrap();
+        }
+        assert_eq!(
+            library_digests(&files).unwrap(),
+            files.each_ref().map(|path| file_digest(path).unwrap())
+        );
+        fs::remove_file(&files[1]).unwrap();
+        assert!(library_digests(&files).is_none());
+    }
 
     #[test]
     fn compiler_driver_and_target_library_changes_invalidate() {
