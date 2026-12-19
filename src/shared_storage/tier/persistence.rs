@@ -1,6 +1,7 @@
 //! Best-effort persistence for a single build, including any exclusive retry.
 //!
-//! Only the worker touches the tier. Local publication records a small intent
+//! One writer owns the tier and gives speculative lookups independent readers.
+//! Local publication records a small intent
 //! before notifying it. The manifest digest commits to the complete set of
 //! members, so neither the channel nor the outbox needs to hold open files.
 
@@ -253,7 +254,17 @@ struct Totals {
 }
 
 impl Totals {
+    fn finish_reads(&mut self, worker: Option<std::thread::JoinHandle<Self>>) {
+        if let Some(worker) = worker {
+            match worker.join() {
+                Ok(reads) => self.add_reads(reads),
+                Err(_) => self.unavailable += 1,
+            }
+        }
+    }
+
     fn add_reads(&mut self, other: Self) {
+        self.batches += other.batches;
         self.prefetched += other.prefetched;
         self.misses += other.misses;
         self.unavailable += other.unavailable;
@@ -626,6 +637,7 @@ impl Worker {
         {
             let _ = self.outbox.set(outbox);
         }
+        let mut background = None;
         // Admission has priority over retries from an earlier process.
         for message in rx {
             if self.expired() {
@@ -639,8 +651,9 @@ impl Worker {
                     deadline,
                     reply,
                 } => {
+                    self.totals.finish_reads(background.take());
                     self.totals.offered += keys.len();
-                    let mut batch = Lookups {
+                    let batch = Lookups {
                         store: &self.store,
                         deadline,
                         interested: &interested,
@@ -651,17 +664,40 @@ impl Worker {
                     batch.read(tier, first.iter().copied(), Some(&reply), &mut self.totals);
                     // Release the planner. No writer or jobserver slot waits on the tail.
                     drop(reply);
-                    // Larger builds can use more than one group while
-                    // compilation is running. Never extend the initial wait.
-                    // A slow group may consume the planner's entire
-                    // budget. The tail has its own single, shared deadline.
-                    batch.deadline = Instant::now() + BACKGROUND;
-                    for group in remaining.chunks(LOOKUP_BATCH) {
-                        if batch.expired() {
-                            break;
+                    // Only build graphs have a tail. Source requests use one
+                    // key and stay on the established connection. The reader
+                    // inherits the repository identity but cannot start a service.
+                    if !remaining.is_empty()
+                        && let Some(mut reader) = tier.reader()
+                    {
+                        let store = self.store.clone();
+                        let stop = self.stop.clone();
+                        let cancelled = self.cancelled.clone();
+                        let skip = first.len();
+                        let handle = std::thread::Builder::new()
+                            .name("cargo-storage-prefetch".into())
+                            .spawn(move || {
+                                let batch = Lookups {
+                                    store: &store,
+                                    deadline: Instant::now() + BACKGROUND,
+                                    interested: &interested,
+                                    cancelled: &cancelled,
+                                    stop: &stop,
+                                };
+                                let mut totals = Totals::default();
+                                for group in keys[skip..].chunks(LOOKUP_BATCH) {
+                                    if batch.expired() {
+                                        break;
+                                    }
+                                    totals.batches += 1;
+                                    batch.background(reader.as_mut(), group, readers, &mut totals);
+                                }
+                                totals
+                            });
+                        match handle {
+                            Ok(handle) => background = Some(handle),
+                            Err(_) => self.totals.unavailable += 1,
                         }
-                        self.totals.batches += 1;
-                        batch.background(tier, group, readers, &mut self.totals);
                     }
                 }
                 Work::Publish => {}
@@ -672,6 +708,7 @@ impl Worker {
                 self.deliver(tier, &path);
             }
         }
+        self.totals.finish_reads(background);
         self.totals
     }
 
@@ -821,7 +858,7 @@ mod tests {
         let last = keys[INITIAL_LOOKUPS];
         let item = candidate(&source, b"payload");
         publish(&mut remote, &source.layout, last, item)?;
-        let worker = Persistence::spawn(store.clone(), path, Box::new(remote))?;
+        let worker = Persistence::spawn(store.clone(), path.clone(), Box::new(remote))?;
         let (resume, hold) = mpsc::channel();
         let (started, waiting) = mpsc::channel();
         let hold = Mutex::new(hold);
@@ -834,6 +871,17 @@ mod tests {
             true
         });
         waiting.recv_timeout(Duration::from_secs(5))?;
+        // A blocked read must not delay an unrelated, complete publication.
+        let upload = LookupKey::from_hash(ContentHash::of_bytes(b"publish"));
+        let item = candidate(&store, b"new contents");
+        store.update_index(upload, item.clone())?;
+        worker.schedule(upload, &item)?;
+        let mut observer = Directory::new(&path);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while observer.read(upload)?.is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         // The final transfer is still in progress. Recovery cancels
         // publication even if that transfer subsequently succeeds.
         worker.cancel_prefetch();
