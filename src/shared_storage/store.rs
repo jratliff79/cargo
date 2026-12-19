@@ -329,9 +329,35 @@ impl Store {
         let hash = ContentHash::of_bytes(&bytes);
         let path = self.layout.manifest_path(hash);
         create_partition(&path)?;
+        // A torn manifest must not poison a key permanently. Only a successful
+        // read of a different regular file justifies replacing it. In particular,
+        // leave links and I/O errors alone. Compare at most one extra byte.
+        let matches = || -> io::Result<bool> {
+            let mut existing = Vec::with_capacity(bytes.len() + 1);
+            open_regular(&path)?
+                .take(bytes.len() as u64 + 1)
+                .read_to_end(&mut existing)?;
+            Ok(existing == bytes)
+        };
+        enum Installation {
+            New,
+            Repair,
+        }
+        let installation = match matches() {
+            Ok(true) => return Ok((hash, self.pin.clone())),
+            Ok(false) => Installation::Repair,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Installation::New,
+            Err(e) => return Err(e.into()),
+        };
         let mut staged = self.stage()?;
         staged.write_all(&bytes)?;
-        install(staged, &path)?;
+        match installation {
+            Installation::New => install(staged, &path)?,
+            Installation::Repair if !matches()? => {
+                staged.into_temp_path().persist(&path)?;
+            }
+            Installation::Repair => {}
+        }
         ensure!(
             read_limited(&path, MAX_MANIFEST)? == bytes,
             "stored manifest changed"
@@ -554,6 +580,28 @@ mod tests {
         let other = dir.path().join("other");
         assert!(store.materialize_object(&object.file, &other).is_err());
         assert!(!other.exists());
+    }
+
+    #[test]
+    fn republishing_repairs_a_torn_manifest_without_modifying_its_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let manifest = serde_json::json!({"files":{}});
+        let (hash, _pin) = store.write_manifest(&manifest).unwrap();
+        let path = store.layout.manifest_path(hash);
+        let bytes = fs::read(&path).unwrap();
+        for damaged in [
+            bytes[..bytes.len() / 2].to_vec(),
+            [bytes.as_slice(), b"x"].concat(),
+        ] {
+            fs::write(&path, &damaged).unwrap();
+            let reader = dir.path().join("reader");
+            fs::hard_link(&path, &reader).unwrap();
+            assert_eq!(store.write_manifest(&manifest).unwrap().0, hash);
+            assert_eq!(fs::read(&reader).unwrap(), damaged);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            fs::remove_file(reader).unwrap();
+        }
     }
 
     #[test]
