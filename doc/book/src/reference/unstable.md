@@ -2196,7 +2196,11 @@ $ cargo +nightly build -Zbuild-cache
 
 The experiment covers `build` and `check` for non-incremental library
 dependencies. These may be registry libraries with a package checksum, or
-Git libraries resolved to a full commit and path dependencies below the workspace root with `trim-paths = "all"`.
+Git libraries resolved to a full commit and workspace libraries with
+`trim-paths = "all"`. A workspace library can be a primary target, including
+at the workspace root, when both output directories are outside its package.
+Compilations with companion path mapping files still run normally. Explicit
+reads of `CARGO_MANIFEST_DIR` remain sensitive to relocation.
 Cargo can also reuse a library that depends on a tree of Rust libraries or
 its own build script. It compares the finished dependencies' artifacts,
 script directives and generated files by content. When only metadata is

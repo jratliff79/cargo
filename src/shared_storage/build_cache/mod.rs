@@ -179,7 +179,14 @@ fn lookup_key(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<LookupKey, By
     {
         return Err(Bypass::TargetKind);
     }
-    if runner.is_primary_package(unit) || bcx.roots.contains(unit) {
+    // A mandatory root invocation or primary compiler override (such
+    // as the fix proxy) can have effects beyond the compiler outputs.
+    let primary = runner.is_primary_package(unit);
+    let root = bcx.roots.contains(unit);
+    if (primary && bcx.build_config.primary_unit_rustc.is_some())
+        || (root && bcx.build_config.force_rebuild)
+        || ((primary || root) && !bcx.ws.is_member(&unit.pkg))
+    {
         return Err(Bypass::Primary);
     }
     if unit.pkg.manifest().links().is_some() {
@@ -240,8 +247,7 @@ fn lookup_key(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<LookupKey, By
         let relative = root
             .strip_prefix(bcx.ws.root())
             .map_err(|_| Bypass::PackageLayout)?;
-        if relative.as_os_str().is_empty()
-            || bcx.ws.build_dir().into_path_unlocked().starts_with(root)
+        if bcx.ws.build_dir().into_path_unlocked().starts_with(root)
             || bcx.ws.target_dir().into_path_unlocked().starts_with(root)
         {
             return Err(Bypass::PackageLayout);

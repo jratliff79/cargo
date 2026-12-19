@@ -703,11 +703,13 @@ fn rustc(
             )
         };
         let request = cache_recipe.and_then(|recipe| recipe.request(&rustc));
+        // An edit during the last input check must be newer than the
+        // dep-info timestamp, just like an edit while rustc is running.
+        let timestamp = paths::set_invocation_time(&timestamp_file)?;
         if let Some(request) = &request {
             let staged = request.stage(&rustc, &rustc_dep_info_loc);
             match staged {
                 Ok(Some(staged)) => {
-                    let timestamp = paths::set_invocation_time(&timestamp_file)?;
                     let message = staged.install(&root, &dep_info_loc, translate)?;
                     paths::set_file_time_no_err(dep_info_loc, timestamp);
                     if let Some(line) = message {
@@ -730,7 +732,6 @@ fn rustc(
             request.outcomes().miss();
         }
         state.running(&rustc);
-        let timestamp = paths::set_invocation_time(&timestamp_file)?;
         if let Some(sbom) = sbom {
             for file in sbom_files {
                 tracing::debug!("writing sbom to {}", file.display());

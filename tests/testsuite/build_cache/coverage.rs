@@ -4,7 +4,7 @@
 //! | --- | --- | --- |
 //! | Registry library | Pinned source | Changed package, tool, flags or environment |
 //! | Git library | Same resolved commit | Different commit or source |
-//! | Path dependency | Trimmed workspace child | Untrimmed, incremental, root, wrapper |
+//! | Path dependency | Trimmed workspace library | Untrimmed, incremental, wrapper |
 //! | Transitive dependencies | Finished leaf outputs | Changed bytes or metadata only so far |
 //! | Build script | Same stdout and generated files | Changed directives, files or missing evidence |
 //! | Other targets | Never | Binaries, docs, macros and scripts |
@@ -308,4 +308,89 @@ fn git_library_revision() {
     dep.change_file("src/lib.rs", "pub const fn value()->u32 {17}");
     git::add(&repo);
     run("changed", git::commit(&repo), 17);
+}
+
+#[cargo_test]
+fn primary_compiler_override_runs_even_with_a_cached_library() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2021"
+            [profile.dev]
+            trim-paths = "all"
+            incremental = false
+        "#,
+        )
+        .file("src/lib.rs", "pub fn value() -> u32 { 42 }")
+        .build();
+    let out = p.root().with_file_name("output");
+    p.cargo("check --lib -Zbuild-cache")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .env("CARGO_TARGET_DIR", &out)
+        .run();
+    p.cargo("fix --lib --allow-no-vcs -Zbuild-cache")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .env("CARGO_TARGET_DIR", &out)
+        .env("CARGO_LOG", "cargo::shared_storage::build_cache=trace")
+        .with_stderr_contains("[..]build cache bypass[..]reason=Primary[..]")
+        .run();
+}
+
+#[cargo_test]
+fn primary_workspace_library() {
+    const APP: &str = "[RUNNING] [..]rustc --crate-name app [..]--crate-type lib [..]";
+    for (root, source) in [
+        ("producer", SOURCE),
+        ("consumer", SOURCE),
+        ("changed", "pub const fn value()->u32 {17}"),
+        (
+            "sensitive",
+            "pub fn value()->&'static str {env!(\"CARGO_MANIFEST_DIR\")}",
+        ),
+        (
+            "relocated",
+            "pub fn value()->&'static str {env!(\"CARGO_MANIFEST_DIR\")}",
+        ),
+    ] {
+        let p = project()
+            .at(root)
+            .file(
+                "Cargo.toml",
+                r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2021"
+                [profile.dev]
+                trim-paths = "all"
+                debug = false
+                incremental = false
+            "#,
+            )
+            .file("src/lib.rs", source)
+            .file("src/main.rs", r#"fn main(){println!("{}",app::value());}"#)
+            .build();
+        let out = p.root().with_file_name(format!("{root}-out"));
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .env("CARGO_TARGET_DIR", &out);
+        if root == "consumer" {
+            cmd.with_stderr_does_not_contain(APP);
+        } else {
+            cmd.with_stderr_contains(APP);
+        }
+        cmd.run();
+        let expected = match root {
+            "producer" | "consumer" => "42".to_owned(),
+            "changed" => "17".to_owned(),
+            _ => format!("[ROOT]/{root}"),
+        };
+        p.process(out.join("debug").join(p.bin("app").file_name().unwrap()))
+            .with_stdout_data(&format!("{expected}\n"))
+            .run();
+    }
 }
