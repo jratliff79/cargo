@@ -16,10 +16,10 @@ use anyhow::ensure;
 use cargo_util::paths;
 use serde::{Deserialize, Serialize};
 
+use super::config::Destination;
 use super::directory::Directory;
 use super::{Blob, Fetch, Publication, Root};
 use super::{Candidate, ContentHash, Index, LookupKey, MAX_CANDIDATES, Tier, fetch, publish};
-use crate::config::Scope;
 use crate::shared_storage::read_limited;
 use crate::shared_storage::store::Store;
 use crate::{CargoResult, GlobalContext};
@@ -29,28 +29,6 @@ const FLUSH: Duration = Duration::from_millis(500);
 const MAX_PENDING: usize = 256;
 const MAX_KEYS: usize = 128;
 const CHANNEL: usize = 32;
-
-fn setting(gctx: &GlobalContext, name: &str) -> CargoResult<Option<PathBuf>> {
-    let Some(value) = gctx.get_string(["storage", name])? else {
-        return Ok(None);
-    };
-    let definition = &value.definition;
-    match definition.scope() {
-        Scope::Environment | Scope::Cli => {}
-        Scope::Path
-            if definition.origin().as_path().is_some_and(|path| {
-                path.parent() == Some(gctx.cargo_home().as_path_unlocked())
-                    && matches!(
-                        path.file_name().and_then(|s| s.to_str()),
-                        Some("config" | "config.toml")
-                    )
-            }) => {}
-        _ => anyhow::bail!("storage.{name} must be configured by the user"),
-    }
-    let path = PathBuf::from(value.val);
-    ensure!(path.is_absolute(), "storage.{name} needs an absolute path");
-    Ok(Some(path))
-}
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
@@ -315,24 +293,6 @@ pub(crate) struct Persistence {
     stop: Arc<OnceLock<Instant>>,
 }
 
-pub(crate) enum Destination {
-    Directory(PathBuf),
-    Endpoint(PathBuf),
-}
-
-impl Destination {
-    pub(crate) fn configured(gctx: &GlobalContext) -> CargoResult<Option<Self>> {
-        match (setting(gctx, "dir")?, setting(gctx, "endpoint")?) {
-            (Some(_), Some(_)) => {
-                anyhow::bail!("configure only one of storage.dir and storage.endpoint")
-            }
-            (Some(dir), None) => Ok(Some(Self::Directory(dir))),
-            (None, Some(endpoint)) => Ok(Some(Self::Endpoint(endpoint))),
-            (None, None) => Ok(None),
-        }
-    }
-}
-
 impl Persistence {
     pub(crate) fn start(gctx: &GlobalContext, store: Arc<Store>) -> CargoResult<Option<Self>> {
         let worker = match Destination::configured(gctx)? {
@@ -342,9 +302,13 @@ impl Persistence {
                 Self::spawn(store, path, tier)
             }
             #[cfg(unix)]
-            Some(Destination::Endpoint(path)) if gctx.network_allowed() => {
-                let tier = super::ipc::Client::new(path.clone(), store.layout.staging.clone());
-                Self::spawn(store, path, Box::new(tier))
+            Some(Destination::Service { endpoint, command }) if gctx.network_allowed() => {
+                let tier = super::ipc::Client::new(
+                    endpoint.clone(),
+                    store.layout.staging.clone(),
+                    command,
+                );
+                Self::spawn(store, endpoint, Box::new(tier))
             }
             _ => return Ok(None),
         };

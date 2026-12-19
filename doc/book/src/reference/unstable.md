@@ -2237,10 +2237,60 @@ On Unix, set `storage.endpoint` to the absolute path of a listening Unix
 domain socket. The service must implement Cargo's experimental
 [local storage protocol](storage-protocol.md). Configure the endpoint in
 your Cargo home, via `CARGO_STORAGE_ENDPOINT` or with `--config`.
-Cargo does not start a service. Set at most one of `storage.dir` and
-`storage.endpoint`. Offline and frozen builds skip socket access. An
-unavailable service leaves the local store usable. A service without
-conditional updates can supply existing entries but gets no uploads.
+Set at most one of `storage.dir`, `storage.endpoint` and `storage.provider`.
+Offline and frozen builds skip socket access and startup. An unavailable
+service leaves the local store usable. A read-only service can supply
+existing entries and receives no uploads. The identity returned by the
+service and the endpoint path scope pending uploads. Selecting a different
+destination leaves the old queue untouched.
+
+### Named storage providers
+
+You can name a provider in `$CARGO_HOME/config.toml`. Select it with
+`storage.provider`, `CARGO_STORAGE_PROVIDER` or `--config`. Names use
+lowercase ASCII letters, digits and hyphens. Merely defining a provider
+does not enable it. Each provider needs either `dir` or `endpoint`.
+
+```toml
+[storage]
+provider = "local"
+
+[storage.providers.local]
+endpoint = "/home/me/.cache/build-store/service.sock"
+command = ["/home/me/bin/build-store", "serve"]
+
+[storage.providers.files]
+dir = "/home/me/.cache/shared-objects"
+```
+
+The optional `command` is an argument array. Its first element must be
+an absolute executable path. Supply it only in Cargo home configuration
+or with `--config`. Cargo checks where each argument came from. Project
+configuration cannot choose a provider, authorize export or add arguments.
+Cargo rejects storage settings from a command alias that supplies
+`--config`. Use only a trusted executable and private paths outside the
+source tree.
+Cargo runs no shell and performs no executable discovery.
+
+On Linux, Cargo can start the configured command when the socket is absent.
+It creates the last directory component if needed. The directory must be
+owned by the current user, accessible only to that user and free of symlink
+components. Cargo serializes starts there. It leaves an existing endpoint
+alone even if the service is unavailable or incompatible. Remove a stale
+socket yourself after checking that the old service has stopped.
+
+The program runs in the socket directory in a new session. Its environment
+contains only `CARGO_STORAGE_ENDPOINT`. Standard streams point to the null
+device. Cargo keeps no daemon logs. The kernel must support marking all
+other descriptors close-on-exec with `close_range`. Otherwise startup
+fails and the build continues locally. Other Unix platforms can connect to
+a running service. They ignore the startup command.
+
+The program should stay in the foreground and become ready for Connect
+requests within the initial 200 ms operation budget. Cargo attempts to stop
+a new process that fails readiness. A ready service can outlive Cargo and
+manages its own lifetime. Use `CARGO_LOG=cargo::shared_storage=debug`
+to inspect client failures, cancellation and shutdown counters.
 
 ## builtin-dependencies
 * Tracking Issue: [rust-lang/cargo#16960](https://github.com/rust-lang/cargo/issues/16960)

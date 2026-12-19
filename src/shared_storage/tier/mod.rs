@@ -3,13 +3,15 @@
 //! A backend sees opaque bytes. Only Cargo can merge candidates, determine
 //! which blobs they reference, or decide whether a candidate applies.
 
+mod config;
 mod directory;
 #[cfg(unix)]
 mod ipc;
 mod persistence;
 #[cfg(unix)]
 mod protocol;
-pub(crate) use persistence::{Destination, Persistence};
+pub(crate) use config::Destination;
+pub(crate) use persistence::Persistence;
 #[cfg(test)]
 mod tests;
 

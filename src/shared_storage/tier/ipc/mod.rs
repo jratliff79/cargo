@@ -1,10 +1,14 @@
 //! Local, single-flight transport. A lost response invalidates the whole
 //! connection, including its negotiated capabilities and any pending frame.
 
+#[cfg(target_os = "linux")]
+mod launch;
+
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure};
@@ -122,16 +126,18 @@ impl Connection {
 pub(super) struct Client {
     endpoint: PathBuf,
     staging: PathBuf,
+    command: Option<Command>,
     connection: Option<Connection>,
     repository: Option<String>,
     failures: usize,
 }
 
 impl Client {
-    pub(super) fn new(endpoint: PathBuf, staging: PathBuf) -> Self {
+    pub(super) fn new(endpoint: PathBuf, staging: PathBuf, command: Option<Command>) -> Self {
         Self {
             endpoint,
             staging,
+            command,
             connection: None,
             repository: None,
             failures: 0,
@@ -142,7 +148,16 @@ impl Client {
         ensure!(self.failures < MAX_FAILURES, "storage service unavailable");
         if self.connection.is_none() {
             self.failures += 1;
-            let conn = Connection::connect(&self.endpoint, deadline)?;
+            let conn = match self.command.take() {
+                #[cfg(target_os = "linux")]
+                Some(command) => {
+                    launch::connect(&self.endpoint, command, deadline).inspect_err(|_| {
+                        self.failures = MAX_FAILURES;
+                        tracing::debug!("storage service startup unavailable");
+                    })?
+                }
+                _ => Connection::connect(&self.endpoint, deadline)?,
+            };
             if let Some(id) = &self.repository {
                 ensure!(&conn.session.repository == id, "storage repository changed");
             } else {

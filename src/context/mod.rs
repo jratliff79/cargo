@@ -157,6 +157,9 @@ pub struct GlobalContext {
     credentials_config: OnceLock<ConfigStore>,
     /// CLI config values, passed in via `configure`.
     cli_config: Option<Vec<String>>,
+    /// A command alias supplied a configuration argument. Its expansion
+    /// must not give a project the authority of a direct user selection.
+    config_alias: Option<String>,
     /// The current working directory of cargo
     cwd: PathBuf,
     /// Directory where config file searching should stop (inclusive).
@@ -315,6 +318,7 @@ impl GlobalContext {
             config: Default::default(),
             credentials_config: Default::default(),
             cli_config: None,
+            config_alias: None,
             cwd,
             search_stop_path: None,
             cargo_exe: Default::default(),
@@ -1096,10 +1100,21 @@ impl GlobalContext {
         ConfigStore::from_layers(layers).context("could not load Cargo configuration")
     }
 
+    /// Record an alias which introduced a `--config` option during expansion.
+    pub fn note_config_alias(&mut self, alias: &str) {
+        self.config_alias = Some(alias.to_owned());
+    }
+
     /// Parses the CLI config args and returns them as a table.
     pub(crate) fn cli_args_to_config(&self) -> CargoResult<ConfigStore> {
         let cli_args = self.cli_config.as_deref().unwrap_or_default();
-        self.config_loader().load_cli_args_layer(cli_args)
+        let layer = self.config_loader().load_cli_args_layer(cli_args)?;
+        if let Some(alias) = &self.config_alias
+            && layer.values().contains_key("storage")
+        {
+            bail!("cannot select storage through `--config` in command alias `{alias}`");
+        }
+        Ok(layer)
     }
 
     pub(crate) fn config_loader(&self) -> ConfigLoader<'_> {

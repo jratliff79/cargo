@@ -358,6 +358,14 @@ To pass the arguments to the subcommand, remove `--`",
                     }
                 }
 
+                // Keep alias-supplied options distinct from arguments the
+                // user passed directly, including through nested aliases.
+                if alias
+                    .iter()
+                    .any(|arg| arg == "--config" || arg.starts_with("--config="))
+                {
+                    gctx.note_config_alias(cmd);
+                }
                 let mut alias = alias
                     .into_iter()
                     .map(|s| OsString::from(s))

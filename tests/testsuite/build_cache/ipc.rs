@@ -166,3 +166,191 @@ fn ambiguous_or_offline_endpoints_get_no_requests() {
     build(&app("offline"), &socket).arg("--offline").run();
     assert_eq!(server.count("GetCapabilities"), 0);
 }
+
+#[cargo_test]
+fn provider_name_and_arguments_require_user_authority() {
+    library();
+    let p = app("untrusted");
+    p.change_file(".cargo/config.toml", "[storage]\nprovider = 'local'\n");
+    p.cargo("build -Zbuild-cache")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .with_status(101)
+        .with_stderr_contains("[ERROR] storage.provider must be configured by the user")
+        .run();
+
+    p.change_file(
+        ".cargo/config.toml",
+        r#"
+        [alias]
+        indirect = "redirect"
+        redirect = ["build", "-Zbuild-cache", "--config", "destination.toml"]
+    "#,
+    );
+    p.change_file("destination.toml", "[storage]\nprovider = 'local'\n");
+    p.cargo("indirect")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] cannot select storage through `--config` in command alias `redirect`",
+        )
+        .run();
+
+    // Cargo normally concatenates arrays found at different config levels.
+    // A trusted executable must never receive a project-supplied argument.
+    p.change_file(
+        ".cargo/config.toml",
+        "[storage.providers.local]\ncommand = ['--extra']\n",
+    );
+    p.cargo("build -Zbuild-cache")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .env("CARGO_STORAGE_PROVIDER", "local")
+        .arg("--config")
+        .arg("storage.providers.local.endpoint='/tmp/unused'")
+        .arg("--config")
+        .arg("storage.providers.local.command=['/unused']")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] storage provider command must be configured by the user [..]",
+        )
+        .run();
+
+    p.change_file(".cargo/config.toml", "");
+    p.cargo("build -Zbuild-cache")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .env("CARGO_STORAGE_PROVIDER", "local")
+        .env("CARGO_STORAGE_ENDPOINT", "/tmp/unused")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] storage.provider conflicts with [..]")
+        .run();
+}
+
+#[cfg(target_os = "linux")]
+mod startup {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::thread;
+
+    // This test binary doubles as a standalone provider. There is no
+    // executable to discover in PATH and no interpreter dependency.
+    #[test]
+    fn provider_process() {
+        if !std::env::args().any(|arg| arg == "build_cache::ipc::startup::provider_process") {
+            return;
+        }
+        let Some(socket) = std::env::var_os("CARGO_STORAGE_ENDPOINT") else {
+            return;
+        };
+        let socket = Path::new(&socket);
+        let runtime = socket.parent().unwrap();
+        assert_eq!(std::env::current_dir().unwrap(), runtime);
+        assert!(std::env::var_os("CARGO_MAKEFLAGS").is_none());
+        assert!(std::env::var_os("CARGO_HOME").is_none());
+        assert!(std::env::var_os("PRIVATE_INPUT").is_none());
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("starts")
+            .unwrap()
+            .write_all(b"+")
+            .unwrap();
+        if runtime.ends_with("slow") {
+            thread::sleep(Duration::from_secs(30));
+        }
+        let server = Server::start(socket, &runtime.join("repository"));
+        let start = Instant::now();
+        while !runtime.join("stop").exists() && start.elapsed() < Duration::from_secs(30) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(server);
+        fs::write("stopped", "").unwrap();
+    }
+
+    fn configured(p: &Project, runtime: &Path) -> Execs {
+        let endpoint = runtime.join("socket");
+        let executable = std::env::current_exe().unwrap();
+        let command = format!(
+            "storage.providers.local.command=[{executable:?},'--exact','build_cache::ipc::startup::provider_process']"
+        );
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .env("CARGO_STORAGE_PROVIDER", "local")
+            .env("LIB_INPUT", "alpha")
+            .env("PRIVATE_INPUT", "not inherited")
+            .arg("--config")
+            .arg(r#"profile.dev.trim-paths="all""#)
+            .arg("--config")
+            .arg(format!("storage.providers.local.endpoint={endpoint:?}"))
+            .arg("--config")
+            .arg(command);
+        cmd
+    }
+
+    #[cargo_test]
+    fn explicit_startup_and_reuse() {
+        library();
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = temp.path().join("private");
+        let first = app("first");
+        first.cargo("fetch").run();
+        configured(&first, &runtime).arg("--offline").run();
+        assert!(!runtime.exists());
+        evict();
+        configured(&app("seed"), &runtime).run();
+        assert_eq!(fs::read(runtime.join("starts")).unwrap(), b"+");
+        evict();
+        let consumer = app("consumer");
+        configured(&consumer, &runtime)
+            .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
+            .run();
+        consumer
+            .process(consumer.bin("app"))
+            .with_stdout_data("alpha\n")
+            .run();
+        assert_eq!(fs::read(runtime.join("starts")).unwrap(), b"+");
+        fs::write(runtime.join("stop"), "").unwrap();
+        let start = Instant::now();
+        while !runtime.join("stopped").exists() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cargo_test]
+    fn unsafe_runtime_and_stale_endpoint_are_left_alone() {
+        library();
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = temp.path();
+        fs::set_permissions(runtime, fs::Permissions::from_mode(0o755)).unwrap();
+        configured(&app("unsafe"), runtime).run();
+        assert!(!runtime.join("starts").exists());
+        fs::set_permissions(runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = runtime.join("socket");
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        configured(&app("stale"), runtime).run();
+        assert!(socket.exists());
+        assert!(!runtime.join("starts").exists());
+    }
+
+    #[cargo_test]
+    fn slow_start_and_incompatible_service_leave_local_builds_usable() {
+        library();
+        let temp = tempfile::tempdir().unwrap();
+        let slow = temp.path().join("slow");
+        let start = Instant::now();
+        configured(&app("slow"), &slow).run();
+        assert!(start.elapsed() < Duration::from_secs(15));
+        assert_eq!(fs::read(slow.join("starts")).unwrap(), b"+");
+        assert!(!slow.join("socket").exists());
+
+        let runtime = temp.path().join("other");
+        let server = Server::start(&runtime.join("socket"), &temp.path().join("repo"));
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        server.fault(Fault::WrongService);
+        configured(&app("other"), &runtime).run();
+        assert!(server.count("GetCapabilities") > 0);
+        assert_eq!(server.count("Put"), 0);
+        assert!(!runtime.join("starts").exists());
+    }
+}
