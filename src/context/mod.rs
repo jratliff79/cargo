@@ -198,7 +198,7 @@ pub struct GlobalContext {
     /// Target Directory via resolved Cli parameter
     target_dir: Option<Filesystem>,
     /// Environment variable snapshot.
-    env: Env,
+    env: Arc<Env>,
     /// Tracks which sources have been updated to avoid multiple updates.
     updated_sources: Mutex<HashSet<SourceId>>,
     /// Cache of credentials from configuration or credential providers.
@@ -335,7 +335,7 @@ impl GlobalContext {
             invocation_instant: Instant::now(),
             invocation_time,
             target_dir: None,
-            env,
+            env: Arc::new(env),
             updated_sources: Default::default(),
             credential_cache: Default::default(),
             registry_config: Default::default(),
@@ -891,7 +891,12 @@ impl GlobalContext {
 
     /// Helper primarily for testing.
     pub fn set_env(&mut self, env: HashMap<String, String>) {
-        self.env = Env::from_map(env);
+        self.env = Arc::new(Env::from_map(env));
+    }
+
+    /// Share the immutable snapshot with a background worker.
+    pub(crate) fn env_snapshot(&self) -> Arc<Env> {
+        Arc::clone(&self.env)
     }
 
     /// Returns all environment variables as an iterator,

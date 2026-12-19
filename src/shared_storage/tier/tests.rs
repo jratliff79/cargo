@@ -44,7 +44,7 @@ fn competing_writers_merge_and_replay_after_unknown_completion() {
     );
     // Retrying after an unobserved success must not demote another writer.
     publish(&mut a, &first.layout, key, x.clone()).unwrap();
-    let restored = fetch(&mut Directory::new(&remote), &third, key).unwrap();
+    let restored = fetch(&mut Directory::new(&remote), &third, key, |_| true).unwrap();
     assert_eq!(restored.candidates, [y, x]);
     for data in [b"alpha".as_slice(), b"beta"] {
         assert!(third.object_present(ContentHash::of_bytes(data)));
@@ -64,15 +64,20 @@ fn missing_or_corrupt_data_never_publishes_a_local_root() {
     let layout = SharedStorageLayout::new(&remote);
     let object = layout.object_path(ContentHash::of_bytes(b"value"));
     fs::remove_file(&object).unwrap();
-    assert!(fetch(&mut tier, &empty, key).unwrap().candidates.is_empty());
+    assert!(
+        fetch(&mut tier, &empty, key, |_| true)
+            .unwrap()
+            .candidates
+            .is_empty()
+    );
     fs::write(&object, b"wrong").unwrap();
-    assert!(fetch(&mut tier, &empty, key).is_err());
+    assert!(fetch(&mut tier, &empty, key, |_| true).is_err());
     assert!(publish(&mut tier, &store.layout, key, item.clone()).is_err());
     fs::remove_file(&object).unwrap();
     fs::create_dir(&object).unwrap();
-    assert!(fetch(&mut tier, &empty, key).is_err());
+    assert!(fetch(&mut tier, &empty, key, |_| true).is_err());
     fs::write(layout.index_entry(key), b"bad root").unwrap();
-    assert!(fetch(&mut tier, &empty, key).is_err());
+    assert!(fetch(&mut tier, &empty, key, |_| true).is_err());
     assert!(merge(&mut tier, key, item).is_err());
     assert_eq!(fs::read(layout.index_entry(key)).unwrap(), b"bad root");
 }

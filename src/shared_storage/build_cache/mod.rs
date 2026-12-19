@@ -58,7 +58,22 @@ impl UnitCache {
                     script::Recipe::prepare(runner, unit).map(|recipe| recipe.lookup_key())
                 })
             });
-            tier.prefetch(&self.store, keys);
+            // Script directives and [env] can override the inherited
+            // environment. Defer those decisions to the prepared command.
+            if runner.bcx.gctx.env_config().is_ok_and(|env| env.is_empty())
+                && !runner
+                    .bcx
+                    .unit_graph
+                    .keys()
+                    .any(|unit| unit.mode.is_run_custom_build())
+            {
+                let inherited = runner.bcx.gctx.env_snapshot();
+                tier.prefetch_matching(&self.store, keys, move |candidate| {
+                    matches_inherited_env(candidate, &inherited)
+                });
+            } else {
+                tier.prefetch(&self.store, keys);
+            }
         }
     }
 }
@@ -412,6 +427,28 @@ struct Manifest {
 
 fn valid_env_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Avoid downloading other variants of the same request. Cargo synthesizes
+/// some variables for the compiler, so their values are unknown here.
+fn matches_inherited_env(candidate: &Candidate, inherited: &crate::config::Env) -> bool {
+    candidate.env.iter().all(|env| {
+        let name = env.name.as_str();
+        if !valid_env_name(name) {
+            return false;
+        }
+        if name.starts_with("CARGO")
+            || name.starts_with("RUST")
+            || name == "OUT_DIR"
+            || name == paths::dylib_path_envvar()
+        {
+            return true;
+        }
+        env.value_hash
+            == inherited
+                .get_env_os(name)
+                .map(|value| ContentHash::of_bytes(value.as_encoded_bytes()))
+    })
 }
 
 fn env_digest(cmd: &ProcessBuilder, name: &str) -> Option<ContentHash> {

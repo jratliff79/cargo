@@ -354,3 +354,39 @@ mod startup {
         assert!(!runtime.join("starts").exists());
     }
 }
+
+#[cargo_test]
+fn prefetch_skips_other_environment_variants() {
+    library();
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("socket");
+    let server = Server::start(&socket, &paths::root().join("remote"));
+    for value in ["alpha", "beta", "gamma"] {
+        build(&app(value), &socket).env("LIB_INPUT", value).run();
+    }
+    evict();
+    let before = server.count("Get");
+    let consumer = app("consumer");
+    build(&consumer, &socket)
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .run();
+    consumer
+        .process(consumer.bin("app"))
+        .with_stdout_data("alpha\n")
+        .run();
+    // One index, one selected manifest and its two members.
+    assert_eq!(server.count("Get") - before, 4);
+
+    evict();
+    let other = app("configured");
+    build(&other, &socket)
+        .env_remove("LIB_INPUT")
+        .arg("--config")
+        .arg("env.LIB_INPUT='beta'")
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .run();
+    other
+        .process(other.bin("app"))
+        .with_stdout_data("beta\n")
+        .run();
+}

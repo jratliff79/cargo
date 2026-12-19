@@ -174,6 +174,7 @@ enum Delivery {
 enum Work {
     Fetch {
         keys: Vec<LookupKey>,
+        interested: Box<dyn Fn(&Candidate) -> bool + Send>,
         deadline: Instant,
         reply: SyncSender<Ready>,
     },
@@ -347,6 +348,17 @@ impl Persistence {
     }
 
     pub(crate) fn prefetch(&self, store: &Store, keys: impl Iterator<Item = LookupKey>) {
+        self.prefetch_matching(store, keys, |_| true);
+    }
+
+    /// Filter before moving any payload. The consumer still rechecks all
+    /// predicates after local admission, including the ones used here.
+    pub(crate) fn prefetch_matching(
+        &self,
+        store: &Store,
+        keys: impl Iterator<Item = LookupKey>,
+        interested: impl Fn(&Candidate) -> bool + Send + 'static,
+    ) {
         let deadline = Instant::now() + PREFETCH;
         let keys = keys
             .take(MAX_KEYS)
@@ -356,6 +368,7 @@ impl Persistence {
         let (reply, results) = mpsc::sync_channel(0);
         let task = Work::Fetch {
             keys,
+            interested: Box::new(interested),
             deadline,
             reply,
         };
@@ -451,6 +464,7 @@ impl Worker {
             match message {
                 Work::Fetch {
                     keys,
+                    interested,
                     deadline,
                     reply,
                 } => {
@@ -465,7 +479,7 @@ impl Worker {
                             deadline: Some(deadline),
                             operations: 0,
                         };
-                        match fetch(&mut transfer, &self.store, key) {
+                        match fetch(&mut transfer, &self.store, key, &interested) {
                             Ok(_) if Instant::now() >= deadline => {
                                 self.totals.cancelled += 1;
                                 break;
@@ -550,6 +564,7 @@ mod tests {
         queue
             .try_send(Work::Fetch {
                 keys: vec![key],
+                interested: Box::new(|_| true),
                 deadline: Instant::now() + Duration::from_secs(30),
                 reply,
             })

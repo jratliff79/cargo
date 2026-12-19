@@ -310,3 +310,90 @@ fn verify_objects_from_provider() {
     server.fault(Fault::Corrupt);
     run("corrupt").with_stderr_contains(RUN).run();
 }
+
+/// Recover the sources and the compiled library independently. Keep a
+/// path-sensitive local executable and a watched script in the same graph.
+#[cargo_test]
+fn offline_build_from_an_empty_home() {
+    use cargo_test_support::registry::Package;
+    use std::fs;
+
+    Package::new("portable", "1.0.0")
+        .file("src/lib.rs", "pub const N: u32 = 42;")
+        .publish();
+    let shared = paths::root().join("provider");
+    let project = |name| {
+        let p = fixture(name, SCRIPT);
+        let manifest = p
+            .read_file("Cargo.toml")
+            .replace("[dependencies]", "[dependencies]\nportable = '=1.0.0'");
+        p.change_file("Cargo.toml", &manifest);
+        p.change_file(
+            "src/main.rs",
+            r#"fn main() {
+                println!("{} {} {}", portable::N, generator::VALUE, env!("CARGO_MANIFEST_DIR"));
+            }"#,
+        );
+        p
+    };
+    let invoke = |p: &Project| {
+        let mut cmd = p.cargo(
+            "build -j1 -v -Zsource-cache -Zbuild-cache -Zbuild-cache-script=generator -Zshared-object-storage",
+        );
+        cmd.masquerade_as_nightly_cargo(&[
+            "source-cache",
+            "build-cache",
+            "build-cache-script",
+            "shared-object-storage",
+            "fine-grain-locking",
+        ])
+        .env("CARGO_STORAGE_DIR", &shared)
+        .env_remove("SCRIPT_MODE");
+        cmd
+    };
+    let seed = project("seed");
+    invoke(&seed)
+        .with_stderr_contains(RUN)
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name portable [..]")
+        .run();
+    let lock = seed.read_file("Cargo.lock");
+    seed.root().rm_rf();
+    for name in ["directory", "fine grained"] {
+        let p = project(name);
+        p.change_file("Cargo.lock", &lock);
+        let home = p.root().join("home");
+        fs::create_dir(&home).unwrap();
+        fs::copy(
+            paths::cargo_home().join("config.toml"),
+            home.join("config.toml"),
+        )
+        .unwrap();
+        let offline = || {
+            let mut cmd = invoke(&p);
+            cmd.arg("--locked")
+                .arg("--offline")
+                .env("CARGO_HOME", &home);
+            if name == "fine grained" {
+                cmd.arg("-Zfine-grain-locking");
+            }
+            cmd
+        };
+        offline()
+            .with_stderr_does_not_contain("[DOWNLOADED] [..]")
+            .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name portable [..]")
+            .with_stderr_does_not_contain(RUN)
+            .with_stderr_contains("[RUNNING] [..]rustc --crate-name app [..]")
+            .run();
+        p.process(p.bin("app"))
+            .with_stdout_data(format!("42 default one [ROOT]/{name}\n"))
+            .run();
+        offline()
+            .with_stderr_does_not_contain("[RUNNING] [..]")
+            .run();
+        p.change_file("generator/inputs/value", "changed");
+        offline().with_stderr_contains(RUN).run();
+        p.process(p.bin("app"))
+            .with_stdout_data(format!("42 default changed [ROOT]/{name}\n"))
+            .run();
+    }
+}

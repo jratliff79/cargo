@@ -102,7 +102,9 @@ Each new feature described below should explain how to use it.
     * [json-target-spec](#json-target-spec) --- Allows the use of `.json` custom target specs.
     * [hint-msrv](#hint-msrv) --- Allows Cargo to set `-Zhint-msrv`
     * [shared-object-storage](#shared-object-storage) --- Deduplicates build artifacts between workspaces
-    * [build-cache](#build-cache) --- Reuses compiled registry libraries across build directories.
+    * [build-cache](#build-cache) --- Reuses compiled libraries across build directories.
+    * [build-cache-script](#trusting-a-deterministic-build-script) --- Allows reuse of a trusted workspace build script's outputs.
+    * [source-cache](#source-cache) --- Shares registry archives, offline index data and pinned Git sources.
 * rustdoc
     * [rustdoc-map](#rustdoc-map) --- Provides mappings for documentation to link to external sites like [docs.rs](https://docs.rs/).
     * [scrape-examples](#scrape-examples) --- Shows examples within documentation.
@@ -2140,6 +2142,47 @@ remain outside shared storage across builds.
 Note that some configuration options can improve or degrade the storage reduction rate.
 A notable example of this [`profile.trim-paths`](profiles.md#trim-paths) which helps by reducing the number of absolute paths in compiler outputs making more deduplication possible.
 
+The current local format lives in `$CARGO_HOME/storage/v2`. Older storage
+directories remain separate. Let any older Cargo processes finish before
+removing an unused directory. To collect unpinned data in the current
+store, preview the effects before removing `--dry-run` from this command.
+
+```console
+$ cargo +nightly clean gc -Zgc -Zshared-object-storage --max-shared-storage-size=0 --dry-run
+```
+
+Collection can evict entries used by other workspaces. It leaves the
+configured provider alone. A later build can fetch those entries again.
+
+## source-cache
+
+With `-Zsource-cache`, Cargo can recover missing registry archives and
+pinned Git dependencies from shared storage. This works independently of
+[build caching](#build-cache). Use the same trusted [directory](#sharing-compiled-libraries-through-a-directory)
+or [local service](#sharing-compiled-libraries-through-a-local-service)
+to share sources across Cargo homes. The store can contain private source
+code. Only share it with readers and publishers you trust.
+
+```console
+$ cargo +nightly fetch --locked -Zsource-cache
+$ cargo +nightly build --locked --offline -Zsource-cache
+```
+
+Keep the lockfile and the same source configuration. Cargo checks archives
+against the registry checksum. Offline, a trusted index entry can fill a
+gap in the local index. A seed cannot update an existing entry. Online
+index updates still use the registry. A missing or invalid snapshot leaves
+the usual fetch path and offline restrictions in effect. Offline builds
+can read local directories and never contact the storage service.
+
+Git snapshots contain the pinned commit, trees and blobs. Cargo checks the
+full object IDs, constructs a local repository and checks out the requested
+revision. Each submodule needs its own matching revision. Snapshots do not
+supply repository history, hooks or configuration. Cargo skips unsupported
+sources, including URLs containing credentials, repositories with symbolic
+links and checkouts using the Git CLI. Keep a normal source of dependencies
+available when resolving new revisions.
+
 ## build-cache
 
 With `-Zbuild-cache`, Cargo can skip a rustc invocation by restoring a matching
@@ -2158,9 +2201,10 @@ Cargo can also reuse a library that depends directly on leaf libraries or
 its own build script. It compares the finished dependencies' artifacts,
 script directives and generated files by content. When only metadata is
 available, Cargo can start the compiler immediately to preserve pipelining.
-Cargo compiles other units normally. Compiler wrappers, custom rustflags, and inputs outside the package
-can also prevent reuse. Cargo checks the compiler, command, package contents,
-and environment variables reported by rustc before accepting a match.
+Cargo compiles other units normally. Compiler wrappers, custom rustflags,
+and inputs outside the package can also prevent reuse. Cargo checks the
+compiler, command, package contents, and environment variables reported
+by rustc before accepting a match.
 
 The registry source path normally affects the result. To make results portable
 across registry directories, consider setting
@@ -2175,6 +2219,21 @@ also contain paths or values read from the environment.
 `cargo clean` removes local build outputs and leaves the shared cache available.
 To force a local rebuild, clean the workspace and build with the cache disabled.
 If you enabled it in Cargo configuration, set `unstable.build-cache = false`.
+
+### Concurrent builds
+
+Two builds with a shared Cargo home and separate build directories can
+coordinate a cache miss. An eligible compilation or trusted script can
+wait up to ten seconds while another build produces a result. Cargo
+rechecks the result before use. Builds can still do duplicate work if
+inputs differ, the wait expires or coordination is unavailable. A common
+provider alone does not coordinate builds with separate Cargo homes.
+
+Use `-v` to see which commands actually run. With
+`CARGO_LOG=cargo::shared_storage=trace`, Cargo also reports skipped
+lookups, hashing and storage transfers. At shutdown the storage worker
+reports bytes read and written, uploads, misses, conflicts, cancellations
+and pending work. A prefetch only makes a candidate available for checking.
 
 ### Trusting a deterministic build script
 

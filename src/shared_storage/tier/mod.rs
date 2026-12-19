@@ -214,7 +214,12 @@ fn merge(tier: &mut dyn Tier, key: LookupKey, candidate: Candidate) -> CargoResu
 
 /// Make immutable data available first. The caller can then merge the
 /// returned candidates under its short local lock without any provider I/O.
-fn fetch(tier: &mut dyn Tier, store: &Store, key: LookupKey) -> CargoResult<Index> {
+fn fetch(
+    tier: &mut dyn Tier,
+    store: &Store,
+    key: LookupKey,
+    interested: impl Fn(&Candidate) -> bool,
+) -> CargoResult<Index> {
     let Some(root) = tier.read(key)? else {
         return Ok(Index::default());
     };
@@ -222,7 +227,7 @@ fn fetch(tier: &mut dyn Tier, store: &Store, key: LookupKey) -> CargoResult<Inde
     let known = store.read_index(key);
     let mut fetched = Index::default();
     'candidate: for candidate in decode_index(&root.bytes)?.candidates {
-        if candidate.is_unconditional() {
+        if candidate.is_unconditional() || !interested(&candidate) {
             continue;
         }
         // Checking reachability suffices to skip a redundant transfer. The
