@@ -8,6 +8,7 @@ mod file_identity;
 pub(crate) mod lease;
 #[cfg(target_os = "linux")]
 mod memo;
+mod prefetch;
 pub(crate) mod script;
 mod stage;
 mod toolchain;
@@ -159,35 +160,52 @@ impl UnitCache {
                     .all(|dep| !dirty.contains(&dep.unit))
             });
             let mut lookups = BTreeMap::new();
-            let keys = ready.into_iter().chain(waiting).filter_map(|unit| {
-                lookup(runner, unit)
-                    .ok()
-                    .map(|lookup| lookup.key)
-                    .or_else(|| {
-                        script::Recipe::prepare(runner, unit).map(|recipe| recipe.lookup_key())
-                    })
-                    .inspect(|key| {
-                        lookups.insert(runner.bcx.unit_to_index[unit], *key);
-                        tracing::trace!(target = %unit.target.name(), %key, "build cache lookup");
-                    })
-            });
+            let mut hints = BTreeMap::new();
+            let mut keys = Vec::new();
+            let mut seen = BTreeSet::new();
+            for unit in ready.into_iter().chain(waiting) {
+                let key = if let Ok(lookup) = lookup(runner, unit) {
+                    if let Some(hint) = prefetch::Source::new(unit) {
+                        hints.insert(lookup.key, hint);
+                    }
+                    lookup.key
+                } else if let Some(recipe) = script::Recipe::prepare(runner, unit) {
+                    recipe.lookup_key()
+                } else {
+                    continue;
+                };
+                lookups.insert(runner.bcx.unit_to_index[unit], key);
+                tracing::trace!(target = %unit.target.name(), %key, "build cache lookup");
+                if seen.insert(key) {
+                    keys.push(key);
+                    if keys.len() == super::tier::MAX_KEYS {
+                        break;
+                    }
+                }
+            }
             let jobs = runner.bcx.build_config.jobs;
             // Script directives and [env] can override the inherited
             // environment. Defer those decisions to the prepared command.
-            if runner.bcx.gctx.env_config().is_ok_and(|env| env.is_empty())
+            let inherited = (runner.bcx.gctx.env_config().is_ok_and(|env| env.is_empty())
                 && !runner
                     .bcx
                     .unit_graph
                     .keys()
-                    .any(|unit| unit.mode.is_run_custom_build())
-            {
-                let inherited = runner.bcx.gctx.env_snapshot();
-                tier.prefetch_matching(&self.store, keys, jobs, move |candidate| {
-                    matches_inherited_env(candidate, &inherited)
-                });
-            } else {
-                tier.prefetch_matching(&self.store, keys, jobs, |_| true);
-            }
+                    .any(|unit| unit.mode.is_run_custom_build()))
+            .then(|| runner.bcx.gctx.env_snapshot());
+            tier.prefetch_matching(
+                &self.store,
+                keys.into_iter(),
+                jobs,
+                move |key, candidate| {
+                    inherited
+                        .as_ref()
+                        .is_none_or(|env| matches_inherited_env(candidate, env))
+                        && hints
+                            .get(&key)
+                            .is_none_or(|source| source.matches(&candidate.files))
+                },
+            );
             let _ = self.lookups.set(lookups);
         }
     }

@@ -11,7 +11,7 @@ mod persistence;
 #[cfg(unix)]
 mod protocol;
 pub(crate) use config::{Destination, publication_wait};
-pub(crate) use persistence::Persistence;
+pub(crate) use persistence::{MAX_KEYS, Persistence};
 #[cfg(test)]
 mod tests;
 
@@ -224,7 +224,7 @@ fn fetch(
     tier: &mut dyn Tier,
     store: &Store,
     key: LookupKey,
-    interested: impl Fn(&Candidate) -> bool,
+    interested: impl Fn(LookupKey, &Candidate) -> bool,
 ) -> CargoResult<Index> {
     let Some(root) = tier.read(key)? else {
         return Ok(Index::default());
@@ -233,7 +233,7 @@ fn fetch(
     let known = store.read_index(key);
     let mut fetched = Index::default();
     'candidate: for candidate in decode_index(&root.bytes)?.candidates {
-        if candidate.is_unconditional() || !interested(&candidate) {
+        if candidate.is_unconditional() || !interested(key, &candidate) {
             continue;
         }
         // Checking reachability suffices to skip a redundant transfer. The

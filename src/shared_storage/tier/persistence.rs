@@ -36,7 +36,7 @@ const FLUSH: Duration = Duration::from_millis(500);
 const MAX_PENDING: usize = 4096;
 // Bound the key list independently of staged bytes. Each group uses the
 // same unary protocol, so the service never needs to interpret a batch.
-const MAX_KEYS: usize = 4096;
+pub(crate) const MAX_KEYS: usize = 4096;
 const LOOKUP_BATCH: usize = 128;
 /// Hand the first few results back before starting the scheduler. Later
 /// results are useful only if they arrive before their command starts.
@@ -261,7 +261,7 @@ enum Work {
     Fetch {
         keys: Vec<LookupKey>,
         readers: usize,
-        interested: Box<dyn Fn(&Candidate) -> bool + Send + Sync>,
+        interested: Box<dyn Fn(LookupKey, &Candidate) -> bool + Send + Sync>,
         deadline: Instant,
         reply: SyncSender<Ready>,
     },
@@ -537,7 +537,7 @@ impl Persistence {
     }
 
     pub(crate) fn prefetch(&self, store: &Store, keys: impl Iterator<Item = LookupKey>) {
-        self.prefetch_matching(store, keys, 1, |_| true);
+        self.prefetch_matching(store, keys, 1, |_, _| true);
     }
 
     /// Filter before moving any payload. The consumer still rechecks all
@@ -547,7 +547,7 @@ impl Persistence {
         store: &Store,
         keys: impl Iterator<Item = LookupKey>,
         jobs: u32,
-        interested: impl Fn(&Candidate) -> bool + Send + Sync + 'static,
+        interested: impl Fn(LookupKey, &Candidate) -> bool + Send + Sync + 'static,
     ) {
         let deadline = Instant::now() + PREFETCH;
         let keys = keys.unique().take(MAX_KEYS).collect();
@@ -652,7 +652,7 @@ impl Drop for Persistence {
 /// connection keeps its own file handles and per-operation timeouts.
 struct Lookups<'a> {
     store: &'a Store,
-    interested: &'a (dyn Fn(&Candidate) -> bool + Sync),
+    interested: &'a (dyn Fn(LookupKey, &Candidate) -> bool + Sync),
     budget: Budget<'a>,
 }
 
@@ -948,7 +948,7 @@ mod tests {
             .try_send(Work::Fetch {
                 keys: vec![key],
                 readers: 1,
-                interested: Box::new(|_| true),
+                interested: Box::new(|_, _| true),
                 deadline: Instant::now() + Duration::from_secs(30),
                 reply,
             })
@@ -980,7 +980,7 @@ mod tests {
             .try_send(Work::Fetch {
                 keys,
                 readers: 1,
-                interested: Box::new(|_| true),
+                interested: Box::new(|_, _| true),
                 // Simulate a caller that has already stopped waiting.
                 deadline: Instant::now(),
                 reply,
@@ -1044,7 +1044,7 @@ mod tests {
             .collect();
         let batch = Lookups {
             store: &store,
-            interested: &|_| true,
+            interested: &|_, _| true,
             budget: Budget::Fetch {
                 until: None,
                 cancelled: &OnceLock::new(),
@@ -1083,7 +1083,7 @@ mod tests {
         let (resume, hold) = mpsc::channel();
         let (started, waiting) = mpsc::channel();
         let hold = Mutex::new(hold);
-        worker.prefetch_matching(&store, keys.into_iter(), 1, move |_| {
+        worker.prefetch_matching(&store, keys.into_iter(), 1, move |_, _| {
             started.send(()).unwrap();
             hold.lock()
                 .unwrap()
