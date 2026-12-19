@@ -449,18 +449,9 @@ fn file_digest(path: &Path) -> Option<ContentHash> {
 }
 
 fn digest_with_buffer(path: &Path, buffer: &mut [u8]) -> Option<ContentHash> {
-    use std::io::Read as _;
     let started = tracing::enabled!(tracing::Level::TRACE).then(std::time::Instant::now);
-    let mut file = fs::File::open(path).ok()?;
-    let mut hasher = blake3::Hasher::new();
-    loop {
-        match file.read(buffer) {
-            Ok(0) => break,
-            Ok(n) => hasher.update(&buffer[..n]),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        };
-    }
+    let file = fs::File::open(path).ok()?;
+    let hasher = super::store::copy_and_hash(file, io::sink(), buffer).ok()?;
     if let Some(started) = started {
         tracing::trace!(bytes = hasher.count(), elapsed = ?started.elapsed(), "build cache input hashed");
     }

@@ -298,11 +298,14 @@ impl Store {
         paths::create_dir_all(parent)?;
         let src = self.layout.object_path(file.hash);
         check_partition(&src)?;
-        let mut source = open_regular(&src)?;
+        let source = open_regular(&src)?;
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        io::copy(&mut source, &mut tmp)?;
+        let hasher = copy_and_hash(source, &mut tmp, &mut [0; 64 * 1024])?;
+        ensure!(
+            ContentHash::from_blake3(hasher.finalize()) == file.hash,
+            "invalid stored object"
+        );
         let tmp = tmp.into_temp_path();
-        ensure!(file_hash(&tmp)? == file.hash, "invalid stored object");
         #[cfg(unix)]
         if let Some(mode) = file.mode {
             use std::os::unix::fs::PermissionsExt;
@@ -457,6 +460,27 @@ fn install(staged: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
     }
 }
 
+/// Hash the bytes written to a private file in the same pass that copies
+/// them. Never reopen the source between verification and materialization.
+pub(super) fn copy_and_hash(
+    mut source: impl io::Read,
+    mut output: impl io::Write,
+    buffer: &mut [u8],
+) -> io::Result<blake3::Hasher> {
+    assert!(!buffer.is_empty());
+    let mut hasher = blake3::Hasher::new();
+    loop {
+        let n = match source.read(buffer) {
+            Ok(0) => return Ok(hasher),
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        output.write_all(&buffer[..n])?;
+        hasher.update(&buffer[..n]);
+    }
+}
+
 pub(super) fn file_hash(path: &Path) -> io::Result<ContentHash> {
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(open_regular(path)?)?;
@@ -483,6 +507,25 @@ mod tests {
             request: Some(ContentHash::of_bytes(&[condition])),
             ..Candidate::unconditional(ContentHash::of_bytes(&[output]))
         }
+    }
+
+    #[test]
+    fn materialization_verifies_an_independent_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store")).unwrap();
+        let src = dir.path().join("source");
+        let dst = dir.path().join("output");
+        let bytes = vec![9; 128 * 1024 + 1];
+        fs::write(&src, &bytes).unwrap();
+        let hash = ContentHash::of_bytes(&bytes);
+        let object = store.store_object(&src, hash).unwrap();
+        store.materialize_object(&object.file, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), bytes);
+        fs::write(store.layout.object_path(hash), "corrupted").unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), bytes);
+        let other = dir.path().join("other");
+        assert!(store.materialize_object(&object.file, &other).is_err());
+        assert!(!other.exists());
     }
 
     #[test]
