@@ -52,11 +52,11 @@ impl UnitCache {
 
     pub(crate) fn prefetch(&self, runner: &BuildRunner<'_, '_>) {
         if let Some(tier) = &self.persistence {
-            let keys = runner
-                .bcx
-                .unit_graph
-                .keys()
-                .filter_map(|unit| lookup_key(runner, unit));
+            let keys = runner.bcx.unit_graph.keys().filter_map(|unit| {
+                lookup_key(runner, unit).or_else(|| {
+                    script::Recipe::prepare(runner, unit).map(|recipe| recipe.lookup_key())
+                })
+            });
             tier.prefetch(&self.store, keys);
         }
     }

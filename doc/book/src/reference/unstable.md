@@ -2178,9 +2178,12 @@ If you enabled it in Cargo configuration, set `unstable.build-cache = false`.
 
 ### Trusting a deterministic build script
 
-`-Zbuild-cache-script=NAME` with `-Zbuild-cache` authorizes Cargo to record
+`-Zbuild-cache-script=NAME` with `-Zbuild-cache` authorizes Cargo to reuse
 the output of **one trusted workspace member** named `NAME`. The option
-is command-line only. Cargo still runs the script on each dirty build.
+is command-line only. On a match, Cargo restores private writable files
+and replays the script directives and diagnostics. Cargo still compiles
+the script executable to verify its identity. A missing or corrupt cache
+entry, or an existing output tree, causes Cargo to run the script.
 
 This option is an assertion by the user. Cargo cannot sandbox a script or
 infer determinism from its rerun directives. Only use it for a script that:

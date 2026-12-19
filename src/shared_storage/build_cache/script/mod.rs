@@ -4,6 +4,8 @@
 //! assertion that the script obeys the input and effect contract. In particular,
 //! rerun directives alone cannot rule out network access or other side effects.
 
+mod stage;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};

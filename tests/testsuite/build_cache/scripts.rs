@@ -1,6 +1,7 @@
 //! Trusted workspace scripts. A matching command alone is insufficient.
 
 use crate::prelude::*;
+use cargo_test_support::paths::{self, CargoPathExt};
 use cargo_test_support::{Execs, Project, project};
 
 const SCRIPT: &str = r#"
@@ -72,21 +73,147 @@ fn build(p: &Project) -> Execs {
 
 #[cargo_test]
 fn trusted_scripts() {
-    for root in ["seed", "other location"] {
-        build(&fixture(root, SCRIPT))
-            .with_stderr_contains(RUN)
-            .with_stderr_contains(RECORDED)
-            .run();
+    let seed = fixture("seed", SCRIPT);
+    build(&seed)
+        .with_stderr_contains(RUN)
+        .with_stderr_contains(RECORDED)
+        .run();
+    let other = fixture("other location", SCRIPT);
+    build(&other)
+        .arg("-v")
+        .with_stderr_does_not_contain(RUN)
+        .with_stderr_contains("[..]generated library[..]")
+        .with_stderr_contains("[generator 0.1.0] script message")
+        .run();
+    other
+        .process(other.bin("app"))
+        .with_stdout_data("default one\n")
+        .run();
+
+    let Run { output, generated } = run_files(&other);
+    let original = run_files(&seed);
+    for name in ["stdout", "stderr"] {
+        assert_eq!(
+            seed.read_file(original.output.join(name)),
+            other.read_file(output.join(name))
+        );
     }
+    assert_eq!(
+        other.read_file(output.join("root-output")),
+        generated.to_str().unwrap()
+    );
+    assert!(generated.join("gen/empty").is_dir());
+    build(&other)
+        .with_stderr_does_not_contain("[RUNNING] [..]")
+        .run();
+
+    // A real rerun sees the private writable output from the restore.
+    other.change_file("generator/inputs/value", "two");
+    build(&other)
+        .with_stderr_contains(RUN)
+        .with_stderr_contains("[..]script cache bypass: previous generated files[..]")
+        .run();
+    other
+        .process(other.bin("app"))
+        .with_stdout_data("default two\n")
+        .run();
+
+    // The earlier object still has the original contents.
+    let third = fixture("third", SCRIPT);
+    build(&third).with_stderr_does_not_contain(RUN).run();
+    third
+        .process(third.bin("app"))
+        .with_stdout_data("default one\n")
+        .run();
+    build(&third)
+        .env("SCRIPT_MODE", "")
+        .with_stderr_contains(RUN)
+        .run();
+    third
+        .process(third.bin("app"))
+        .with_stdout_data(" one\n")
+        .run();
+}
+
+struct Run {
+    output: std::path::PathBuf,
+    generated: std::path::PathBuf,
+}
+
+fn run_files(p: &Project) -> Run {
+    let output = p
+        .glob("target/debug/build/generator/*/run")
+        .next()
+        .unwrap()
+        .unwrap();
+    let generated = output.parent().unwrap().join("out");
+    Run { output, generated }
+}
+
+#[cargo_test]
+fn input_predicates() {
+    build(&fixture("seed", SCRIPT))
+        .with_stderr_contains(RUN)
+        .run();
+    build(&fixture("empty", SCRIPT))
+        .env("SCRIPT_MODE", "")
+        .with_stderr_contains(RUN)
+        .run();
+    build(&fixture("same", SCRIPT))
+        .env("SCRIPT_MODE", "")
+        .with_stderr_does_not_contain(RUN)
+        .run();
+    let added = fixture("added", SCRIPT);
+    added.change_file("generator/inputs/missing", "");
+    build(&added).with_stderr_contains(RUN).run();
+    let changed = fixture("changed", SCRIPT);
+    changed.change_file("generator/inputs/value", "other");
+    build(&changed).with_stderr_contains(RUN).run();
+    build(&fixture("original", SCRIPT))
+        .with_stderr_does_not_contain(RUN)
+        .run();
+}
+
+#[cargo_test]
+fn shared_script_output() {
+    let shared = paths::root().join("shared");
+    build(&fixture("seed", SCRIPT))
+        .env("CARGO_STORAGE_DIR", &shared)
+        .with_stderr_contains(RUN)
+        .run();
+    let local = paths::cargo_home().join("storage");
+    local.rm_rf();
+    let second = fixture("consumer", SCRIPT);
+    build(&second)
+        .env("CARGO_STORAGE_DIR", &shared)
+        .with_stderr_does_not_contain(RUN)
+        .run();
+    second
+        .process(second.bin("app"))
+        .with_stdout_data("default one\n")
+        .run();
+    local.rm_rf();
+    shared.join("cargo/v1/objects").rm_rf();
+    build(&fixture("incomplete", SCRIPT))
+        .env("CARGO_STORAGE_DIR", &shared)
+        .with_stderr_contains(RUN)
+        .run();
 }
 
 #[cargo_test]
 fn no_implicit_trust() {
+    build(&fixture("seed", SCRIPT))
+        .with_stderr_contains(RUN)
+        .run();
     let p = fixture("untrusted", SCRIPT);
+    p.change_file(
+        ".cargo/config.toml",
+        r#"[unstable]
+build-cache-script = "generator"
+"#,
+    );
     p.cargo("build -v -Zbuild-cache")
         .masquerade_as_nightly_cargo(&["build-cache"])
-        .arg("--config")
-        .arg(r#"unstable.build-cache-script="generator""#)
         .env(
             "CARGO_LOG",
             "cargo::shared_storage::build_cache::script=trace",
@@ -160,4 +287,26 @@ fn rejected_effects() {
             .with_stderr_does_not_contain(RECORDED)
             .run();
     }
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn verify_objects_from_provider() {
+    use super::provider::{Fault, Server};
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("socket");
+    let server = Server::start(&socket, &paths::root().join("shared"));
+    let run = |name| {
+        let mut cmd = build(&fixture(name, SCRIPT));
+        cmd.env("CARGO_STORAGE_ENDPOINT", &socket);
+        cmd
+    };
+    let local = paths::cargo_home().join("storage");
+    run("seed").with_stderr_contains(RUN).run();
+    local.rm_rf();
+    run("restored").with_stderr_does_not_contain(RUN).run();
+    local.rm_rf();
+    server.fault(Fault::Corrupt);
+    run("corrupt").with_stderr_contains(RUN).run();
 }

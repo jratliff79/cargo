@@ -611,10 +611,57 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
         // Only the fully assembled command under write admission is authoritative.
         let request = recipe.and_then(|recipe| recipe.request(&cmd));
 
-        // And now finally, run the build command itself!
-        state.running(&cmd);
         let timestamp = paths::set_invocation_time(&timestamp_file)?;
         let prefix = format!("[{} {}] ", id.name(), id.version());
+        let parse = |bytes: &[u8]| {
+            BuildOutput::parse(
+                bytes,
+                library_name.clone(),
+                &pkg_descr,
+                &script_out_dir,
+                &script_out_dir,
+                nightly_features_allowed,
+                &targets,
+                &msrv,
+            )
+        };
+        let finish = |parsed| -> CargoResult<()> {
+            if json_messages {
+                emit_build_output(state, &parsed, script_out_dir.as_path(), id)?;
+            }
+            build_script_outputs
+                .lock()
+                .unwrap()
+                .insert(id, metadata_hash, parsed);
+            Ok(())
+        };
+        if let Some(request) = &request {
+            match request.stage(&cmd, &run_files.root, parse) {
+                Ok(Some(staged)) => {
+                    BuildScriptRunFiles::new(staged.run_dir()).write(
+                        staged.stdout.as_bytes(),
+                        staged.stderr.as_bytes(),
+                        &script_out_dir,
+                        timestamp,
+                    )?;
+                    staged.install(&script_out_dir, &run_files.root)?;
+                    tracing::trace!(%id, "restored cached build script");
+                    if extra_verbose {
+                        for line in staged.stdout.lines() {
+                            state.stdout(format!("{prefix}{line}"))?;
+                        }
+                        for line in staged.stderr.lines() {
+                            state.stderr(format!("{prefix}{line}"))?;
+                        }
+                    }
+                    return finish(staged.parsed);
+                }
+                Ok(None) => {}
+                Err(error) => tracing::debug!(%error, "ignoring cached build script"),
+            }
+        }
+
+        state.running(&cmd);
         let mut log_messages_in_case_of_panic = Vec::new();
         let span = tracing::debug_span!("build_script", process = cmd.to_string());
         let (stats, output) = span.in_scope(|| {
@@ -704,22 +751,8 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
         // This is also the location where we provide feedback into the build
         // state informing what variables were discovered via our script as
         // well.
-        paths::write(&run_files.stdout, &output.stdout)?;
-        // This mtime shift allows Cargo to detect if a source file was
-        // modified in the middle of the build.
-        paths::set_file_time_no_err(run_files.stdout, timestamp);
-        paths::write(&run_files.stderr, &output.stderr)?;
-        paths::write(&run_files.root_output, paths::path2bytes(&script_out_dir)?)?;
-        let parsed_output = BuildOutput::parse(
-            &output.stdout,
-            library_name,
-            &pkg_descr,
-            &script_out_dir,
-            &script_out_dir,
-            nightly_features_allowed,
-            &targets,
-            &msrv,
-        )?;
+        run_files.write(&output.stdout, &output.stderr, &script_out_dir, timestamp)?;
+        let parsed_output = parse(&output.stdout)?;
 
         if let Some(request) = request {
             match request.record(&cmd, &output.stdout, &output.stderr, &parsed_output) {
@@ -730,14 +763,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                 Err(error) => tracing::debug!(%error, "failed to cache build script output"),
             }
         }
-        if json_messages {
-            emit_build_output(state, &parsed_output, script_out_dir.as_path(), id)?;
-        }
-        build_script_outputs
-            .lock()
-            .unwrap()
-            .insert(id, metadata_hash, parsed_output);
-        Ok(())
+        finish(parsed_output)
     });
 
     Ok(dirty)
@@ -1513,7 +1539,25 @@ struct BuildScriptRunFiles {
 
 impl BuildScriptRunFiles {
     pub fn for_unit(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Self {
-        let root = build_runner.files().build_script_run_dir(unit);
+        Self::new(build_runner.files().build_script_run_dir(unit))
+    }
+
+    fn write(
+        &self,
+        stdout: &[u8],
+        stderr: &[u8],
+        out: &Path,
+        timestamp: filetime::FileTime,
+    ) -> CargoResult<()> {
+        paths::write(&self.stdout, stdout)?;
+        // Preserve detection of source edits made while executing or staging.
+        paths::set_file_time_no_err(&self.stdout, timestamp);
+        paths::write(&self.stderr, stderr)?;
+        paths::write(&self.root_output, paths::path2bytes(out)?)?;
+        Ok(())
+    }
+
+    fn new(root: PathBuf) -> Self {
         let stdout = root.join("stdout");
         let stderr = root.join("stderr");
         let root_output = root.join("root-output");
