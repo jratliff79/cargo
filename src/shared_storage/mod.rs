@@ -99,7 +99,7 @@ struct Root {
 
 enum RootKind {
     Build(ContentHash),
-    Named,
+    Named(ContentHash),
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -130,7 +130,7 @@ fn garbage(
             kind: RootKind::Build(hash),
         });
     }
-    for path in entries_with_suffix(&layout.index, ".json")?.into_values() {
+    for (hash, path) in entries_with_suffix(&layout.index, ".json")? {
         let used = path
             .symlink_metadata()?
             .modified()?
@@ -140,7 +140,7 @@ fn garbage(
         roots.push(Root {
             used,
             path,
-            kind: RootKind::Named,
+            kind: RootKind::Named(hash),
         });
     }
     roots.sort_unstable_by(|a, b| b.used.cmp(&a.used).then_with(|| a.path.cmp(&b.path)));
@@ -161,6 +161,7 @@ fn garbage(
             .map(|(h, p)| (Record::Manifest(h), p)),
     );
     let mut live = BTreeSet::new();
+    let mut retained_indexes = BTreeSet::new();
     let mut remaining = limit.unwrap_or(u64::MAX);
     for root in roots {
         if cutoff.is_some_and(|cutoff| root.used < cutoff) || remaining == 0 {
@@ -169,7 +170,7 @@ fn garbage(
         }
         let closure = match root.kind {
             RootKind::Build(hash) => build_objects(layout, hash)?,
-            RootKind::Named => named_objects(layout, &root.path)?,
+            RootKind::Named(_) => named_objects(layout, &root.path)?,
         };
         let mut budget = remaining;
         let mut fits = true;
@@ -186,6 +187,9 @@ fn garbage(
             }
         }
         if fits {
+            if let RootKind::Named(hash) = root.kind {
+                retained_indexes.insert(hash);
+            }
             live.extend(closure);
             remaining = budget;
         } else {
@@ -197,6 +201,7 @@ fn garbage(
             remove.push(path);
         }
     }
+    tier::collect_obsolete_intents(&layout.root, &retained_indexes, &mut remove)?;
     Ok(remove)
 }
 
@@ -400,6 +405,33 @@ mod tests {
             assert!(!removed.contains(&layout.object_path(member)));
         }
         assert_eq!(garbage(&layout, None, Some(0)).unwrap().len(), 7);
+    }
+
+    #[test]
+    fn intents_follow_retained_named_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = SharedStorageLayout::new(dir.path());
+        let key = ContentHash::of_bytes(b"inputs");
+        let index = key.partitioned_path_with_ext(&layout.index, ".json");
+        fs::create_dir_all(index.parent().unwrap()).unwrap();
+        fs::write(
+            &index,
+            serde_json::to_vec(&store::Index::default()).unwrap(),
+        )
+        .unwrap();
+        let outbox = dir.path().join(".outbox").join(key.to_string());
+        fs::create_dir_all(&outbox).unwrap();
+        let bytes =
+            serde_json::to_vec(&json!({"key": key, "entry": key, "candidate": key})).unwrap();
+        let path = outbox.join(format!("{}.json", ContentHash::of_bytes(&bytes)));
+        fs::write(&path, &bytes).unwrap();
+        fs::write(outbox.join("other.json"), &bytes).unwrap();
+        assert!(garbage(&layout, None, None).unwrap().is_empty());
+        assert_eq!(
+            garbage(&layout, None, Some(0)).unwrap(),
+            [index, path.clone()]
+        );
+        assert!(path.exists(), "planning a collection must be read-only");
     }
 
     #[test]

@@ -8,6 +8,7 @@ mod directory;
 #[cfg(unix)]
 mod ipc;
 mod persistence;
+pub(super) use persistence::collect_obsolete_intents;
 #[cfg(unix)]
 mod protocol;
 pub(crate) use config::{Destination, host_link_id, publication_wait};

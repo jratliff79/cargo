@@ -63,6 +63,49 @@ impl Intent {
     }
 }
 
+/// Replay requires the original index. Reclaim intents for evicted roots
+/// even for destinations that Cargo no longer contacts. The collector holds
+/// the exclusive store lock, so there are no writers or retries in progress.
+pub(in crate::shared_storage) fn collect_obsolete_intents(
+    root: &Path,
+    retained: &BTreeSet<ContentHash>,
+    remove: &mut Vec<PathBuf>,
+) -> CargoResult<()> {
+    let dir = root.join(".outbox");
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    for entry in walkdir::WalkDir::new(&dir)
+        .follow_root_links(false)
+        .min_depth(2)
+        .max_depth(2)
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type().is_file()
+            || path.extension().is_none_or(|ext| ext != "json")
+            || path
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str())
+                .is_none_or(|s| ContentHash::from_hex(s).is_err())
+        {
+            continue;
+        }
+        let bytes = match read_limited(path, 512) {
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => continue,
+            result => result?,
+        };
+        if let Ok(intent) = serde_json::from_slice::<Intent>(&bytes)
+            && path.file_stem() == Some(ContentHash::of_bytes(&bytes).to_hex().as_str().as_ref())
+            && !retained.contains(&intent.key.as_hash())
+        {
+            remove.push(entry.into_path());
+        }
+    }
+    Ok(())
+}
+
 struct Outbox {
     dir: PathBuf,
     repository: ContentHash,
