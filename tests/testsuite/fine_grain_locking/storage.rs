@@ -17,6 +17,7 @@ enum DamagedReference {
     Missing,
     /// The reference is valid, but its object was garbage collected.
     Collected,
+    Malformed,
 }
 
 fn bar_rmeta(p: &Project) -> Vec<u8> {
@@ -158,8 +159,53 @@ fn fresh_storage_hit_does_not_repair_under_shared() {
     // A valid reference is registered.
     assert_eq!(check(Locking::PerUnit), [[hash.clone()]]);
 
-    for damage in [DamagedReference::Missing, DamagedReference::Collected] {
+    fs::write(bar.output_hash(), hash.to_uppercase()).unwrap();
+    let uppercase = bar.snapshot();
+    assert_eq!(check(Locking::PerUnit), [[hash.clone()]]);
+    assert_eq!(bar.snapshot(), uppercase);
+
+    let aggregate = storage_object(&hash);
+    let bytes = fs::read(&aggregate).unwrap();
+    let unit: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let member = unit["objects"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .as_str()
+        .unwrap();
+    let member_path = storage_object(member);
+    // Remove the link before damaging a possibly hard-linked member.
+    fs::remove_file(&member_path).unwrap();
+    assert_eq!(check(Locking::PerUnit), [Vec::<String>::new()]);
+    fs::write(&member_path, "corrupt").unwrap();
+    for locking in [Locking::PerUnit, Locking::Directory] {
+        assert_eq!(check(locking), [Vec::<String>::new()]);
+        assert_eq!(fs::read(&member_path).unwrap(), b"corrupt");
+    }
+    fs::remove_file(&member_path).unwrap();
+    assert_eq!(check(Locking::Directory), [[hash.clone()]]);
+
+    fs::remove_file(&aggregate).unwrap();
+    fs::create_dir(&aggregate).unwrap();
+    let snapshot = bar.snapshot();
+    for locking in [Locking::PerUnit, Locking::Directory] {
+        assert_eq!(check(locking), [Vec::<String>::new()]);
+        assert!(aggregate.is_dir());
+        assert_eq!(bar.snapshot(), snapshot);
+    }
+    fs::remove_dir(&aggregate).unwrap();
+    assert_eq!(check(Locking::Directory), [[hash.clone()]]);
+    assert_eq!(fs::read(&aggregate).unwrap(), bytes);
+
+    for damage in [
+        DamagedReference::Missing,
+        DamagedReference::Collected,
+        DamagedReference::Malformed,
+    ] {
         match damage {
+            DamagedReference::Malformed => fs::write(bar.output_hash(), [0xff; 65]).unwrap(),
             DamagedReference::Missing => fs::remove_file(bar.output_hash()).unwrap(),
             DamagedReference::Collected => fs::remove_file(storage_object(&hash)).unwrap(),
         }

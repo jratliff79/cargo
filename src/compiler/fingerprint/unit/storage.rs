@@ -1,18 +1,18 @@
 //! Local references to unit output directories in shared storage.
 
-use std::io;
+use std::io::{self, Read as _, Write as _};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use cargo_util::paths;
+use blake3::Hash;
 use tracing::debug;
 
 #[cfg(test)]
 use super::test_support::{TestUnit, TestUnitOutputs};
 use crate::compiler::inspection::UnitRead;
 use crate::compiler::layout::BuildDirAccess;
-use crate::compiler::shared_storage::SharedStorage;
+use crate::compiler::shared_storage::{Lookup, SharedStorage};
 use crate::compiler::{BuildRunner, Unit, remove_stale_file};
 use crate::util::errors::CargoResult;
 
@@ -35,10 +35,26 @@ impl UnitOutputReference {
         Self { path }
     }
 
-    fn read(&self) -> CargoResult<Option<String>> {
-        match std::fs::read_to_string(&self.path) {
-            Ok(hash) => Ok(Some(hash)),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+    fn read(&self) -> CargoResult<Lookup<Hash>> {
+        let read = || -> io::Result<Lookup<Hash>> {
+            let metadata = self.path.symlink_metadata()?;
+            if metadata.is_dir() {
+                return Err(io::ErrorKind::IsADirectory.into());
+            }
+            if !metadata.is_file() {
+                return Ok(Lookup::Invalid);
+            }
+            let file = std::fs::File::open(&self.path)?;
+            let mut bytes = Vec::with_capacity(65);
+            file.take(65).read_to_end(&mut bytes)?;
+            Ok(match Hash::from_hex(bytes) {
+                Ok(hash) => Lookup::Verified(hash),
+                Err(_) => Lookup::Invalid,
+            })
+        };
+        match read() {
+            Ok(result) => Ok(result),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Lookup::Missing),
             Err(err) => {
                 Err(err).with_context(|| format!("failed to read `{}`", self.path.display()))
             }
@@ -50,7 +66,14 @@ impl UnitOutputReference {
     }
 
     fn write(&self, hash: &str) -> CargoResult<()> {
-        paths::write(&self.path, hash.as_bytes())
+        // Replace the reference itself, even if it was a link.
+        let write = || -> io::Result<()> {
+            let mut file = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
+            file.write_all(hash.as_bytes())?;
+            file.persist(&self.path)?;
+            Ok(())
+        };
+        write().with_context(|| format!("failed to write `{}`", self.path.display()))
     }
 }
 
@@ -217,11 +240,11 @@ pub(in crate::compiler) fn prepare_fresh_storage(
     );
 
     // Garbage collection may have removed the object since the last build.
-    if let Some(hash) = reference.read()?
-        && storage.unit_output_exists(&hash)
+    if let Lookup::Verified(hash) = reference.read()?
+        && let Lookup::Verified(_) = storage.verify_unit_output(hash)?
     {
         return Ok(FreshStorage {
-            hash: Some(hash),
+            hash: Some(hash.to_string()),
             repair: None,
         });
     }
@@ -280,6 +303,25 @@ mod tests {
     }
 
     #[test]
+    fn bounded_output_reference() {
+        let root = tempfile::tempdir().unwrap();
+        let reference = UnitOutputReference::new(root.path().join("output-hash"));
+        assert!(matches!(reference.read().unwrap(), Lookup::Missing));
+        for bytes in [
+            vec![b'0'; 63],
+            vec![b'0'; 65],
+            vec![b'/'; 64],
+            vec![0xff; 64],
+        ] {
+            fs::write(&reference.path, bytes).unwrap();
+            assert!(matches!(reference.read().unwrap(), Lookup::Invalid));
+        }
+        let digest = blake3::hash(b"data");
+        fs::write(&reference.path, digest.to_string().to_uppercase()).unwrap();
+        assert!(matches!(reference.read().unwrap(), Lookup::Verified(hash) if hash == digest));
+    }
+
+    #[test]
     fn fresh_miss_repairs_only_when_allowed() {
         let dir = tempfile::tempdir().unwrap();
         let unit = TestUnit::new(dir.path());
@@ -321,12 +363,14 @@ mod tests {
         );
         fs::remove_dir(&unit.output_hash_path).unwrap();
 
-        assert!(reference.read().unwrap().is_none());
+        assert!(matches!(reference.read().unwrap(), Lookup::Missing));
         let publisher = for_fresh_miss(FreshStoragePolicy::AllowRepair).unwrap();
         let UnitStoragePublicationOutcome::Published { hash } = publisher.publish().unwrap() else {
             panic!("publication failed");
         };
-        assert_eq!(reference.read().unwrap().as_ref(), Some(&hash));
+        assert!(
+            matches!(reference.read().unwrap(), Lookup::Verified(digest) if digest.to_string() == hash)
+        );
         assert!(storage.unit_output_exists(&hash));
     }
 

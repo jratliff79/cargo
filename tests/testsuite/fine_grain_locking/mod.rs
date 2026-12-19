@@ -545,6 +545,7 @@ fn build_manifests() -> Vec<Vec<String>> {
                 entry.unwrap().file_name().to_str().unwrap()
             );
             let manifest = fs::read(storage_object(&hash)).unwrap();
+            assert_eq!(blake3::hash(&manifest).to_hex().as_str(), hash);
             let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
             let unit_outputs = manifest["unit_outputs"]
                 .as_array()

@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::bail;
+use anyhow::{Context as _, bail, ensure};
 use blake3::Hash;
-use cargo_util::paths::{self, create_dir_all};
+use cargo_util::paths::create_dir_all;
 use serde::{Deserialize, Serialize};
 use tracing::{instrument, trace};
 
@@ -14,6 +14,22 @@ use crate::CargoResult;
 use crate::compiler::layout::SharedStorageLayout;
 
 pub const VERSION: &str = "v1";
+
+// Bound metadata independently of the size of the artifacts themselves.
+const MAX_METADATA: u64 = 64 << 20;
+
+/// Failed I/O is reported separately so it never authorizes repair.
+#[derive(Debug)]
+pub(crate) enum Lookup<T> {
+    Missing,
+    Invalid,
+    Verified(T),
+}
+
+enum Installation {
+    Created,
+    Existing,
+}
 
 pub struct SharedStorage {
     layout: SharedStorageLayout,
@@ -35,6 +51,7 @@ impl SharedStorage {
     pub fn new(root: PathBuf, build_dir: &Path) -> CargoResult<Self> {
         create_dir_all(&root)?;
 
+        ensure!(root.symlink_metadata()?.is_dir(), "invalid storage root");
         if !is_same_filesystem(&root, build_dir).unwrap_or(false) {
             bail!("object storage and build-dir are on different file systems")
         }
@@ -65,20 +82,32 @@ impl SharedStorage {
                     .to_string();
                 trace!(path = ?entry.path(), hash, "inserted file into object storage");
                 let path = entry.path().strip_prefix(out_dir)?.to_path_buf();
+                ensure!(
+                    valid_relative_path(&path),
+                    "invalid output path `{}`",
+                    path.display()
+                );
                 objects.insert(path, hash);
             }
         }
 
         let buf = serde_json::to_vec(&UnitOutputEntry { objects })?;
-        let unit_output_hash = blake3::hash(&buf).to_hex().to_string();
-        let path = self.layout.object(&unit_output_hash);
+        let digest = self.store_bytes(&buf)?;
+        Ok(digest.to_string())
+    }
 
-        if !path.exists() {
-            create_dir_all(&path.parent().unwrap())?;
-            paths::write_atomic(path, buf)?;
-        }
-
-        Ok(unit_output_hash)
+    /// Publish immutable metadata without replacing a concurrent winner.
+    fn store_bytes(&self, bytes: &[u8]) -> CargoResult<Hash> {
+        ensure!(
+            bytes.len() as u64 <= MAX_METADATA,
+            "oversized storage metadata"
+        );
+        let digest = blake3::hash(bytes);
+        self.install(digest, |staged| {
+            File::create_new(staged)?.write_all(bytes)?;
+            Ok(())
+        })?;
+        Ok(digest)
     }
 
     pub fn save_build_outputs(&self, hashes: &BTreeSet<String>) -> CargoResult<()> {
@@ -88,33 +117,108 @@ impl SharedStorage {
 
         let output = serde_json::to_vec(&manifest)?;
 
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&output);
-        let hash = hasher.finalize().to_hex().to_string();
-
-        let path = self.layout.object(&hash);
-
-        if !path.exists() {
-            create_dir_all(path.parent().unwrap())?;
-            paths::write_atomic(path, output)?;
-        }
-
+        let hash = self.store_bytes(&output)?.to_hex();
         let usage = self.layout.build_index_entry(&hash);
-        create_dir_all(usage.parent().unwrap())?;
+        let parent = usage.parent().unwrap();
+        for directory in [&self.layout.build_index, parent] {
+            create_dir_all(directory)?;
+            ensure!(
+                directory.symlink_metadata()?.is_dir(),
+                "invalid build index directory `{}`",
+                directory.display()
+            );
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_millis()
             .to_string();
 
-        paths::write_atomic(usage, now.as_bytes())?;
+        // Replace the timestamp entry itself without following symlinks.
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(now.as_bytes())?;
+        file.persist(usage)?;
 
         Ok(())
     }
 
     pub fn unit_output_exists(&self, hash: &str) -> bool {
-        debug_assert_eq!(hash.len(), 64);
-        return self.layout.object(hash).exists();
+        Hash::from_hex(hash)
+            .is_ok_and(|digest| matches!(self.verify_unit_output(digest), Ok(Lookup::Verified(_))))
+    }
+
+    pub(crate) fn verify_unit_output(&self, digest: Hash) -> CargoResult<Lookup<UnitOutputEntry>> {
+        let mut bytes = Vec::new();
+        match self.read_object(digest, |file| {
+            file.take(MAX_METADATA + 1).read_to_end(&mut bytes)
+        })? {
+            Lookup::Missing => return Ok(Lookup::Missing),
+            Lookup::Invalid => return Ok(Lookup::Invalid),
+            Lookup::Verified(_) => {}
+        }
+        if bytes.len() as u64 > MAX_METADATA || blake3::hash(&bytes) != digest {
+            return Ok(Lookup::Invalid);
+        }
+        let Some(entry) = UnitOutputEntry::decode(&bytes) else {
+            return Ok(Lookup::Invalid);
+        };
+        for member in entry.objects.values() {
+            let Ok(hash) = Hash::from_hex(member) else {
+                return Ok(Lookup::Invalid);
+            };
+            match self.verify_object(hash)? {
+                Lookup::Missing => return Ok(Lookup::Missing),
+                Lookup::Invalid => return Ok(Lookup::Invalid),
+                Lookup::Verified(()) => {}
+            }
+        }
+        Ok(Lookup::Verified(entry))
+    }
+
+    fn verify_object(&self, digest: Hash) -> CargoResult<Lookup<()>> {
+        Ok(match self.read_object(digest, hash_file)? {
+            Lookup::Verified(actual) if actual == digest => Lookup::Verified(()),
+            Lookup::Verified(_) | Lookup::Invalid => Lookup::Invalid,
+            Lookup::Missing => Lookup::Missing,
+        })
+    }
+
+    fn read_object<T>(
+        &self,
+        digest: Hash,
+        read: impl FnOnce(File) -> io::Result<T>,
+    ) -> CargoResult<Lookup<T>> {
+        let path = self.layout.object(&digest.to_hex());
+        let open = || -> io::Result<Lookup<File>> {
+            for dir in [&self.layout.objects, path.parent().unwrap()] {
+                if !dir.symlink_metadata()?.is_dir() {
+                    return Ok(Lookup::Invalid);
+                }
+            }
+            if !path.symlink_metadata()?.is_file() {
+                return Ok(Lookup::Invalid);
+            }
+            let mut options = File::options();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let file = options.open(&path)?;
+            if !file.metadata()?.is_file() {
+                return Ok(Lookup::Invalid);
+            }
+            Ok(Lookup::Verified(file))
+        };
+        match open() {
+            Ok(Lookup::Verified(file)) => read(file).map(Lookup::Verified),
+            Ok(Lookup::Invalid) => Ok(Lookup::Invalid),
+            Ok(Lookup::Missing) => Ok(Lookup::Missing),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(Lookup::Missing),
+            Err(err) => Err(err),
+        }
+        .with_context(|| format!("failed to verify `{}`", path.display()))
     }
 
     /// Inserts or deduplicates a file already in object storage.
@@ -123,46 +227,57 @@ impl SharedStorage {
     /// hardlinking.
     fn insert_or_dedup_file(&self, path: &Path) -> CargoResult<Hash> {
         let hash = hash(path)?;
-        let storage_path = self.layout.object(&hash.to_hex());
-
-        if !self.insert(path, &storage_path)? {
-            self.dedup(path, &storage_path)?;
+        let installation = self.install(hash, |staged| {
+            if self.force_hardlink || reflink_copy::reflink(path, staged).is_err() {
+                fs::hard_link(path, staged)?;
+            }
+            #[cfg(target_os = "linux")]
+            ensure_no_writers(staged)?;
+            Ok(())
+        })?;
+        if let Installation::Existing = installation {
+            self.dedup(path, hash)?;
         }
-
         Ok(hash)
     }
 
-    fn insert(&self, path: &Path, storage_path: &Path) -> CargoResult<bool> {
-        if storage_path.try_exists()? {
-            return Ok(false);
+    /// A hard link publishes a complete file atomically and never clobbers
+    /// an existing path. Only the owner of the staging directory cleans it up.
+    fn install(
+        &self,
+        digest: Hash,
+        stage: impl FnOnce(&Path) -> CargoResult<()>,
+    ) -> CargoResult<Installation> {
+        let destination = self.layout.object(&digest.to_hex());
+        match self.verify_object(digest)? {
+            Lookup::Verified(()) => return Ok(Installation::Existing),
+            Lookup::Invalid => bail!("invalid stored object at `{}`", destination.display()),
+            Lookup::Missing => {}
         }
-
-        create_dir_all(&storage_path.parent().unwrap())?;
+        create_dir_all(destination.parent().unwrap())?;
         create_dir_all(&self.layout.staging)?;
-
-        // This logic is a bit subtle.
-        // Reflinking is not atomic so we create a temp dir to create that file falling back to
-        // hardlinking. Then regardless of whether we reflinked or hardlinked, we hard link that
-        // file into the object storage so the insert is always atomic.
-        //
-        // Importantly, we do not use `std::fs::rename` to move the file in to the object storage as
-        // that would overwrite the existing file if there was another process inserted before us.
-        let staging_dir = tempfile::tempdir_in(&self.layout.staging)?;
-        let staged = staging_dir.path().join("artifact");
-        if self.force_hardlink || reflink_copy::reflink(path, &staged).is_err() {
-            std::fs::hard_link(path, &staged)?;
-        }
-        #[cfg(target_os = "linux")]
-        ensure_no_writers(&staged)?;
-
-        match std::fs::hard_link(&staged, storage_path) {
-            Ok(()) => Ok(true),
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(false),
-            Err(err) => Err(err.into()),
-        }
+        ensure!(
+            self.layout.staging.symlink_metadata()?.is_dir(),
+            "invalid storage staging directory"
+        );
+        let dir = tempfile::tempdir_in(&self.layout.staging)?;
+        let staged = dir.path().join("artifact");
+        stage(&staged)?;
+        let result = match fs::hard_link(&staged, &destination) {
+            Ok(()) => Installation::Created,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => Installation::Existing,
+            Err(err) => return Err(err.into()),
+        };
+        ensure!(
+            matches!(self.verify_object(digest)?, Lookup::Verified(())),
+            "invalid stored object at `{}`",
+            destination.display()
+        );
+        Ok(result)
     }
 
-    fn dedup(&self, path: &Path, storage_path: &Path) -> CargoResult<()> {
+    fn dedup(&self, path: &Path, digest: Hash) -> CargoResult<()> {
+        let storage_path = &self.layout.object(&digest.to_hex());
         let metadata = path.metadata()?;
         let staging_dir = tempfile::Builder::new()
             .prefix(".object")
@@ -182,6 +297,11 @@ impl SharedStorage {
         #[cfg(target_os = "linux")]
         ensure_no_writers(&staged)?;
 
+        // Check the actual replacement in case the object changed since lookup.
+        ensure!(
+            staged.symlink_metadata()?.is_file() && hash(&staged)? == digest,
+            "stored object changed during deduplication"
+        );
         // A pipelined rustc invocation may already be reading this .rmeta file.
         // Rename the staged file into place so existing readers keep reading the
         // original file. On Windows, an open handle can prevent replacement.
@@ -214,8 +334,11 @@ impl SharedStorage {
 
 #[instrument]
 fn hash(path: &Path) -> CargoResult<Hash> {
+    Ok(hash_file(File::open(path)?)?)
+}
+
+fn hash_file(file: File) -> io::Result<Hash> {
     let mut hasher = blake3::Hasher::new();
-    let file = File::open(path)?;
     hasher.update_reader(file)?;
     Ok(hasher.finalize())
 }
@@ -290,7 +413,173 @@ pub struct UnitOutputEntry {
     pub objects: BTreeMap<PathBuf, String>,
 }
 
+impl UnitOutputEntry {
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        let entry: Self = serde_json::from_slice(bytes).ok()?;
+        // Cargo writes a sorted map. Round-tripping rejects duplicate keys,
+        // including names that Path compares equal after normalization.
+        if serde_json::to_vec(&entry).ok()? != bytes {
+            return None;
+        }
+        for (path, hash) in &entry.objects {
+            if hash.len() != 64
+                || !hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            {
+                return None;
+            }
+            if !valid_relative_path(path)
+                || path
+                    .ancestors()
+                    .skip(1)
+                    .any(|dir| entry.objects.contains_key(dir))
+            {
+                return None;
+            }
+        }
+        Some(entry)
+    }
+}
+
+fn valid_relative_path(path: &Path) -> bool {
+    let Some(name) = path.to_str() else {
+        return false;
+    };
+    name.split(std::path::MAIN_SEPARATOR).all(|part| {
+        !matches!(part, "" | "." | "..")
+            && !part.contains(['\0', ':'])
+            && !part.contains(['/', '\\'])
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildManifest {
     pub unit_outputs: BTreeSet<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn build_index_never_writes_through_links() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = SharedStorage::for_test(root.path());
+        let hashes = BTreeSet::new();
+        storage.save_build_outputs(&hashes).unwrap();
+        let manifest = BuildManifest {
+            unit_outputs: hashes.clone(),
+        };
+        let hash = blake3::hash(&serde_json::to_vec(&manifest).unwrap());
+        let timestamp = storage.layout.build_index_entry(&hash.to_hex());
+        let foreign = root.path().join("foreign");
+        fs::write(&foreign, b"keep").unwrap();
+        fs::remove_file(&timestamp).unwrap();
+        std::os::unix::fs::symlink(&foreign, &timestamp).unwrap();
+        storage.save_build_outputs(&hashes).unwrap();
+        assert_eq!(fs::read(&foreign).unwrap(), b"keep");
+        assert!(timestamp.symlink_metadata().unwrap().is_file());
+
+        let partition = timestamp.parent().unwrap();
+        fs::remove_dir_all(partition).unwrap();
+        std::os::unix::fs::symlink(root.path(), partition).unwrap();
+        assert!(storage.save_build_outputs(&hashes).is_err());
+        assert!(!root.path().join(timestamp.file_name().unwrap()).exists());
+    }
+
+    #[test]
+    fn aggregate_install_rejects_obstructed_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = SharedStorage::for_test(root.path());
+        let out = root.path().join("out");
+        fs::create_dir(&out).unwrap();
+        SharedStorage::write_test_output(out.join("a"), "data");
+        let digest = storage.insert_or_dedup_out_dir(&out).unwrap();
+        let destination = storage.layout.object(&digest);
+        let bytes = fs::read(&destination).unwrap();
+        fs::remove_file(&destination).unwrap();
+
+        // Stage after the initial miss and hold installation until the
+        // competing writer has created its destination.
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                fs::create_dir(&destination).unwrap();
+                fs::write(destination.join("foreign"), "keep").unwrap();
+                barrier.wait();
+            });
+            let result = storage.install(blake3::hash(&bytes), |staged| {
+                fs::write(staged, &bytes)?;
+                barrier.wait();
+                barrier.wait();
+                Ok(())
+            });
+            assert!(result.is_err());
+        });
+        assert!(storage.insert_or_dedup_out_dir(&out).is_err());
+        assert!(!storage.unit_output_exists(&digest));
+        assert_eq!(fs::read(destination.join("foreign")).unwrap(), b"keep");
+        fs::remove_dir_all(&destination).unwrap();
+        assert_eq!(storage.insert_or_dedup_out_dir(&out).unwrap(), digest);
+        assert!(storage.unit_output_exists(&digest));
+    }
+
+    #[test]
+    fn lookup_preserves_io_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = SharedStorage::for_test(root.path());
+        let digest = storage.store_bytes(b"data").unwrap();
+        let error = storage
+            .read_object::<()>(digest, |_| Err(ErrorKind::PermissionDenied.into()))
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert!(error.to_string().contains("failed to verify"));
+    }
+
+    #[test]
+    fn aggregate_content_and_members_are_verified() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = SharedStorage::for_test(root.path());
+        let member = storage.store_bytes(b"data").unwrap().to_string();
+        let aggregate = |name: &str| {
+            let bytes =
+                serde_json::to_vec(&serde_json::json!({"objects":{(name):member}})).unwrap();
+            storage.store_bytes(&bytes).unwrap().to_string()
+        };
+        let valid = aggregate("a/b");
+        for name in [
+            "", ".", "../x", "a/./b", "a//b", "/root", "C:/x", "a\\b", "a/",
+        ] {
+            assert!(!storage.unit_output_exists(&aggregate(name)), "{name}");
+        }
+        for invalid in ["{", r#"{"objects":{"x":"../bad"}}"#] {
+            let digest = storage.store_bytes(invalid.as_bytes()).unwrap();
+            assert!(!storage.unit_output_exists(&digest.to_string()));
+        }
+        let wrong = aggregate("other");
+        let path = storage.layout.object(&wrong);
+        let valid_path = storage.layout.object(&valid);
+        fs::copy(&valid_path, &path).unwrap();
+        assert!(!storage.unit_output_exists(&wrong));
+        assert!(storage.unit_output_exists(&valid));
+        #[cfg(unix)]
+        {
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&valid_path, &path).unwrap();
+            assert!(!storage.unit_output_exists(&wrong));
+            let member_path = storage.layout.object(&member);
+            let target = root.path().join("foreign");
+            fs::rename(&member_path, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &member_path).unwrap();
+            assert!(!storage.unit_output_exists(&valid));
+            assert!(storage.store_bytes(b"data").is_err());
+            assert_eq!(fs::read(target).unwrap(), b"data");
+        }
+    }
 }
