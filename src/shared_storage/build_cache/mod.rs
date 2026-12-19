@@ -84,6 +84,9 @@ impl UnitCache {
     }
 
     pub(crate) fn reset_attempt(&self) {
+        if let Some(tier) = &self.persistence {
+            tier.cancel_prefetch();
+        }
         self.completed.lock().unwrap().clear();
     }
 

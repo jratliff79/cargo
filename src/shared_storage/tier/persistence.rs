@@ -30,6 +30,9 @@ const PREFETCH: Duration = Duration::from_millis(250);
 const FLUSH: Duration = Duration::from_millis(500);
 const MAX_PENDING: usize = 256;
 const MAX_KEYS: usize = 128;
+/// Hand the first few results back before starting the scheduler. Later
+/// results are useful only if they arrive before their command starts.
+const INITIAL_LOOKUPS: usize = 4;
 const MAX_UPLOADED: usize = 4096;
 const CHANNEL: usize = 32;
 
@@ -189,6 +192,19 @@ struct Ready {
     index: Index,
 }
 
+impl Ready {
+    fn import(self, store: &Store) {
+        if store
+            .edit_index(self.key, |local| {
+                self.index.merge_newer_with_limit(local, MAX_CANDIDATES)
+            })
+            .is_err()
+        {
+            tracing::debug!("could not import shared storage index");
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Totals {
     prefetched: usize,
@@ -315,6 +331,7 @@ pub(crate) struct Persistence {
     done: Mutex<Receiver<Totals>>,
     outbox: Arc<OnceLock<Outbox>>,
     stop: Arc<OnceLock<Instant>>,
+    cancelled: Arc<OnceLock<()>>,
 }
 
 impl Persistence {
@@ -350,10 +367,12 @@ impl Persistence {
         let (finish, done) = mpsc::sync_channel(1);
         let outbox = Arc::new(OnceLock::new());
         let stop = Arc::new(OnceLock::new());
+        let cancelled = Arc::default();
         let worker = Worker {
             store,
             outbox: outbox.clone(),
             stop: stop.clone(),
+            cancelled: Arc::clone(&cancelled),
             totals: Totals::default(),
             uploaded: BTreeSet::new(),
         };
@@ -368,7 +387,12 @@ impl Persistence {
             done: Mutex::new(done),
             outbox,
             stop,
+            cancelled,
         })
+    }
+
+    pub(crate) fn cancel_prefetch(&self) {
+        let _ = self.cancelled.set(());
     }
 
     pub(crate) fn prefetch(&self, store: &Store, keys: impl Iterator<Item = LookupKey>) {
@@ -401,16 +425,7 @@ impl Persistence {
             if Instant::now() >= deadline {
                 break;
             }
-            // Only this thread can link a result into an index. Dropping
-            // the receiver leaves late immutable transfers unreferenced.
-            if store
-                .edit_index(ready.key, |local| {
-                    ready.index.merge_newer_with_limit(local, MAX_CANDIDATES)
-                })
-                .is_err()
-            {
-                tracing::debug!("could not import shared storage index");
-            }
+            ready.import(store);
         }
     }
 
@@ -436,6 +451,7 @@ impl Persistence {
 impl Drop for Persistence {
     fn drop(&mut self) {
         let started = Instant::now();
+        self.cancel_prefetch();
         let _ = self.stop.set(started + FLUSH);
         self.queue.take();
         let totals = self.done.get_mut().unwrap().recv_timeout(FLUSH);
@@ -451,6 +467,7 @@ struct Worker {
     store: Arc<Store>,
     outbox: Arc<OnceLock<Outbox>>,
     stop: Arc<OnceLock<Instant>>,
+    cancelled: Arc<OnceLock<()>>,
     totals: Totals,
     uploaded: BTreeSet<Blob>,
 }
@@ -489,8 +506,14 @@ impl Worker {
                     deadline,
                     reply,
                 } => {
-                    for key in keys {
-                        if Instant::now() >= deadline || self.expired() {
+                    let mut reply = Some(reply);
+                    for (position, key) in keys.into_iter().enumerate() {
+                        if position == INITIAL_LOOKUPS {
+                            // Closing the channel releases the planner. No
+                            // unit writer or jobserver slot waits on the tail.
+                            reply.take();
+                        }
+                        if Instant::now() >= deadline || self.cancelled.get().is_some() {
                             break;
                         }
                         let mut transfer = Transfer {
@@ -502,18 +525,25 @@ impl Worker {
                             operations: 0,
                         };
                         match fetch(&mut transfer, &self.store, key, &interested) {
-                            Ok(_) if Instant::now() >= deadline => {
+                            Ok(_)
+                                if Instant::now() >= deadline || self.cancelled.get().is_some() =>
+                            {
                                 self.totals.cancelled += 1;
                                 break;
                             }
                             Ok(index) if index.candidates.is_empty() => self.totals.misses += 1,
                             Ok(index) => {
-                                if reply.send(Ready { key, index }).is_err() {
-                                    self.totals.cancelled += 1;
-                                    break;
+                                let ready = Ready { key, index };
+                                if let Some(reply) = &reply {
+                                    if reply.send(ready).is_err() {
+                                        self.totals.cancelled += 1;
+                                        break;
+                                    }
+                                } else {
+                                    // Merge only into the shared store. The compiler
+                                    // validates the candidate before installation.
+                                    ready.import(&self.store);
                                 }
-                                // Handoff only. The compiler independently
-                                // checks whether it can use the candidate.
                                 self.totals.prefetched += 1;
                             }
                             Err(error) => {
@@ -580,6 +610,7 @@ mod tests {
             store: store.clone(),
             outbox: Arc::default(),
             stop: Arc::default(),
+            cancelled: Arc::default(),
             totals: Totals::default(),
             uploaded: BTreeSet::new(),
         };
@@ -601,6 +632,37 @@ mod tests {
         assert_eq!(totals.cancelled, 1);
         assert!(store.object_present(ContentHash::of_bytes(b"payload")));
         assert!(store.current_index(key)?.candidates.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn later_lookups_do_not_block_the_caller() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let source = Store::open(&tmp.path().join("source"))?;
+        let store = Arc::new(Store::open(&tmp.path().join("consumer"))?);
+        let path = tmp.path().join("remote");
+        let mut remote = Directory::new(&path);
+        let keys: Vec<_> = (0..=INITIAL_LOOKUPS)
+            .map(|n| LookupKey::from_hash(ContentHash::of_bytes(&n.to_le_bytes())))
+            .collect();
+        let last = keys[INITIAL_LOOKUPS];
+        let item = candidate(&source, b"payload");
+        publish(&mut remote, &source.layout, last, item)?;
+        let worker = Persistence::spawn(store.clone(), path, Box::new(remote))?;
+        let (resume, hold) = mpsc::channel();
+        let (started, waiting) = mpsc::channel();
+        worker.prefetch_matching(&store, keys.into_iter(), move |_| {
+            started.send(()).unwrap();
+            hold.recv_timeout(Duration::from_secs(5)).unwrap();
+            true
+        });
+        waiting.recv_timeout(Duration::from_secs(5))?;
+        // The final transfer is still in progress. Recovery cancels
+        // publication even if that transfer subsequently succeeds.
+        worker.cancel_prefetch();
+        resume.send(())?;
+        drop(worker);
+        assert!(store.current_index(last)?.candidates.is_empty());
         Ok(())
     }
 
