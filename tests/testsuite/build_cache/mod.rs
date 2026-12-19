@@ -34,6 +34,38 @@ fn app(dir: &str) -> Project {
 }
 
 #[cargo_test]
+fn package_exclusion_is_reversible_and_preserves_freshness() {
+    Package::new("regdep", "0.1.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 42 }")
+        .publish();
+    let build = |p: &Project| {
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .env("CARGO_LOG", "cargo::shared_storage::build_cache=trace");
+        cmd
+    };
+    let excluded = |p: &Project| {
+        let mut cmd = build(p);
+        cmd.arg("--config")
+            .arg(r#"storage.build-cache-exclude=["regdep"]"#);
+        cmd
+    };
+    build(&app("seed")).run();
+    let local = app("local");
+    excluded(&local)
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .with_stderr_contains("[..]reason=ExcludedPackage[..]")
+        .with_stderr_contains("[..]compiler_hits=0 compiler_misses=0[..]")
+        .run();
+    excluded(&local)
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name [..]")
+        .run();
+    build(&app("restored"))
+        .with_stderr_contains("[..]compiler_hits=1 compiler_misses=0[..]")
+        .run();
+}
+
+#[cargo_test]
 fn compare_registry_inputs() {
     Package::new("regdep", "0.1.0")
         .file(

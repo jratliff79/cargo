@@ -60,6 +60,7 @@ impl Admission<'_> {
 }
 
 pub(crate) struct UnitCache {
+    excluded: BTreeSet<String>,
     compilations: Outcomes,
     scripts: Outcomes,
     persistence: Option<Persistence>,
@@ -87,6 +88,11 @@ impl Drop for UnitCache {
 impl UnitCache {
     pub(crate) fn new(store: Arc<Store>, gctx: &GlobalContext) -> CargoResult<Self> {
         Ok(Self {
+            excluded: gctx
+                .get::<Option<Vec<String>>>(["storage", "build-cache-exclude"])?
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
             compilations: Outcomes::default(),
             scripts: Outcomes::default(),
             lookups: OnceLock::new(),
@@ -107,6 +113,10 @@ impl UnitCache {
             tier.finish(wait)?;
         }
         Ok(())
+    }
+
+    fn excludes(&self, unit: &Unit) -> bool {
+        self.excluded.contains(unit.pkg.name().as_str())
     }
 
     pub(crate) fn completed(&self, index: UnitIndex) {
@@ -215,6 +225,7 @@ impl UnitCache {
 /// source paths or inherited environment when explaining a bypass.
 #[derive(Debug)]
 enum Bypass {
+    ExcludedPackage,
     TargetKind,
     Primary,
     Dependencies,
@@ -237,6 +248,13 @@ struct Lookup {
 
 /// A coarse lookup needs no source reads or dependency observations.
 fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
+    if runner
+        .unit_cache
+        .as_ref()
+        .is_some_and(|cache| cache.excludes(unit))
+    {
+        return Err(Bypass::ExcludedPackage);
+    }
     let bcx = runner.bcx;
     let compiler = bcx.rustc();
     let id = unit.pkg.package_id();

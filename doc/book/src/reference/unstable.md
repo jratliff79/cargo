@@ -2267,6 +2267,15 @@ and misses when an eligible request falls back to execution. Locally fresh
 units and unsupported commands count as neither. A hit saves one command,
 even if a later step in the build fails.
 
+For packages that cost less to compile than to verify and transfer, set
+`storage.build-cache-exclude` to a list of exact package names. For example,
+`cargo build -Zbuild-cache --config 'storage.build-cache-exclude=["tiny"]'`
+skips compilation caching and script replay for every version of `tiny`.
+This also takes precedence over explicit script trust. Cargo still checks
+local freshness and can reuse other packages. Removing the setting makes
+existing entries eligible again. Compare clean builds with the same inputs
+and a primed cache before choosing exclusions.
+
 ### Trusting a deterministic build script
 
 `-Zbuild-cache-script=NAME` with `-Zbuild-cache` authorizes Cargo to reuse

@@ -35,6 +35,9 @@ pub(crate) struct Recipe {
 impl Recipe {
     pub(crate) fn prepare(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
         let cache = runner.unit_cache.clone()?;
+        if cache.excludes(unit) {
+            return None;
+        }
         let bcx = runner.bcx;
         let name = bcx.gctx.cli_unstable().build_cache_script.as_deref()?;
         if !unit.mode.is_run_custom_build() || name != unit.pkg.name().as_str() {
