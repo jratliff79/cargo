@@ -8,7 +8,8 @@
 //! | Transitive dependencies | Finished leaf outputs | Changed bytes or metadata only so far |
 //! | Build script | Same stdout and generated files | Changed directives, files or missing evidence |
 //! | Build script executable | Standalone host compilation | Changed source or toolchain |
-//! | Other targets | Never | Binaries, docs, macros and script runs |
+//! | Procedural macro | Standalone host compilation | Expansion in consumers |
+//! | Other targets | Never | Binaries, docs and script runs |
 
 use cargo_test_support::{Execs, Project, git, project};
 
@@ -438,6 +439,45 @@ fn build_script_compilation_is_separate_from_execution() {
         cmd.with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]")
             .run();
 
+        let expected = input + offset;
+        p.process(p.bin("app"))
+            .with_stdout_data(&format!("{expected} [ROOT]/{root}\n"))
+            .run();
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn proc_macro_compilation_preserves_expansion() {
+    for (root, offset, input) in [("producer", 0, 42), ("consumer", 0, 17), ("changed", 1, 17)] {
+        let p = fixture(
+            root,
+            &format!(
+                r#"
+            #[proc_macro]
+            pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{
+                let n = std::env::var("INPUT").unwrap().parse::<u32>().unwrap();
+                (n + {offset}).to_string().parse().unwrap()
+            }}
+        "#
+            ),
+        );
+        p.change_file(
+            "leaf/Cargo.toml",
+            &(p.read_file("leaf/Cargo.toml") + "\n[lib]\nproc-macro = true\n"),
+        );
+        p.change_file("mid/src/lib.rs", "pub fn value()->u32 { leaf::value!() }");
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .arg("--config")
+            .arg("profile.dev.debug=false")
+            .env("INPUT", input.to_string());
+        if root == "consumer" {
+            cmd.with_stderr_does_not_contain(LEAF);
+        } else {
+            cmd.with_stderr_contains(LEAF);
+        }
+        cmd.with_stderr_contains(MID).run();
         let expected = input + offset;
         p.process(p.bin("app"))
             .with_stdout_data(&format!("{expected} [ROOT]/{root}\n"))

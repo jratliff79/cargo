@@ -257,8 +257,10 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     } else {
         return Err(Bypass::SourceKind);
     };
-    if product == Product::BuildScript {
-        key.str_field("product", "build-script");
+    match product {
+        Product::Library => {}
+        Product::BuildScript => key.str_field("product", "build-script"),
+        Product::ProcMacro => key.str_field("product", "proc-macro"),
     }
     key.str_field("version", &compiler.verbose_version);
     key.str_field("unit", &runner.files().metadata(unit).unit_id().to_string());
@@ -272,6 +274,7 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
 enum Product {
     Library,
     BuildScript,
+    ProcMacro,
 }
 
 impl Product {
@@ -298,7 +301,18 @@ impl Product {
         {
             return None;
         }
-        unit.target.is_custom_build().then_some(Self::BuildScript)
+        if unit.target.is_custom_build() {
+            Some(Self::BuildScript)
+        } else if unit.target.proc_macro()
+            && matches!(
+                unit.target.rustc_crate_types().as_slice(),
+                [CrateType::ProcMacro]
+            )
+        {
+            Some(Self::ProcMacro)
+        } else {
+            None
+        }
     }
 
     fn accepts(self, unit: &Unit, name: &Path) -> bool {
@@ -307,6 +321,7 @@ impl Product {
                 name.extension().and_then(|ext| ext.to_str()),
                 Some("rlib" | "rmeta")
             ),
+            Self::ProcMacro => name.extension().is_some_and(|ext| ext == "so"),
             Self::BuildScript => name == Path::new(unit.target.crate_name().as_str()),
         }
     }
@@ -478,7 +493,13 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
             }
             hash.field("out-dir", b"");
         } else if value == "--extern" {
-            let (name, path) = args.next()?.to_str()?.split_once('=')?;
+            let value = args.next()?.to_str()?;
+            // Cargo injects this sysroot crate when compiling a macro.
+            if recipe.product == Product::ProcMacro && value == "proc_macro" {
+                hash.str_field("sysroot-extern", value);
+                continue;
+            }
+            let (name, path) = value.split_once('=')?;
             let path = Path::new(path);
             if !recipe.dependencies.contains(path) {
                 return None;
