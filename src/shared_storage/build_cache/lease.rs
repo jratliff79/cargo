@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 
 use cargo_util::paths;
 
-use super::{ContentHash, InputDigest, KeyHasher, Recipe, RootedPath, env_digest, valid_env_name};
+use super::{
+    Candidate, ContentHash, InputDigest, KeyHasher, Recipe, RootedPath, env_digest, valid_env_name,
+};
 use crate::compiler::{BuildRunner, Unit};
 use crate::shared_storage::{check_directory, locking, open_regular};
 
@@ -17,6 +19,34 @@ pub(crate) enum Probe {
     Proceed,
     Owner(File),
     Busy,
+}
+
+fn bounded_digest(path: &Path, budget: &mut u64) -> Option<ContentHash> {
+    let mut source = open_regular(path).ok()?.take(*budget + 1);
+    let mut hash = blake3::Hasher::new();
+    *budget = budget.checked_sub(io::copy(&mut source, &mut hash).ok()?)?;
+    Some(hash.finalize().into())
+}
+
+/// Only hash variables that have appeared in recorded conditions. Never
+/// use a value reported by another process as evidence of our own inputs.
+fn hash_environment(
+    key: &mut KeyHasher,
+    candidates: &[Candidate],
+    digest: impl Fn(&str) -> Option<ContentHash>,
+) {
+    let names: BTreeSet<_> = candidates
+        .iter()
+        .flat_map(|candidate| &candidate.env)
+        .map(|env| &env.name)
+        .filter(|name| valid_env_name(name))
+        .collect();
+    for name in names {
+        match digest(name) {
+            Some(hash) => key.hash_field("env", name.as_bytes(), hash),
+            None => key.str_field("absent", name),
+        }
+    }
 }
 
 /// Bound the scheduler's work even on the first build, when no dep-info is
@@ -37,12 +67,9 @@ fn source_evidence(root: &Path) -> Option<BTreeMap<PathBuf, ContentHash>> {
                 pending.push(path);
                 continue;
             }
-            let mut source = open_regular(&path).ok()?.take(bytes + 1);
-            let mut hash = blake3::Hasher::new();
-            bytes = bytes.checked_sub(io::copy(&mut source, &mut hash).ok()?)?;
             sources.insert(
                 path.strip_prefix(root).ok()?.to_owned(),
-                hash.finalize().into(),
+                bounded_digest(&path, &mut bytes)?,
             );
         }
     }
@@ -71,7 +98,6 @@ fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> 
                 runner.bcx.ws.is_member(&unit.pkg),
             )
             .ok()?;
-        let mut names = BTreeSet::new();
         for candidate in &index.candidates {
             let matches = candidate.files.iter().all(|file| {
                 let (RootedPath::Pkg(path), InputDigest::Blake3(hash)) = (&file.path, &file.digest)
@@ -87,21 +113,34 @@ fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> 
             {
                 return None;
             }
-            names.extend(
-                candidate
-                    .env
-                    .iter()
-                    .map(|env| &env.name)
-                    .filter(|name| valid_env_name(name)),
-            );
         }
-        for name in names {
-            match env_digest(&cmd, name) {
-                Some(hash) => key.hash_field("env", name.as_bytes(), hash),
-                None => key.str_field("absent", name),
-            }
-        }
+        hash_environment(&mut key, &index.candidates, |name| env_digest(&cmd, name));
     }
+    Some(key.finish_hash())
+}
+
+/// The script command and the effects declared by stdout are only available
+/// in the worker. Group trusted scripts by the same package and executable
+/// digest that goes into that command, plus known environment reads.
+fn script_key(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> {
+    let recipe = super::script::Recipe::prepare(runner, unit)?;
+    let cache = runner.unit_cache.as_ref()?;
+    let index = cache.store.current_index(recipe.lookup_key()).ok()?;
+    // Include the executable, which may have debug information. Avoid
+    // unbounded reads on the scheduler even for an opted-in package.
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let mut budget = LIMIT;
+    let inputs = recipe.input_digest_with(|path| bounded_digest(path, &mut budget))?;
+    tracing::trace!(bytes = LIMIT - budget, "build cache lease inputs hashed");
+    let mut key = KeyHasher::new("cargo-script-lease-v1");
+    key.hash_field("inputs", b"", inputs);
+    hash_environment(&mut key, &index.candidates, |name| {
+        runner
+            .bcx
+            .gctx
+            .get_env_os(name)
+            .map(|value| ContentHash::of_bytes(value.as_encoded_bytes()))
+    });
     Some(key.finish_hash())
 }
 
@@ -110,7 +149,12 @@ pub(crate) fn probe(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Probe {
         return Probe::Proceed;
     };
     let leases = &cache.store.layout.leases;
-    let Some(key) = rustc_miss(runner, unit) else {
+    let key = if unit.mode.is_run_custom_build() {
+        script_key(runner, unit)
+    } else {
+        rustc_miss(runner, unit)
+    };
+    let Some(key) = key else {
         return Probe::Proceed;
     };
     if cfg!(target_os = "solaris") || crate::util::flock::is_on_nfs_mount(leases.parent().unwrap())

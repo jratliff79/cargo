@@ -1,6 +1,10 @@
 //! A contender is a pending command, never a suspended worker. It has no
 //! reservation, token, or lease. The ordinary dispatch loop wakes it on a
 //! timer and repeats peer reuse before considering another lease probe.
+//! A wake transfers the command back to the ready queue. No resume message
+//! can outlive the attempt. On cancellation, discard only pending commands.
+//! Active workers keep their original tokens and leases until completion,
+//! so even a panicking worker can report its terminal event during drain.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -78,6 +82,13 @@ impl Leases {
             tracing::debug!(?index, elapsed = ?wait.start.elapsed(), "finished waiting for build cache lease");
         }
         probe
+    }
+
+    pub(super) fn cancel_waits(&mut self) {
+        if !self.waiting.is_empty() {
+            tracing::debug!(count = self.waiting.len(), "cancelling build cache waits");
+            self.waiting.clear();
+        }
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {

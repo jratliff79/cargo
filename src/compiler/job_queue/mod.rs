@@ -1298,6 +1298,9 @@ impl<'gctx> DrainState<'gctx> {
                 progress_started = true;
             }
             let admitting = running && retry.is_none();
+            if !admitting {
+                self.leases.cancel_waits();
+            }
             if admitting
                 && !self.pending_queue.is_empty()
                 && (self.capacity(build_runner)
@@ -1387,8 +1390,11 @@ impl<'gctx> DrainState<'gctx> {
                 events.push(event);
             }
         }
+        debug_assert!(self.leases.owners.is_empty());
         self.progress.clear();
         if let Some(reason) = retry {
+            // A conflict can request recovery directly from the idle path.
+            self.leases.cancel_waits();
             // Account for any denied warnings before the retry. A peer can
             // replace the cached diagnostics, so replay may miss them.
             if errors.count == 0
@@ -2025,6 +2031,9 @@ mod tests {
         let unit = TestUnit::new(dir.path());
         let id = JobId(1);
         let body = Work::new(|state| {
+            // Fill the bounded diagnostic queue. Neither metadata nor
+            // terminal failure may need capacity to release the owner.
+            state.stderr("diagnostic".into())?;
             state.rmeta_produced();
             state.rmeta_produced();
             panic!("worker failure after metadata");
@@ -2039,6 +2048,7 @@ mod tests {
         assert!(matches!(
             &messages.try_pop_all()[..],
             [
+                Message::Stderr(_),
                 Message::Finish(JobId(1), Artifact::Metadata, Ok(None)),
                 Message::Finish(JobId(1), Artifact::All, Err(_)),
             ]

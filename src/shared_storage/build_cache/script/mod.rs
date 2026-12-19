@@ -92,10 +92,17 @@ impl Recipe {
 
     // Take the entire package, including directory membership. This covers
     // absent watched files and watches first announced after the script ran.
-    pub(crate) fn input_digest(&self) -> Option<ContentHash> {
+    fn input_digest(&self) -> Option<ContentHash> {
+        self.input_digest_with(file_digest)
+    }
+
+    pub(super) fn input_digest_with(
+        &self,
+        mut digest: impl FnMut(&Path) -> Option<ContentHash>,
+    ) -> Option<ContentHash> {
         let mut hash = KeyHasher::new("script-inputs-v1");
         hash.hash_field("index", b"", self.lookup_key().as_hash());
-        hash.hash_field("executable", b"", file_digest(&self.executable)?);
+        hash.hash_field("executable", b"", digest(&self.executable)?);
         let tree = Tree::read(&self.package)?;
         for dir in tree.dirs {
             hash.field("dir", dir.as_os_str().as_encoded_bytes());
@@ -104,7 +111,7 @@ impl Recipe {
             hash.hash_field(
                 "file",
                 path.as_os_str().as_encoded_bytes(),
-                file_digest(&self.package.join(&path))?,
+                digest(&self.package.join(&path))?,
             );
         }
         Some(hash.finish_hash())

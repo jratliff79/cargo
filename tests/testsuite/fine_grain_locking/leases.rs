@@ -282,3 +282,251 @@ fn changed_module_can_proceed_while_another_worktree_is_building() {
         .with_stdout_data("2\n")
         .run();
 }
+// Control files let the test pause the script without editing the package
+// or its watched inputs. Only the generated file contributes to the result.
+fn generator(root: &str) -> Project {
+    project()
+        .at(root)
+        .file("Cargo.toml", r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2021"
+            [workspace]
+            members = ["generator"]
+            [dependencies]
+            generator = { path = "generator" }
+            [profile.dev]
+            trim-paths = "all"
+            incremental = false
+        "#)
+        .file("src/main.rs", r#"fn main() { println!("{}", generator::VALUE); }"#)
+        .file("generator/Cargo.toml", &basic_manifest("generator", "1.0.0"))
+        .file("generator/input", "one")
+        .file("generator/src/lib.rs", r#"pub const VALUE: &str = include_str!(concat!(env!("OUT_DIR"), "/value"));"#)
+        .file("generator/build.rs", r#"
+            use std::{env, fs, path::PathBuf, time::{Duration, Instant}};
+            fn main() {
+                let dir = PathBuf::from(env::var_os("CONTROL").unwrap());
+                fs::write(dir.join("script.entered"), "").unwrap();
+                let deadline = Instant::now() + Duration::from_secs(120);
+                while !dir.join("script.resume").exists() {
+                    if dir.join("script.abort").exists() || dir.join("cancel").exists() || Instant::now() > deadline {
+                        fs::write(dir.join("script.stopped"), "").unwrap();
+                        std::process::exit(1);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+                fs::copy("input", out.join("value")).unwrap();
+                println!("cargo:rerun-if-changed=input");
+                println!("cargo:warning=generated value");
+            }
+        "#)
+        .build()
+}
+
+fn generate(p: &Project, controls: &WrapperControls) -> Execs {
+    let mut cmd = p.cargo("build -v -j1 -Zbuild-cache -Zbuild-cache-script=generator");
+    cmd.masquerade_as_nightly_cargo(&["build-cache", "build-cache-script"])
+        .env("CONTROL", &controls.dir)
+        .env("CARGO_LOG", "cargo::compiler::job_queue=debug");
+    cmd
+}
+
+#[cargo_test]
+fn script_wakes_on_a_changed_input_and_replays_unchanged_output() {
+    if !locking_supported() {
+        return;
+    }
+    let first = generator("first");
+    let second = generator("second");
+    let third = generator("third");
+    let leader = WrapperControls::new();
+    let follower = WrapperControls::new();
+    let changed = WrapperControls::new();
+    let mut owner = CargoProcess::spawn(generate(&first, &leader), &leader);
+    owner.wait_entered("script");
+    let mut waiter = CargoProcess::spawn(generate(&second, &follower), &follower);
+    waiter.wait_for_stderr("waiting for build cache lease");
+    let mut other = CargoProcess::spawn(generate(&third, &changed), &changed);
+    other.wait_for_stderr("waiting for build cache lease");
+    third.change_file("generator/input", "two");
+    other.wait_entered("script");
+    assert!(!other.stderr().contains("lease wait expired"));
+    changed.resume("script");
+    other.wait_success();
+    leader.resume("script");
+    owner.wait_success();
+    waiter.wait_success();
+    assert!(!follower.entered("script"));
+    for (p, expected) in [(&first, "one\n"), (&second, "one\n"), (&third, "two\n")] {
+        p.process(p.bin("app")).with_stdout_data(expected).run();
+        let fresh = WrapperControls::new();
+        fresh.resume("script");
+        generate(p, &fresh).run();
+        assert!(!fresh.entered("script"));
+    }
+}
+
+#[cargo_test]
+fn cancelling_one_script_waiter_and_failing_the_owner_preserves_a_replacement() {
+    if !locking_supported() {
+        return;
+    }
+    let first = generator("first");
+    let second = generator("second");
+    let third = generator("third");
+    let leader = WrapperControls::new();
+    let cancelled = WrapperControls::new();
+    let follower = WrapperControls::new();
+    let mut owner = CargoProcess::spawn(generate(&first, &leader), &leader);
+    owner.wait_entered("script");
+    let mut waiting = CargoProcess::spawn(generate(&second, &cancelled), &cancelled);
+    waiting.wait_for_stderr("waiting for build cache lease");
+    let mut replacement = CargoProcess::spawn(generate(&third, &follower), &follower);
+    replacement.wait_for_stderr("waiting for build cache lease");
+    waiting.kill();
+    leader.abort("script");
+    assert!(!owner.wait().status.success());
+    replacement.wait_entered("script");
+    follower.resume("script");
+    replacement.wait_success();
+    let retry = WrapperControls::new();
+    retry.resume("script");
+    generate(&second, &retry).run();
+    assert!(!retry.entered("script"));
+    for p in [&second, &third] {
+        p.process(p.bin("app")).with_stdout_data("one\n").run();
+    }
+}
+
+#[cargo_test]
+fn fail_fast_retires_waiters_but_keep_going_dispatches_them() {
+    if !locking_supported() {
+        return;
+    }
+    library();
+    let first = app("first");
+    let second = app_with_independent_work();
+    let leader = WrapperControls::new();
+    let mut cmd = build(&first, &leader, "ok");
+    cmd.env("WRAPPER_PAUSE", "bar");
+    let mut owner = CargoProcess::spawn(cmd, &leader);
+    owner.wait_entered("bar");
+
+    let fail_fast = WrapperControls::new();
+    let mut cmd = build(&second, &fail_fast, "ok");
+    cmd.arg("-j1").env("WRAPPER_PAUSE", "other");
+    let mut failed = CargoProcess::spawn(cmd, &fail_fast);
+    failed.wait_for_stderr("waiting for build cache lease");
+    failed.wait_entered("other");
+    fail_fast.abort("other");
+    let result = failed.wait();
+    assert!(!result.status.success());
+    assert!(!result.stderr.contains("lease wait expired"));
+    assert!(!fail_fast.compiled("bar"));
+
+    let keep_going = WrapperControls::new();
+    let mut cmd = build(&second, &keep_going, "ok");
+    cmd.arg("-j2")
+        .arg("--keep-going")
+        .env("WRAPPER_PAUSE", "other");
+    let mut continuing = CargoProcess::spawn(cmd, &keep_going);
+    continuing.wait_for_stderr("waiting for build cache lease");
+    continuing.wait_entered("other");
+    keep_going.abort("other");
+    continuing.wait_for_stderr("could not compile");
+    leader.abort("bar");
+    assert!(!owner.wait().status.success());
+    assert!(!continuing.wait().status.success());
+    assert!(keep_going.compiled("bar"));
+    let retry = WrapperControls::new();
+    build(&second, &retry, "ok").run();
+    assert!(!retry.compiled("bar"));
+    second
+        .process(second.bin("app"))
+        .with_stdout_data("ok 7\n")
+        .run();
+}
+
+#[cargo_test]
+fn exclusive_retry_discards_waiters_before_replanning() {
+    if !locking_supported() {
+        return;
+    }
+    library();
+    let first = app("first");
+    let second = app_with_independent_work();
+    build(&second, &WrapperControls::new(), "old")
+        .arg("-Zfine-grain-locking")
+        .run();
+    let other = UnitFiles::find(&second.build_dir(), "other");
+    let peer = ReadPeer::lock(&second.build_dir(), &other);
+    let leader = WrapperControls::new();
+    let follower = WrapperControls::new();
+    let mut cmd = build(&first, &leader, "new");
+    cmd.env("WRAPPER_PAUSE", "bar");
+    let mut owner = CargoProcess::spawn(cmd, &leader);
+    owner.wait_entered("bar");
+    let mut cmd = build(&second, &follower, "new");
+    cmd.arg("-j1").arg("-Zfine-grain-locking");
+    let mut waiter = CargoProcess::spawn(cmd, &follower);
+    waiter.wait_for_stderr("waiting for build cache lease");
+    waiter.wait_for_stderr("waiting for file lock on build directory");
+    assert!(!follower.compiled("bar"));
+    leader.resume("bar");
+    owner.wait_success();
+    drop(peer);
+    let result = waiter.wait();
+    assert!(result.status.success(), "{}", result.stderr);
+    assert_eq!(
+        result
+            .stderr
+            .matches("build with exclusive directory access")
+            .count(),
+        1
+    );
+    assert!(!follower.compiled("bar"));
+    second
+        .process(second.bin("app"))
+        .with_stdout_data("new 7\n")
+        .run();
+}
+
+#[cargo_test]
+fn failed_replacement_cannot_publish_completed_compiler_files() {
+    if !locking_supported() {
+        return;
+    }
+    library();
+    let first = app("first");
+    let second = app("second");
+    let leader = WrapperControls::new();
+    let follower = WrapperControls::new();
+    let mut cmd = build(&first, &leader, "ok");
+    cmd.env("WRAPPER_PAUSE", "bar");
+    let mut owner = CargoProcess::spawn(cmd, &leader);
+    owner.wait_entered("bar");
+    let mut cmd = build(&second, &follower, "ok");
+    cmd.env("WRAPPER_PAUSE", "bar")
+        .env("WRAPPER_PAUSE_AFTER", "bar");
+    let mut replacement = CargoProcess::spawn(cmd, &follower);
+    replacement.wait_for_stderr("waiting for build cache lease");
+    leader.abort("bar");
+    assert!(!owner.wait().status.success());
+    replacement.wait_entered("bar");
+    follower.abort("bar");
+    assert!(!replacement.wait().status.success());
+
+    let retry = WrapperControls::new();
+    build(&first, &retry, "ok").run();
+    assert!(retry.compiled("bar"));
+    let final_build = WrapperControls::new();
+    build(&second, &final_build, "ok").run();
+    assert!(!final_build.compiled("bar"));
+    second
+        .process(second.bin("app"))
+        .with_stdout_data("ok\n")
+        .run();
+}
