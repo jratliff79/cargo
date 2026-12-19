@@ -640,3 +640,91 @@ fn proc_macro_tracks_transitive_dependencies() {
             .run();
     }
 }
+
+#[cargo_test]
+fn output_directory_cannot_hide_an_ambiguous_module() {
+    for root in ["producer", "consumer"] {
+        let p = project()
+            .at(root)
+            .file(
+                "Cargo.toml",
+                r#"
+                [package]
+                name = "local"
+                version = "0.1.0"
+                edition = "2021"
+                [lib]
+                path = "lib.rs"
+                [profile.dev]
+                trim-paths = "all"
+                incremental = false
+                debug = false
+            "#,
+            )
+            .file("lib.rs", "pub mod target;")
+            .file("target.rs", "")
+            .build();
+        let mut cmd = p.cargo("build -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"]);
+        if root == "consumer" {
+            p.change_file("target/mod.rs", "");
+            cmd.with_status(101)
+                .with_stderr_contains("error[E0761]: file for module `target` found at both [..]");
+        }
+        cmd.run();
+    }
+}
+
+#[cargo_test]
+fn primary_library_with_internal_output_directories() {
+    const LIB: &str = "[RUNNING] [..]rustc --crate-name local [..]";
+    for (root, data) in [
+        ("producer", "42"),
+        ("consumer", "42"),
+        ("changed", "17"),
+        ("reads_target", "17"),
+        ("changed_target", "12"),
+    ] {
+        let reads_target = root.ends_with("target");
+        let input = if reads_target {
+            "../target/value"
+        } else {
+            "target/value"
+        };
+        let file = if reads_target {
+            "target/value"
+        } else {
+            "src/target/value"
+        };
+        let p = project()
+            .at(root)
+            .file(
+                "Cargo.toml",
+                r#"
+                [package]
+                name = "local"
+                version = "0.1.0"
+                edition = "2021"
+                [profile.dev]
+                trim-paths = "all"
+                incremental = false
+                debug = false
+            "#,
+            )
+            .file(
+                "src/lib.rs",
+                &format!("pub const VALUE: &str = include_str!(\"{input}\");"),
+            )
+            .file(file, data)
+            .build();
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .env("CARGO_BUILD_BUILD_DIR", p.root().join("build"));
+        if root == "consumer" {
+            cmd.with_stderr_does_not_contain(LIB);
+        } else {
+            cmd.with_stderr_contains(LIB);
+        }
+        cmd.run();
+    }
+}

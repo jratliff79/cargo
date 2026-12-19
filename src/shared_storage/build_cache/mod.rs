@@ -246,6 +246,7 @@ enum Bypass {
 struct Lookup {
     key: LookupKey,
     product: Product,
+    excluded: Vec<PathBuf>,
 }
 
 /// A coarse lookup needs no source reads or dependency observations.
@@ -296,6 +297,7 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     if bcx.gctx.cli_unstable().binary_dep_depinfo || bcx.gctx.cli_unstable().checksum_freshness {
         return Err(Bypass::Fingerprinting);
     }
+    let mut excluded = Vec::new();
     let mut key = if id.source_id().is_registry() {
         let mut key = KeyHasher::new("cargo-registry-library-v2");
         key.str_field("package", &id.to_string());
@@ -336,15 +338,25 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
         let relative = root
             .strip_prefix(bcx.ws.root())
             .map_err(|_| Bypass::PackageLayout)?;
-        if bcx.ws.build_dir().into_path_unlocked().starts_with(root)
-            || bcx.ws.target_dir().into_path_unlocked().starts_with(root)
-        {
-            return Err(Bypass::PackageLayout);
+        // Only omit actual output directories, never a common ancestor.
+        // A compiler read below one cannot be published because dep-info
+        // must resolve every file to a digest in the package snapshot.
+        for path in [bcx.ws.build_dir(), bcx.ws.target_dir()] {
+            let path = path.into_path_unlocked();
+            if path.starts_with(root) {
+                if product != Product::Library || path.parent() != Some(root) {
+                    return Err(Bypass::PackageLayout);
+                }
+                excluded.push(path);
+            }
         }
         let mut key = KeyHasher::new("cargo-workspace-library-v1");
         key.str_field("name", &id.name());
         key.str_field("version", &id.version().to_string());
         key.field("package", relative.as_os_str().as_encoded_bytes());
+        for path in &excluded {
+            key.field("excluded", path.file_name().unwrap().as_encoded_bytes());
+        }
         key
     } else {
         return Err(Bypass::SourceKind);
@@ -367,6 +379,7 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     Ok(Lookup {
         key: key.finish_key(),
         product,
+        excluded,
     })
 }
 
@@ -440,6 +453,7 @@ impl Product {
 }
 
 pub(crate) struct Recipe {
+    excluded: Vec<PathBuf>,
     product: Product,
     cache: Arc<UnitCache>,
     key: LookupKey,
@@ -459,7 +473,7 @@ pub(crate) struct Recipe {
 impl Recipe {
     pub(crate) fn prepare(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
         let cache = runner.unit_cache.clone()?;
-        let Lookup { key, product } = lookup(runner, unit)
+        let Lookup { key, product, excluded } = lookup(runner, unit)
             .inspect_err(|reason| tracing::trace!(?reason, target = %unit.target.name(), "build cache bypass"))
             .ok()?;
         let output = runner.files().output_dir(unit);
@@ -486,6 +500,7 @@ impl Recipe {
         }
         Some(Self {
             product,
+            excluded,
             dependencies: dependencies::Inputs::prepare(runner, unit)?,
             cwd,
             cache,
@@ -517,7 +532,7 @@ impl Recipe {
             return None;
         }
         let metadata = self.dependencies.metadata()?;
-        let sources = package_snapshot(&self.package)?;
+        let sources = package_snapshot(&self.package, &self.excluded)?;
         tracing::trace!("build cache deferring publication until dependencies finish");
         Some(Compilation::Pipelined {
             recipe: self,
@@ -579,7 +594,7 @@ impl Recipe {
         for name in &self.outputs {
             hash.field("output", name.as_os_str().as_encoded_bytes());
         }
-        let sources = package_snapshot(&self.package)?;
+        let sources = package_snapshot(&self.package, &self.excluded)?;
         for (path, digest) in &sources.files {
             hash.hash_field("source", path.as_os_str().as_encoded_bytes(), *digest);
         }
@@ -741,27 +756,46 @@ pub(crate) struct PackageSources {
 
 /// Capture the entire unpacked package before invoking rustc. This covers
 /// newly discovered reads, deletions and changes to shadowing module paths.
-fn package_snapshot(root: &Path) -> Option<PackageSources> {
+fn package_snapshot(root: &Path, excluded: &[PathBuf]) -> Option<PackageSources> {
     // The checkout's administrative files contain machine-local data. A
     // compiler read there cannot be recorded because it won't have a digest.
+    if !unambiguous_modules(excluded) {
+        return None;
+    }
     let mut sources = PackageSources::default();
-    visit_inputs(root, package_entry, |relative, file, buffer| {
-        let hasher = hash_input(file, buffer)?;
-        if hasher.count() >= 64 * 1024 {
+    visit_inputs(
+        root,
+        |entry| package_entry(entry, excluded),
+        |relative, file, buffer| {
+            let hasher = hash_input(file, buffer)?;
+            if hasher.count() >= 64 * 1024 {
+                sources
+                    .large_files
+                    .insert(relative.to_owned(), hasher.count());
+            }
             sources
-                .large_files
-                .insert(relative.to_owned(), hasher.count());
-        }
-        sources
-            .files
-            .insert(relative.to_owned(), hasher.finalize().into());
-        Some(())
-    })?;
+                .files
+                .insert(relative.to_owned(), hasher.finalize().into());
+            Some(())
+        },
+    )?;
     Some(sources)
 }
 
-fn package_entry(entry: &walkdir::DirEntry) -> bool {
-    entry.depth() != 1 || entry.file_name() != ".git"
+// A sibling foo.rs may be the only input in dep-info. Adding foo/mod.rs
+// under an omitted output directory makes that module ambiguous to rustc.
+// Check both before reuse and after compilation, including read errors.
+fn unambiguous_modules(excluded: &[PathBuf]) -> bool {
+    excluded.iter().all(|dir| {
+        matches!(dir.join("mod.rs").try_exists(), Ok(false))
+            && matches!(dir.with_added_extension("rs").try_exists(), Ok(false))
+    })
+}
+
+fn package_entry(entry: &walkdir::DirEntry, excluded: &[PathBuf]) -> bool {
+    entry.depth() != 1
+        || (entry.file_name() != ".git"
+            && !(entry.file_type().is_dir() && excluded.iter().any(|path| entry.path() == path)))
 }
 
 fn snapshot(
@@ -779,20 +813,27 @@ fn snapshot(
 
 /// Re-read the tree without allocating a second map. Stop on the first
 /// addition or changed input. The final count also catches deletions.
-fn unchanged_inputs(root: &Path, expected: &PackageSources) -> bool {
-    visit_inputs(root, package_entry, |relative, file, buffer| {
-        let digest = expected.files.get(relative)?;
-        // Reject a resized large input before rereading it. Metadata alone
-        // cannot prove equality. A writer with an existing writable mapping
-        // can change bytes without another timestamp update.
-        if let Some(&size) = expected.large_files.get(relative)
-            && file.metadata().ok()?.len() != size
-        {
-            tracing::trace!("build cache input size changed");
-            return None;
-        }
-        (*digest == digest_with_buffer(file, buffer)?).then_some(())
-    }) == Some(expected.files.len())
+fn unchanged_inputs(root: &Path, excluded: &[PathBuf], expected: &PackageSources) -> bool {
+    if !unambiguous_modules(excluded) {
+        return false;
+    }
+    visit_inputs(
+        root,
+        |entry| package_entry(entry, excluded),
+        |relative, file, buffer| {
+            let digest = expected.files.get(relative)?;
+            // Reject a resized large input before rereading it. Metadata alone
+            // cannot prove equality. A writer with an existing writable mapping
+            // can change bytes without another timestamp update.
+            if let Some(&size) = expected.large_files.get(relative)
+                && file.metadata().ok()?.len() != size
+            {
+                tracing::trace!("build cache input size changed");
+                return None;
+            }
+            (*digest == digest_with_buffer(file, buffer)?).then_some(())
+        },
+    ) == Some(expected.files.len())
 }
 
 fn visit_inputs(
@@ -962,7 +1003,7 @@ fn env_digest(cmd: &ProcessBuilder, name: &str) -> Option<ContentHash> {
 impl Request {
     fn unchanged(&self) -> bool {
         self.recipe.dependencies.digest(&self.recipe.cache) == Some(self.dependencies)
-            && unchanged_inputs(&self.recipe.package, &self.sources)
+            && unchanged_inputs(&self.recipe.package, &self.recipe.excluded, &self.sources)
     }
 
     fn lookup(&self, cmd: &ProcessBuilder) -> Option<Manifest> {
@@ -1212,19 +1253,19 @@ mod tests {
         let bytes = vec![1; 64 * 1024 + 3];
         fs::write(&module, &bytes).unwrap();
         fs::write(root.join("empty"), "").unwrap();
-        let expected = package_snapshot(root).unwrap();
+        let expected = package_snapshot(root, &[]).unwrap();
         assert_eq!(
             expected.files[Path::new("module.rs")],
             ContentHash::of_bytes(&bytes)
         );
-        assert!(unchanged_inputs(root, &expected));
+        assert!(unchanged_inputs(root, &[], &expected));
         fs::write(&extra, "").unwrap();
-        assert!(!unchanged_inputs(root, &expected));
+        assert!(!unchanged_inputs(root, &[], &expected));
         fs::remove_file(extra).unwrap();
         fs::write(&module, vec![2; bytes.len()]).unwrap();
-        assert!(!unchanged_inputs(root, &expected));
+        assert!(!unchanged_inputs(root, &[], &expected));
         fs::remove_file(module).unwrap();
-        assert!(!unchanged_inputs(root, &expected));
+        assert!(!unchanged_inputs(root, &[], &expected));
     }
 
     #[test]
@@ -1233,11 +1274,11 @@ mod tests {
         let path = dir.path().join("input");
         fs::write(&path, vec![1; 128 * 1024]).unwrap();
         let mtime = path.metadata().unwrap().modified().unwrap();
-        let expected = package_snapshot(dir.path()).unwrap();
-        assert!(unchanged_inputs(dir.path(), &expected));
+        let expected = package_snapshot(dir.path(), &[]).unwrap();
+        assert!(unchanged_inputs(dir.path(), &[], &expected));
         assert_eq!(expected.large_files[Path::new("input")], 128 * 1024);
         fs::write(&path, vec![2; 256 * 1024]).unwrap();
-        assert!(!unchanged_inputs(dir.path(), &expected));
+        assert!(!unchanged_inputs(dir.path(), &[], &expected));
         fs::write(&path, vec![2; 128 * 1024]).unwrap();
         fs::File::options()
             .write(true)
@@ -1245,7 +1286,7 @@ mod tests {
             .unwrap()
             .set_modified(mtime)
             .unwrap();
-        assert!(!unchanged_inputs(dir.path(), &expected));
+        assert!(!unchanged_inputs(dir.path(), &[], &expected));
     }
 
     #[test]
@@ -1254,8 +1295,8 @@ mod tests {
         let package = tmp.path().join("pkg");
         fs::create_dir(&package).unwrap();
         fs::write(package.join("input"), "one").unwrap();
-        let before = package_snapshot(&package).unwrap();
+        let before = package_snapshot(&package, &[]).unwrap();
         fs::write(package.join("input"), "two").unwrap();
-        assert_ne!(before.files, package_snapshot(&package).unwrap().files);
+        assert_ne!(before.files, package_snapshot(&package, &[]).unwrap().files);
     }
 }
