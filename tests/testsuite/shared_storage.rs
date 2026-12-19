@@ -753,3 +753,28 @@ fn storage_report_counts_only_managed_content() {
         .run();
     assert_eq!(t!(fs::read(object)), b"retained");
 }
+
+#[cargo_test]
+fn collection_only_visits_the_current_storage_version() {
+    let p = project().file("src/lib.rs", "").build();
+    let storage = paths::cargo_home().join("storage");
+    let object = |version: &str| {
+        storage
+            .join(version)
+            .join("objects/ab")
+            .join("c".repeat(62))
+    };
+    for version in ["v1", "v2", "v3"] {
+        let path = object(version);
+        t!(fs::create_dir_all(path.parent().unwrap()));
+        t!(fs::write(path, version));
+    }
+    p.cargo("clean gc --max-shared-storage-size=0")
+        .args(&["-Zgc", "-Zshared-object-storage"])
+        .masquerade_as_nightly_cargo(&["gc", "shared-object-storage"])
+        .run();
+    assert!(!object("v2").exists());
+    for version in ["v1", "v3"] {
+        assert_eq!(t!(fs::read_to_string(object(version))), version);
+    }
+}

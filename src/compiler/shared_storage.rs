@@ -13,6 +13,9 @@ use tracing::{instrument, trace};
 use crate::CargoResult;
 use crate::shared_storage::{layout::SharedStorageLayout, locking};
 
+/// Bump for incompatible layout or locking changes. A new version starts
+/// cold and repopulates from verified inputs. Never move data from a sibling
+/// directory, whose writers and collectors may still be active.
 pub const VERSION: &str = "v2";
 
 // Bound metadata independently of the size of the artifacts themselves.

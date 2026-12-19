@@ -95,3 +95,30 @@ fn verify_existing_file_even_if_it_won_a_race() {
     assert!(result.is_err());
     assert_eq!(fs::read(&dest).unwrap(), b"corrupt");
 }
+
+#[test]
+fn unknown_index_versions_survive_mixed_clients() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(&tmp.path().join("local")).unwrap();
+    let mut tier = Directory::new(&tmp.path().join("remote"));
+    let key = LookupKey::from_hash(ContentHash::of_bytes(b"shared"));
+    let future = br#"{"schema":"cargo.index.v2","candidates":[]}"#;
+    assert_eq!(
+        tier.replace(key, None, future).unwrap(),
+        Publication::Committed
+    );
+    let original = tier.read(key).unwrap().unwrap();
+    let item = candidate(&store, b"result");
+    assert!(fetch(&mut tier, &store, key, |_, _| true).is_err());
+    assert!(publish(&mut tier, &store.layout, key, item.clone()).is_err());
+    let after = tier.read(key).unwrap().unwrap();
+    assert_eq!(original.token, after.token);
+    assert_eq!(future.as_slice(), after.bytes);
+
+    let path = store.layout.index_entry(key);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, future).unwrap();
+    assert!(store.read_index(key).candidates.is_empty());
+    assert!(store.update_index(key, item).is_err());
+    assert_eq!(fs::read(path).unwrap(), future);
+}
