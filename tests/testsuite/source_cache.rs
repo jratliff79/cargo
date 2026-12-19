@@ -4,7 +4,7 @@ use std::fs;
 
 use crate::prelude::*;
 use cargo_test_support::registry::Package;
-use cargo_test_support::{Project, paths, project};
+use cargo_test_support::{Project, basic_lib_manifest, git, paths, project};
 
 /// Number of entries stored in shared storage.
 fn stored_roots() -> usize {
@@ -223,4 +223,221 @@ fn index_seed_without_an_archive_cannot_supply_a_download_url() {
         .with_stderr_contains("[..]registry index is missing config.json")
         .run();
     assert!(!home.join("registry/cache").exists());
+}
+
+fn git_app(dep: &Project) -> Project {
+    project()
+        .file(
+            "Cargo.toml",
+            &format!(
+                r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                dep = {{ git = "{}" }}
+            "#,
+                dep.url()
+            ),
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", dep::answer()); }"#,
+        )
+        .build()
+}
+
+#[cargo_test]
+fn git_nested_submodules_in_an_empty_home() {
+    use std::path::Path;
+    let leaf = git::new("leaf", |p| {
+        p.file("answer.rs", "pub fn answer() -> u8 { 42 }")
+    });
+    let (middle, repo) = git::new_repo("middle", |p| p.file("README", ""));
+    git::add_submodule(&repo, "../leaf", Path::new("leaf"));
+    git::commit(&repo);
+    drop(repo);
+    let (dep, repo) = git::new_repo("dep", |p| {
+        p.file("Cargo.toml", &basic_lib_manifest("dep"))
+            .file("src/lib.rs", r#"include!("../middle/leaf/answer.rs");"#)
+    });
+    git::add_submodule(&repo, "../middle", Path::new("middle"));
+    git::commit(&repo);
+    drop(repo);
+    let p = git_app(&dep);
+    let transport = paths::root().join("transport");
+    p.cargo("fetch -Zsource-cache")
+        .env("CARGO_STORAGE_DIR", &transport)
+        .masquerade_as_nightly_cargo(&["source-cache"])
+        .run();
+    assert_eq!(stored_roots(), 3);
+    for repo in [leaf, middle, dep] {
+        fs::remove_dir_all(repo.root()).unwrap();
+    }
+    fs::remove_dir_all(paths::cargo_home().join("git")).unwrap();
+    let home = paths::root().join("relocated");
+    for pass in 0..2 {
+        let mut run = p.cargo("run -v --locked --offline -Zsource-cache");
+        run.env("CARGO_HOME", &home)
+            .env("CARGO_STORAGE_DIR", &transport)
+            .masquerade_as_nightly_cargo(&["source-cache"])
+            .with_stdout_data("42\n");
+        if pass == 1 {
+            run.with_stderr_does_not_contain("[COMPILING] [..]");
+        }
+        run.run();
+    }
+}
+
+#[cargo_test]
+fn git_locked_commits_share_a_home() {
+    let (dep, repo) = git::new_repo("dep", |p| {
+        p.file("Cargo.toml", &basic_lib_manifest("dep"))
+            .file("src/lib.rs", "pub fn answer() -> u8 { 1 }")
+    });
+    let p = git_app(&dep);
+    p.cargo("fetch -Zsource-cache")
+        .masquerade_as_nightly_cargo(&["source-cache"])
+        .run();
+    let first = p.read_file("Cargo.lock");
+    dep.change_file("src/lib.rs", "pub fn answer() -> u8 { 2 }");
+    git::add(&repo);
+    git::commit(&repo);
+    drop(repo);
+    p.cargo("update -Zsource-cache")
+        .masquerade_as_nightly_cargo(&["source-cache"])
+        .run();
+    let second = p.read_file("Cargo.lock");
+    assert_ne!(first, second);
+    assert_eq!(stored_roots(), 2);
+    fs::remove_dir_all(paths::cargo_home().join("git")).unwrap();
+    fs::remove_dir_all(dep.root()).unwrap();
+    for (lock, answer) in [(&first, "1\n"), (&second, "2\n"), (&first, "1\n")] {
+        p.change_file("Cargo.lock", lock);
+        p.cargo("run --locked --offline -Zsource-cache")
+            .masquerade_as_nightly_cargo(&["source-cache"])
+            .with_stdout_data(answer)
+            .run();
+    }
+}
+
+#[cargo_test]
+fn git_rejects_partial_data_and_same_prefix() {
+    let (dep, repo) = git::new_repo("dep", |p| {
+        p.file("Cargo.toml", &basic_lib_manifest("dep"))
+            .file("src/lib.rs", "pub fn answer() -> u8 { 3 }")
+    });
+    let p = git_app(&dep);
+    p.cargo("fetch -Zsource-cache")
+        .masquerade_as_nightly_cargo(&["source-cache"])
+        .run();
+    fs::remove_dir_all(paths::cargo_home().join("git")).unwrap();
+    let original = p.read_file("Cargo.lock");
+    let oid = repo.head().unwrap().target().unwrap().to_string();
+    let mut wrong = oid.clone();
+    wrong.replace_range(38.., if oid.ends_with("ff") { "00" } else { "ff" });
+    p.change_file("Cargo.lock", &original.replace(&oid, &wrong));
+    let offline_error = || {
+        p.cargo("fetch -Zsource-cache --locked --offline")
+            .masquerade_as_nightly_cargo(&["source-cache"])
+            .with_status(101)
+            .with_stderr_contains("[..]you are in the offline mode [..]")
+            .run();
+    };
+    offline_error();
+    p.change_file("Cargo.lock", &original);
+    fs::remove_dir_all(paths::cargo_home().join("storage/v2/objects")).unwrap();
+    offline_error();
+    p.cargo("run -Zsource-cache --locked")
+        .masquerade_as_nightly_cargo(&["source-cache"])
+        .with_stderr_contains("[UPDATING] git repository [..]")
+        .with_stdout_data("3\n")
+        .run();
+}
+
+#[cargo_test]
+fn git_moving_tag_is_resolved_by_cargo() {
+    let (dep, repo) = git::new_repo("dep", |p| {
+        p.file("Cargo.toml", &basic_lib_manifest("dep"))
+            .file("src/lib.rs", "pub fn answer() -> u8 { 4 }")
+    });
+    git::tag(&repo, "release");
+    let p = git_app(&dep);
+    let manifest = p
+        .read_file("Cargo.toml")
+        .replace("git =", "tag = 'release', git =");
+    p.change_file("Cargo.toml", &manifest);
+    p.cargo("fetch -Zsource-cache")
+        .masquerade_as_nightly_cargo(&["source-cache"])
+        .run();
+    fs::remove_dir_all(paths::cargo_home().join("git")).unwrap();
+    dep.change_file("src/lib.rs", "pub fn answer() -> u8 { 5 }");
+    git::add(&repo);
+    let updated = git::commit(&repo);
+    let head = repo.find_object(updated, None).unwrap();
+    repo.tag("release", &head, &repo.signature().unwrap(), "moved", true)
+        .unwrap();
+    p.cargo("run -Zsource-cache --locked --offline")
+        .masquerade_as_nightly_cargo(&["source-cache"])
+        .with_stdout_data("4\n")
+        .run();
+    p.cargo("update -Zsource-cache")
+        .masquerade_as_nightly_cargo(&["source-cache"])
+        .run();
+    assert!(p.read_file("Cargo.lock").contains(&updated.to_string()));
+    p.cargo("run -Zsource-cache --locked --offline")
+        .masquerade_as_nightly_cargo(&["source-cache"])
+        .with_stdout_data("5\n")
+        .run();
+}
+
+#[cargo_test]
+fn git_ignores_checkout_metadata_and_rejects_an_unexpected_origin() {
+    let dep = git::new("dep", |p| {
+        p.file("Cargo.toml", &basic_lib_manifest("dep"))
+            .file("src/lib.rs", "pub fn answer() -> u8 { 6 }")
+    });
+    let p = git_app(&dep);
+    p.cargo("fetch").run();
+    let git = paths::cargo_home().join("git");
+    let db = fs::read_dir(git.join("db"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let repo = git2::Repository::open_bare(db).unwrap();
+    repo.remote("origin", "https://synthetic-token@example.org/other")
+        .unwrap();
+    let fetch = || {
+        p.cargo("fetch --locked --offline -Zsource-cache")
+            .masquerade_as_nightly_cargo(&["source-cache"])
+            .run();
+    };
+    fetch();
+    assert_eq!(stored_roots(), 0);
+    repo.remote_delete("origin").unwrap();
+    let checkout = walkdir::WalkDir::new(git.join("checkouts"))
+        .into_iter()
+        .flatten()
+        .find(|entry| entry.file_name() == ".cargo-ok")
+        .unwrap();
+    let marker = checkout.path().with_file_name("local-only");
+    fs::write(&marker, "synthetic-token").unwrap();
+    fetch();
+    assert!(marker.exists());
+    assert_eq!(stored_roots(), 1);
+    for file in walkdir::WalkDir::new(paths::cargo_home().join("storage/v2"))
+        .into_iter()
+        .flatten()
+    {
+        if file.file_type().is_file() {
+            let data = fs::read(file.path()).unwrap();
+            let text = String::from_utf8_lossy(&data);
+            assert!(!text.contains("synthetic-token"));
+            assert!(!text.contains(&*paths::cargo_home().to_string_lossy()));
+        }
+    }
 }

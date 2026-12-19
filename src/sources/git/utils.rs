@@ -830,7 +830,7 @@ pub(crate) fn reinitialize(repo: &mut git2::Repository) -> CargoResult<()> {
 }
 
 /// Initializes a Git repository at `path`.
-fn init(path: &Path, bare: bool) -> CargoResult<git2::Repository> {
+pub(super) fn init(path: &Path, bare: bool) -> CargoResult<git2::Repository> {
     let mut opts = git2::RepositoryInitOptions::new();
     // Skip anything related to templates, they just call all sorts of issues as
     // we really don't want to use them yet they insist on being used. See #6240
@@ -1415,6 +1415,6 @@ pub(super) fn rev_to_oid(rev: &str) -> Option<gix::ObjectId> {
 /// Converts a `gix` object ID to a `git2` one, for code still on libgit2.
 ///
 /// Temporary while migrating off libgit2; see #17824.
-fn gix_to_git2_oid(id: gix::ObjectId) -> CargoResult<git2::Oid> {
+pub(super) fn gix_to_git2_oid(id: gix::ObjectId) -> CargoResult<git2::Oid> {
     Ok(git2::Oid::from_bytes(id.as_slice())?)
 }

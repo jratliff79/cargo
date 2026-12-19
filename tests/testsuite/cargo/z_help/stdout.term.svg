@@ -110,7 +110,7 @@
 </tspan>
     <tspan x="10px" y="856px"><tspan>    -Z shared-object-storage       Enable shared object storage</tspan>
 </tspan>
-    <tspan x="10px" y="874px"><tspan>    -Z source-cache                Cache verified registry sources</tspan>
+    <tspan x="10px" y="874px"><tspan>    -Z source-cache                Cache verified registry and Git sources</tspan>
 </tspan>
     <tspan x="10px" y="892px"><tspan>    -Z target-applies-to-host      Enable the `target-applies-to-host` key in the .cargo/config.toml file</tspan>
 </tspan>

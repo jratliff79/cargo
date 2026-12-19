@@ -918,7 +918,7 @@ unstable_cli_options!(
     separate_nightlies: bool,
     shared_object_storage: bool = ("Enable shared object storage"),
     skip_rustdoc_fingerprint: bool,
-    source_cache: bool = ("Cache verified registry sources"),
+    source_cache: bool = ("Cache verified registry and Git sources"),
     target_applies_to_host: bool = ("Enable the `target-applies-to-host` key in the .cargo/config.toml file"),
     term_graphics: bool = ("Enable the `term.graphics` key in the .cargo/config.toml file"),
     unstable_options: bool = ("Allow the usage of unstable options"),

@@ -186,9 +186,27 @@ impl<'gctx> GitSource<'gctx> {
     /// already available locally.
     pub(crate) fn fetch_db(&self, is_submodule: bool) -> CargoResult<(GitDatabase, gix::ObjectId)> {
         let db_path = self.gctx.git_db_path().join(&self.ident);
-        let db_path = db_path.into_path_unlocked();
-
-        let db = self.remote.db_at(&db_path).ok();
+        let db_path = self
+            .gctx
+            .assert_package_cache_locked(CacheLockMode::DownloadExclusive, &db_path);
+        let db = self.remote.db_at(db_path).ok();
+        let source = *self.source_id.borrow();
+        let cache = super::cache::Cache::new(self.gctx, &source);
+        let requested = match &*self.locked_rev.borrow() {
+            Revision::Locked(id) => Some(*id),
+            Revision::Deferred(GitReference::Rev(rev)) => rev_to_oid(rev),
+            Revision::Deferred(_) => None,
+        };
+        if let Some(cache) = &cache
+            && let Some(id) = requested
+            && !db.as_ref().is_some_and(|db| db.contains(id))
+        {
+            match cache.restore(&self.remote, db_path, id) {
+                Ok(Some(db)) => return Ok((db, id)),
+                Ok(None) => {}
+                Err(error) => tracing::debug!(%error, "rejected Git source snapshot"),
+            }
+        }
 
         let (db, actual_rev) = match (&*self.locked_rev.borrow(), db) {
             // If we have a locked revision, and we have a preexisting database
@@ -240,9 +258,14 @@ impl<'gctx> GitSource<'gctx> {
                 let locked_rev = locked_rev.clone().into();
                 let manifest_reference = self.source_id.borrow().git_reference().unwrap();
                 self.remote
-                    .checkout(&db_path, db, manifest_reference, &locked_rev, self.gctx)?
+                    .checkout(db_path, db, manifest_reference, &locked_rev, self.gctx)?
             }
         };
+        if let Some(cache) = cache
+            && let Err(error) = cache.capture(&db, actual_rev)
+        {
+            tracing::debug!(%error, "could not snapshot Git source");
+        }
         Ok((db, actual_rev))
     }
 
@@ -275,16 +298,23 @@ impl<'gctx> GitSource<'gctx> {
         // Don’t use the full hash, in order to contribute less to reaching the
         // path length limit on Windows. See
         // <https://github.com/servo/servo/pull/14397>.
-        let short_id = db.to_short_id(actual_rev)?;
+        let mut short_id = db.to_short_id(actual_rev)?;
+        let checkouts = self.gctx.git_checkouts_path().join(&self.ident);
+        // A database restored for a single revision cannot see collisions
+        // with objects in other databases for the same remote.
+        if self.gctx.cli_unstable().source_cache
+            && let Ok(repo) = git2::Repository::open(checkouts.join(&short_id).as_path_unlocked())
+            && let Ok(head) = repo.head()
+            && let Some(id) = head.target()
+            && id.as_bytes() != actual_rev.as_slice()
+        {
+            short_id = actual_rev.to_string();
+        }
 
         // Check out `actual_rev` from the database to a scoped location on the
         // filesystem. This will use hard links and such to ideally make the
         // checkout operation here pretty fast.
-        let checkout_path = self
-            .gctx
-            .git_checkouts_path()
-            .join(&self.ident)
-            .join(short_id.as_str());
+        let checkout_path = checkouts.join(short_id.as_str());
         let checkout_path = checkout_path.into_path_unlocked();
         db.copy_to(actual_rev, &checkout_path, self.gctx, self.quiet)?;
 
