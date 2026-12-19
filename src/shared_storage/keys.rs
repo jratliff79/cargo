@@ -1,4 +1,4 @@
-//! Validated content-addressed hash types for `storage/v2`.
+//! Validated content-addressed hash and key types for `storage/v2`.
 
 use std::fmt;
 use std::ops::Deref;
@@ -7,7 +7,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-/// Stack-allocated 64-character lowercase hex encoding of a [`ContentHash`].
+/// Stack-allocated 64-character lowercase hex encoding of a 32-byte digest.
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub(crate) struct HexDigest([u8; 64]);
 
@@ -48,7 +48,8 @@ impl fmt::Display for HexDigest {
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub(crate) struct ContentHash([u8; 32]);
 
-/// Error returned when parsing a [`ContentHash`] from an invalid hex string.
+/// Error returned when parsing a [`ContentHash`] or [`LookupKey`] from an
+/// invalid hex string.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct InvalidContentHash;
 
@@ -104,6 +105,13 @@ impl ContentHash {
         let s = hex.as_str();
         dir.join(&s[..2]).join(&s[2..])
     }
+
+    /// Joins `<prefix>/<suffix><ext>` onto `dir`.
+    pub(crate) fn partitioned_path_with_ext(self, dir: &Path, ext: &str) -> PathBuf {
+        let hex = self.to_hex();
+        let s = hex.as_str();
+        dir.join(&s[..2]).join(format!("{}{ext}", &s[2..]))
+    }
 }
 
 fn decode_lower_hex_nibble(b: u8) -> Option<u8> {
@@ -153,6 +161,72 @@ impl<'de> Deserialize<'de> for ContentHash {
     }
 }
 
+/// Validated key naming a root in `storage/v2/index/`.
+///
+/// Distinct from [`ContentHash`] so lookup keys and object/manifest digests
+/// cannot be swapped at call sites.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct LookupKey(ContentHash);
+
+impl LookupKey {
+    pub(crate) fn from_hash(hash: ContentHash) -> Self {
+        let mut hasher = blake3::Hasher::new_derive_key("cargo.lookup.v1");
+        hasher.update(&hash.0);
+        Self(hasher.finalize().into())
+    }
+
+    pub(crate) fn as_hash(self) -> ContentHash {
+        self.0
+    }
+}
+
+impl FromStr for LookupKey {
+    type Err = InvalidContentHash;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        ContentHash::from_hex(s).map(Self)
+    }
+}
+
+impl fmt::Display for LookupKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl fmt::Debug for LookupKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "LookupKey({})", self.0.to_hex().as_str())
+    }
+}
+
+/// A portable path relative to one of a build's well-known roots, serialized
+/// losslessly as raw path bytes.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub(crate) enum RootedPath {
+    /// Relative to the build directory (`target/`).
+    Build(Vec<u8>),
+    /// Relative to the package root (directory containing `Cargo.toml`).
+    Pkg(Vec<u8>),
+    /// Relative to the workspace root.
+    Ws(Vec<u8>),
+    /// Relative to the `index`-th build script dependency's `OUT_DIR`.
+    BuildScriptOut { index: usize, rel: Vec<u8> },
+}
+
+/// Observed state of an input path recorded in a [`Candidate`](super::store::Candidate).
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub(crate) enum InputDigest {
+    /// The watched path did not exist on disk.
+    Absent,
+    /// Regular file matching the given BLAKE3 content hash.
+    Blake3(ContentHash),
+    /// Directory tree whose sorted relative paths and file hashes match the
+    /// given BLAKE3 digest.
+    DirTree(ContentHash),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,9 +241,34 @@ mod tests {
         let json = serde_json::to_string(&hash).unwrap();
         assert_eq!(serde_json::from_str::<ContentHash>(&json).unwrap(), hash);
 
+        let key = LookupKey::from_hash(hash);
+        assert_ne!(key.to_string(), hex);
+        assert_eq!(LookupKey::from_str(&key.to_string()).unwrap(), key);
+
         assert!(ContentHash::from_hex("").is_err());
         assert!(ContentHash::from_hex("abcd").is_err());
         assert!(ContentHash::from_hex(&hex.to_uppercase()).is_err());
         assert!(ContentHash::from_hex(&format!("{}z", &hex[..63])).is_err());
+    }
+
+    #[test]
+    fn rooted_path_and_input_digest_round_trip() {
+        let p = RootedPath::Pkg(b"src/lib.rs".to_vec());
+        let json = serde_json::to_string(&p).unwrap();
+        let back: RootedPath = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, p);
+
+        let d = InputDigest::DirTree(ContentHash::of_bytes(b"tree"));
+        assert_eq!(
+            serde_json::from_str::<InputDigest>(&serde_json::to_string(&d).unwrap()).unwrap(),
+            d
+        );
+        assert_eq!(
+            serde_json::from_str::<InputDigest>(
+                &serde_json::to_string(&InputDigest::Absent).unwrap()
+            )
+            .unwrap(),
+            InputDigest::Absent
+        );
     }
 }

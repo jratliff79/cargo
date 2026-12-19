@@ -7,9 +7,18 @@
 //! Older collectors ignore this version directory. Keep the old data separate
 //! since those collectors do not honor the lock.
 
+#[allow(dead_code, reason = "lookup keys are constructed by cache clients")]
 pub(crate) mod keys;
+#[allow(dead_code, reason = "index paths are used by cache clients")]
 pub(crate) mod layout;
 pub(crate) mod locking;
+#[allow(
+    dead_code,
+    reason = "private named-root APIs are used by optional cache clients"
+)]
+pub(crate) mod store;
+#[allow(dead_code, reason = "tree snapshots have no production client yet")]
+mod tree;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -23,7 +32,6 @@ use walkdir::WalkDir;
 use self::keys::ContentHash;
 use self::layout::SharedStorageLayout;
 use crate::CargoResult;
-
 use crate::ops::CleanContext;
 use crate::workspace::gc::GcOpts;
 
@@ -38,11 +46,6 @@ pub fn collect(root: &Path, opts: &GcOpts, clean: &mut CleanContext<'_>) -> Carg
         tracing::debug!("shared storage in use, skipping collection");
         return Ok(());
     };
-    // Refuse to collect if another version has created named roots whose
-    // reachability this collector cannot determine.
-    if layout.root.join("index").try_exists()? {
-        return Ok(());
-    }
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     let cutoff = opts
         .max_shared_storage_age
@@ -53,7 +56,18 @@ pub fn collect(root: &Path, opts: &GcOpts, clean: &mut CleanContext<'_>) -> Carg
 struct Root {
     used: u128,
     path: PathBuf,
-    hash: ContentHash,
+    kind: RootKind,
+}
+
+enum RootKind {
+    Build(ContentHash),
+    Named,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Record {
+    Object(ContentHash),
+    Manifest(ContentHash),
 }
 
 /// Retain complete roots in descending last-use order. Charge each object
@@ -72,10 +86,41 @@ fn garbage(
     }
     for (hash, path) in entries(&layout.build_index)? {
         let used = std::str::from_utf8(&read_limited(&path, 40)?)?.parse()?;
-        roots.push(Root { used, path, hash });
+        roots.push(Root {
+            used,
+            path,
+            kind: RootKind::Build(hash),
+        });
+    }
+    for path in entries_with_suffix(&layout.index, ".json")?.into_values() {
+        let used = path
+            .symlink_metadata()?
+            .modified()?
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        roots.push(Root {
+            used,
+            path,
+            kind: RootKind::Named,
+        });
     }
     roots.sort_unstable_by(|a, b| b.used.cmp(&a.used).then_with(|| a.path.cmp(&b.path)));
-    let objects = entries(&layout.objects)?;
+    // The exclusive store lock rules out active index writers.
+    let locks = layout.index_locks.parent().unwrap();
+    if locks.try_exists()? {
+        check_directory(locks)?;
+        remove.extend(entries_with_suffix(&layout.index_locks, ".lock")?.into_values());
+    }
+    let mut objects: BTreeMap<_, _> = entries(&layout.objects)?
+        .into_iter()
+        .map(|(h, p)| (Record::Object(h), p))
+        .collect();
+    objects.extend(
+        entries(&layout.manifests)?
+            .into_iter()
+            .map(|(h, p)| (Record::Manifest(h), p)),
+    );
     let mut live = BTreeSet::new();
     let mut remaining = limit.unwrap_or(u64::MAX);
     for root in roots {
@@ -83,7 +128,10 @@ fn garbage(
             remove.push(root.path);
             continue;
         }
-        let closure = build_objects(layout, root.hash)?;
+        let closure = match root.kind {
+            RootKind::Build(hash) => build_objects(layout, hash)?,
+            RootKind::Named => named_objects(layout, &root.path)?,
+        };
         let mut budget = remaining;
         let mut fits = true;
         if limit.is_some() {
@@ -124,23 +172,49 @@ struct UnitOutputEntry {
     objects: BTreeMap<String, ContentHash>,
 }
 
-fn build_objects(
-    layout: &SharedStorageLayout,
-    hash: ContentHash,
-) -> CargoResult<BTreeSet<ContentHash>> {
-    let mut live = BTreeSet::from([hash]);
+fn build_objects(layout: &SharedStorageLayout, hash: ContentHash) -> CargoResult<BTreeSet<Record>> {
+    let mut live = BTreeSet::from([Record::Object(hash)]);
     if let Some(manifest) = read_object::<BuildManifest>(layout, hash)? {
         for hash in manifest.unit_outputs {
-            live.insert(hash);
+            live.insert(Record::Object(hash));
             if let Some(output) = read_object::<UnitOutputEntry>(layout, hash)? {
-                live.extend(output.objects.into_values());
+                live.extend(output.objects.into_values().map(Record::Object));
             }
         }
     }
     Ok(live)
 }
 
+fn named_objects(layout: &SharedStorageLayout, path: &Path) -> CargoResult<BTreeSet<Record>> {
+    let mut live = BTreeSet::new();
+    let index = store::decode_index(&read_limited(path, store::MAX_INDEX)?)?;
+    for candidate in index.candidates {
+        let hash = candidate.entry;
+        if !live.insert(Record::Manifest(hash)) {
+            continue;
+        }
+        let bytes = match read_limited(&layout.manifest_path(hash), store::MAX_MANIFEST) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        if ContentHash::of_bytes(&bytes) == hash {
+            let manifest: store::ManifestFiles = store::decode_manifest(&bytes)?;
+            live.extend(
+                manifest
+                    .files
+                    .values()
+                    .map(|file| Record::Object(file.hash)),
+            );
+        }
+    }
+    Ok(live)
+}
+
 fn entries(dir: &Path) -> CargoResult<BTreeMap<ContentHash, PathBuf>> {
+    entries_with_suffix(dir, "")
+}
+
+fn entries_with_suffix(dir: &Path, extension: &str) -> CargoResult<BTreeMap<ContentHash, PathBuf>> {
     let mut entries = BTreeMap::new();
     if dir.try_exists()? {
         for entry in WalkDir::new(dir)
@@ -159,6 +233,7 @@ fn entries(dir: &Path) -> CargoResult<BTreeMap<ContentHash, PathBuf>> {
                 .and_then(|s| s.to_str())
                 && prefix.len() == 2
                 && let Some(suffix) = path.file_name().and_then(|s| s.to_str())
+                && let Some(suffix) = suffix.strip_suffix(extension)
                 && let Ok(hash) = ContentHash::from_hex(&format!("{prefix}{suffix}"))
             {
                 entries.insert(hash, path);
