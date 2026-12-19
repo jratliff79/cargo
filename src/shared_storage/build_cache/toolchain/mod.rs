@@ -1,6 +1,9 @@
 //! Include the libraries rustc can select implicitly. The host and each
 //! compilation target have their own library directory even in one build.
 
+#[cfg(target_os = "linux")]
+mod memo;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,6 +31,7 @@ impl Toolchains {
         cmd: &ProcessBuilder,
         sysroot: &Path,
         target_libdir: &Path,
+        storage: &Path,
     ) -> Option<ContentHash> {
         let tools = Toolchain {
             executable: paths::resolve_executable(Path::new(cmd.get_program())).ok()?,
@@ -39,13 +43,23 @@ impl Toolchains {
             .lock()
             .unwrap()
             .entry(tools)
-            .or_insert_with_key(Toolchain::digest)
+            .or_insert_with_key(|tools| tools.digest(storage))
     }
 }
 
 impl Toolchain {
-    fn digest(&self) -> Option<ContentHash> {
+    fn digest(&self, storage: &Path) -> Option<ContentHash> {
         let libraries = self.libraries()?;
+        #[cfg(target_os = "linux")]
+        if let Some(memo) = memo::Memo::open(storage, self, &libraries) {
+            return memo.digest(self, &libraries);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = storage;
+        self.hash_inputs(&libraries)
+    }
+
+    fn hash_inputs(&self, libraries: &[PathBuf]) -> Option<ContentHash> {
         let mut hash = KeyHasher::new("rustc-tools-v2");
         hash.field("sysroot", self.sysroot.as_os_str().as_encoded_bytes());
         hash.field(
@@ -58,7 +72,7 @@ impl Toolchain {
             hash.hash_field(
                 "library",
                 relative.as_os_str().as_encoded_bytes(),
-                file_digest(&path)?,
+                file_digest(path)?,
             );
         }
         Some(hash.finish_hash())
@@ -131,14 +145,14 @@ mod tests {
         fs::create_dir_all(&host).unwrap();
         let core = target.join("libcore.rlib");
         let cmd = ProcessBuilder::new(&rustc);
-        let digest = || Toolchains::default().digest(&cmd, root, &target);
+        let digest = || Toolchains::default().digest(&cmd, root, &target, root);
         for path in [&rustc, &driver, &core] {
             fs::write(path, "before").unwrap();
         }
         fs::write(host.join("libcore.rlib"), "host").unwrap();
         let tools = Toolchains::default();
-        let initial = tools.digest(&cmd, root, &target).unwrap();
-        assert_ne!(initial, tools.digest(&cmd, root, &host).unwrap());
+        let initial = tools.digest(&cmd, root, &target, root).unwrap();
+        assert_ne!(initial, tools.digest(&cmd, root, &host, root).unwrap());
         for path in [&rustc, &driver, &core] {
             fs::write(path, "change").unwrap();
             assert_ne!(initial, digest().unwrap());
@@ -167,7 +181,7 @@ mod tests {
         fs::write(&rustc, "compiler").unwrap();
         fs::write(root.join("lib/librustc_driver.so"), "driver").unwrap();
         let cmd = ProcessBuilder::new(&rustc);
-        let digest = || Toolchains::default().digest(&cmd, root, &target);
+        let digest = || Toolchains::default().digest(&cmd, root, &target, root);
         let link = target.join("libcore.rlib");
         let first = root.join("first");
         let second = root.join("second");

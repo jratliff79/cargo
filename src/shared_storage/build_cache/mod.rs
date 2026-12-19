@@ -3,6 +3,8 @@
 //! predicates from the compiler's dep-info can authorize reuse.
 
 mod dependencies;
+#[cfg(target_os = "linux")]
+mod file_identity;
 pub(crate) mod lease;
 pub(crate) mod script;
 mod stage;
@@ -310,10 +312,12 @@ impl Recipe {
             tracing::trace!("build cache bypass: dependency inputs not ready");
             return None;
         };
-        let compiler = self
-            .cache
-            .toolchains
-            .digest(cmd, &self.sysroot, &self.target_libdir)?;
+        let compiler = self.cache.toolchains.digest(
+            cmd,
+            &self.sysroot,
+            &self.target_libdir,
+            &self.cache.store.layout.root,
+        )?;
         let mut hash = KeyHasher::new("rustc-request-v1");
         hash.hash_field("index", b"", self.key.as_hash());
         hash.hash_field("compiler", b"", compiler);
