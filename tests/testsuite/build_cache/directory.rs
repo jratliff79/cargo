@@ -22,6 +22,10 @@ fn storage_directory_after_local_eviction() {
     };
     let local = paths::cargo_home().join("storage");
     build(&app("seed"))
+        .env("CARGO_LOG", "cargo::shared_storage=trace")
+        .with_stderr_contains("[..]build cache executing key=[..]")
+        .with_stderr_contains("[..]storage publication queued key=[..]")
+        .with_stderr_contains("[..]storage publication acknowledged key=[..]")
         .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
         .run();
     assert!(shared.join("cargo/v1/index").is_dir());
@@ -31,6 +35,9 @@ fn storage_directory_after_local_eviction() {
         .arg("--offline")
         .env("CARGO_LOG", "cargo::shared_storage=trace")
         .with_stderr_contains("[..]storage flush[..]index_reads: 1, index_writes: 0, blob_reads: [..]blob_writes: 0, [..]io_time: [..]")
+        .with_stderr_contains("[..]storage lookup started key=[..]")
+        .with_stderr_contains("[..]storage index imported key=[..]")
+        .with_stderr_contains("[..]build cache installed key=[..]")
         .with_stderr_contains("[..]build cache input hashed bytes=[..] elapsed=[..]")
         .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
         .with_stderr_contains("[RUNNING] [..]rustc --crate-name app [..]")

@@ -37,13 +37,22 @@ pub(crate) struct Outcomes {
     misses: AtomicUsize,
 }
 
-impl Outcomes {
-    pub(crate) fn hit(&self) {
-        self.hits.fetch_add(1, Ordering::Relaxed);
+/// Correlate speculative I/O with command admission without exposing command
+/// arguments, paths or environment values. One lookup can serve several jobs.
+pub(crate) struct Admission<'a> {
+    key: LookupKey,
+    outcomes: &'a Outcomes,
+}
+
+impl Admission<'_> {
+    pub(crate) fn hit(self) {
+        self.outcomes.hits.fetch_add(1, Ordering::Relaxed);
+        tracing::trace!(key = %self.key, "build cache installed");
     }
 
-    pub(crate) fn miss(&self) {
-        self.misses.fetch_add(1, Ordering::Relaxed);
+    pub(crate) fn miss(self) {
+        self.outcomes.misses.fetch_add(1, Ordering::Relaxed);
+        tracing::trace!(key = %self.key, "build cache executing");
     }
 }
 
@@ -119,7 +128,7 @@ impl UnitCache {
                         script::Recipe::prepare(runner, unit).map(|recipe| recipe.lookup_key())
                     })
                     .inspect(
-                        |_| tracing::trace!(target = %unit.target.name(), "build cache lookup"),
+                        |key| tracing::trace!(target = %unit.target.name(), %key, "build cache lookup"),
                     )
             });
             let jobs = runner.bcx.build_config.jobs;
@@ -695,12 +704,15 @@ pub(crate) enum Compilation {
 }
 
 impl Compilation {
-    pub(crate) fn outcomes(&self) -> &Outcomes {
+    pub(crate) fn outcomes(&self) -> Admission<'_> {
         let recipe = match self {
             Self::Ready(request) => &request.recipe,
             Self::Pipelined { recipe, .. } => recipe,
         };
-        &recipe.cache.compilations
+        Admission {
+            key: recipe.key,
+            outcomes: &recipe.cache.compilations,
+        }
     }
 
     pub(crate) fn stage(

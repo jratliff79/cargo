@@ -186,6 +186,7 @@ impl Outbox {
                     }
                     return Err(error);
                 }
+                tracing::trace!(key = %intent.key, "storage publication acknowledged");
                 return Ok(Delivery::Published);
             }
         }
@@ -222,7 +223,9 @@ impl Ready {
             })
             .is_err()
         {
-            tracing::debug!("could not import shared storage index");
+            tracing::debug!(key = %self.key, "could not import shared storage index");
+        } else {
+            tracing::trace!(key = %self.key, "storage index imported");
         }
     }
 }
@@ -471,6 +474,7 @@ impl Persistence {
         if let Some(outbox) = self.outbox.get()
             && let Some(path) = outbox.record(&Intent::new(key, candidate)?)?
         {
+            tracing::trace!(%key, "storage publication queued");
             // Wake the worker only on the transition to nonempty. A full
             // channel already guarantees a wakeup. The durable intent
             // survives shutdown even if no more messages are processed.
@@ -534,12 +538,16 @@ impl Lookups<'_> {
                 deadline: Some(self.deadline),
                 operations: 0,
             };
+            tracing::trace!(%key, "storage lookup started");
             match fetch(&mut transfer, self.store, key, self.interested) {
                 Ok(_) if self.expired() => {
                     totals.cancelled += 1;
                     break;
                 }
-                Ok(index) if index.candidates.is_empty() => totals.misses += 1,
+                Ok(index) if index.candidates.is_empty() => {
+                    tracing::trace!(%key, "storage lookup missed");
+                    totals.misses += 1;
+                }
                 Ok(index) => {
                     let ready = Ready { key, index };
                     if let Some(reply) = reply {
@@ -554,7 +562,7 @@ impl Lookups<'_> {
                 }
                 Err(error) => {
                     totals.failure(&error);
-                    tracing::debug!("storage lookup failed");
+                    tracing::debug!(%key, "storage lookup failed");
                 }
             }
         }

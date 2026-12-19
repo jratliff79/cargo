@@ -284,8 +284,11 @@ fn environment(cmd: &ProcessBuilder, parsed: &BuildOutput) -> Vec<CandidateEnv> 
 }
 
 impl Request {
-    pub(crate) fn outcomes(&self) -> &super::Outcomes {
-        &self.recipe.cache.scripts
+    pub(crate) fn outcomes(&self) -> super::Admission<'_> {
+        super::Admission {
+            key: self.recipe.key,
+            outcomes: &self.recipe.cache.scripts,
+        }
     }
 
     pub(crate) fn record(

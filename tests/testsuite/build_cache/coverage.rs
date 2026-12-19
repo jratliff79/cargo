@@ -90,7 +90,8 @@ fn prefetch_starts_with_runnable_dependencies() {
         .lines()
         .filter_map(|line| {
             line.split_once("build cache lookup target=")
-                .map(|(_, name)| name)
+                .and_then(|(_, fields)| fields.split_once(" key="))
+                .map(|(name, _)| name)
         })
         .collect();
     assert_eq!(lookups, ["leaf", "mid"]);
