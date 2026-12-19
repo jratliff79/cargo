@@ -124,6 +124,10 @@ fn fresh_registration_survives_skipped_directory() {
         with_dependency(locking, UserIntent::Build, |runner, unit, target| {
             let reference = runner.files().output_hash_path(unit);
             let storage = runner.files().shared_storage().unwrap();
+            crate::compiler::shared_storage::SharedStorage::write_test_output(
+                runner.files().out_dir(unit).join("libfoo.rlib"),
+                "artifact",
+            );
             let hash = storage
                 .insert_or_dedup_out_dir(&runner.files().out_dir(unit))
                 .unwrap();

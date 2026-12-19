@@ -91,7 +91,7 @@ impl UnitStorageMutation {
             TestUnitOutputs::BuildScriptRun | TestUnitOutputs::Diagnostics => return None,
             TestUnitOutputs::Unstored => None,
             TestUnitOutputs::Stored(storage) => Some(UnitOutputDedup {
-                out_dir: unit.out_dir.clone(),
+                outputs: StoredOutputs::Directory(unit.out_dir.clone()),
                 storage,
             }),
         };
@@ -108,9 +108,10 @@ impl UnitStorageMutation {
         let files = build_runner.files();
         Some(Self {
             reference: UnitOutputReference::new(files.output_hash_path(unit)),
-            dedup: files
-                .shared_storage()
-                .map(|storage| UnitOutputDedup::new(build_runner, unit, storage)),
+            dedup: files.shared_storage().and_then(|storage| {
+                StoredOutputs::for_unit(build_runner, unit)
+                    .map(|outputs| UnitOutputDedup { outputs, storage })
+            }),
         })
     }
 
@@ -127,15 +128,58 @@ impl UnitStorageMutation {
 
 /// How to store the output directory of a unit in shared storage.
 struct UnitOutputDedup {
-    out_dir: PathBuf,
+    outputs: StoredOutputs,
     storage: Arc<SharedStorage>,
 }
 
-impl UnitOutputDedup {
-    fn new(build_runner: &BuildRunner<'_, '_>, unit: &Unit, storage: Arc<SharedStorage>) -> Self {
-        Self {
-            out_dir: build_runner.files().out_dir(unit),
-            storage,
+#[derive(Debug)]
+enum StoredOutputs {
+    Directory(PathBuf),
+    RustdocJson(PathBuf),
+}
+
+impl StoredOutputs {
+    // Keep this in sync with CompilationFiles::output_dir and prepare_rustdoc.
+    // Ineligible modes may still have a reference from an earlier Cargo.
+    fn for_unit(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
+        if unit.mode.is_doc_scrape() || unit.mode.is_doc_test() || unit.artifact.is_true() {
+            // Scrapes also write to doc/, and artifact dependencies write outside out/.
+            return None;
+        }
+        let out = runner.files().out_dir(unit);
+        if unit.mode.is_doc() {
+            // HTML includes shared files under doc/. Only JSON has a single
+            // owned file, even when the package has several document targets.
+            return runner
+                .bcx
+                .build_config
+                .intent
+                .wants_doc_json_output()
+                .then(|| {
+                    Self::RustdocJson(out.join(format!("{}.json", unit.target.crate_name())))
+                });
+        }
+        // Rustc clears the output directory before each invocation. This
+        // includes host build script executables, but never script runs.
+        Some(Self::Directory(out))
+    }
+
+    fn matches(&self, entry: &crate::compiler::shared_storage::UnitOutputEntry) -> bool {
+        match self {
+            Self::Directory(_) => true,
+            Self::RustdocJson(path) => {
+                entry.objects.len() == 1
+                    && entry
+                        .objects
+                        .contains_key(std::path::Path::new(path.file_name().unwrap()))
+            }
+        }
+    }
+
+    fn store(&self, storage: &SharedStorage) -> CargoResult<String> {
+        match self {
+            Self::Directory(path) => storage.insert_or_dedup_out_dir(path),
+            Self::RustdocJson(path) => storage.insert_output_file(path),
         }
     }
 }
@@ -182,11 +226,11 @@ impl UnitStoragePublisher {
 
     #[tracing::instrument(skip_all)]
     pub(super) fn publish(self) -> CargoResult<UnitStoragePublicationOutcome> {
-        let UnitOutputDedup { out_dir, storage } = self.dedup;
-        let output_hash = match storage.insert_or_dedup_out_dir(&out_dir) {
+        let UnitOutputDedup { outputs, storage } = self.dedup;
+        let output_hash = match outputs.store(&storage) {
             Ok(output_hash) => output_hash,
             Err(err) => {
-                debug!(?out_dir, ?err, "failed to insert file into object storage");
+                debug!(?outputs, ?err, "failed to insert file into object storage");
                 return Ok(UnitStoragePublicationOutcome::DeduplicationFailed);
             }
         };
@@ -232,6 +276,9 @@ pub(in crate::compiler) fn prepare_fresh_storage(
     let Some(storage) = build_runner.files().shared_storage() else {
         return Ok(FreshStorage::default());
     };
+    let Some(outputs) = StoredOutputs::for_unit(build_runner, unit) else {
+        return Ok(FreshStorage::default());
+    };
     let read = UnitRead::require(build_runner, unit);
     let reference = UnitOutputReference::new(read.output_hash());
     debug!(
@@ -241,7 +288,8 @@ pub(in crate::compiler) fn prepare_fresh_storage(
 
     // Garbage collection may have removed the object since the last build.
     if let Lookup::Verified(hash) = reference.read()?
-        && let Lookup::Verified(_) = storage.verify_unit_output(hash)?
+        && let Lookup::Verified(entry) = storage.verify_unit_output(hash)?
+        && outputs.matches(&entry)
     {
         return Ok(FreshStorage {
             hash: Some(hash.to_string()),
@@ -255,8 +303,9 @@ pub(in crate::compiler) fn prepare_fresh_storage(
             FreshStoragePolicy::RegisterOnly
         }
     };
-    let repair = UnitStoragePublisher::for_fresh_miss(policy, reference, || {
-        UnitOutputDedup::new(build_runner, unit, storage)
+    let repair = UnitStoragePublisher::for_fresh_miss(policy, reference, || UnitOutputDedup {
+        outputs,
+        storage,
     });
     Ok(FreshStorage { hash: None, repair })
 }
@@ -336,7 +385,7 @@ mod tests {
                 || {
                     *recipes.lock().unwrap() += 1;
                     UnitOutputDedup {
-                        out_dir: unit.out_dir.clone(),
+                        outputs: StoredOutputs::Directory(unit.out_dir.clone()),
                         storage: Arc::clone(&storage),
                     }
                 },
@@ -384,7 +433,7 @@ mod tests {
         let publisher = || UnitStoragePublisher {
             reference: UnitOutputReference::new(unit.output_hash_path.clone()),
             dedup: UnitOutputDedup {
-                out_dir: unit.out_dir.clone(),
+                outputs: StoredOutputs::Directory(unit.out_dir.clone()),
                 storage: Arc::clone(&storage),
             },
         };

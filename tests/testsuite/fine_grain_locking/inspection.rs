@@ -180,7 +180,7 @@ fn shared_output_paths_are_classified() {
     let dir = unit_dir(&lib);
     assert_ne!(dir, unit_dir(&check));
     assert_ne!(lib, bin);
-    for path in ["out", "fingerprint/output-hash", ".lock"] {
+    for path in ["out", ".lock"] {
         assert_eq!(dir.join(path), unit_dir(&bin).join(path));
         assert!(dir.join(path).exists(), "{path}");
     }
@@ -192,11 +192,18 @@ fn shared_output_paths_are_classified() {
             })
             .count()
     };
+    // HTML documentation lives outside the unit directory. An old
+    // reference is ignored while fresh and removed by a dirty writer.
+    let reference = dir.join("fingerprint/output-hash");
+    assert!(!reference.exists());
+    fs::write(&reference, "0".repeat(64)).unwrap();
     let warm = doc();
-    assert_eq!(lookup_count(&warm), 1, "{warm}");
+    assert_eq!(lookup_count(&warm), 0, "{warm}");
+    assert!(reference.exists());
     std::fs::remove_file(bin).unwrap();
     let mixed = doc();
     assert_eq!(lookup_count(&mixed), 0, "{mixed}");
+    assert!(!reference.exists());
     // Only a protected writer can revalidate the unaffected sibling.
     let touches = mixed
         .lines()

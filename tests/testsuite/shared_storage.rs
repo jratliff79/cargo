@@ -85,7 +85,7 @@ fn should_deduplicate_basic_rustc_artifacts() {
         .file("src/lib.rs", "")
         .build();
 
-    let verify_files_deduplicated = || {
+    let verify_files_deduplicated = |check_link: fn(&Path, &Path)| {
         for extension in ["rlib", "rmeta"] {
             let artifact = p
                 .glob(&format!(
@@ -99,12 +99,11 @@ fn should_deduplicate_basic_rustc_artifacts() {
             let object = object(hash.as_str());
             assert!(object.is_file(), "missing object: {}", object.display());
             assert_eq!(t!(fs::read(&object)), contents);
-            assert_linked(&artifact, &object);
+            check_link(&artifact, &object);
         }
     };
 
-    // Build and verify the files are deduplicated.
-    // Then clean and reverify the files are deduplicated from the previous run.
+    // The initial installation can share the newly built files.
 
     p.cargo("build")
         .env("__CARGO_TEST_SHARED_STORAGE_FORCE_HARDLINK", "1")
@@ -112,7 +111,10 @@ fn should_deduplicate_basic_rustc_artifacts() {
         .masquerade_as_nightly_cargo(&["shared-object-storage"])
         .run();
 
-    verify_files_deduplicated();
+    verify_files_deduplicated(|artifact, stored| {
+        assert_linked(artifact, stored);
+        stored.move_into_the_past();
+    });
 
     p.cargo("clean").run();
 
@@ -122,7 +124,15 @@ fn should_deduplicate_basic_rustc_artifacts() {
         .masquerade_as_nightly_cargo(&["shared-object-storage"])
         .run();
 
-    verify_files_deduplicated();
+    // A new compilation can produce the same bytes with a different
+    // timestamp. It must keep its own inode in that case.
+    verify_files_deduplicated(|artifact, stored| {
+        assert!(!same_file::is_same_file(artifact, stored).unwrap());
+        assert!(
+            artifact.metadata().unwrap().modified().unwrap()
+                > stored.metadata().unwrap().modified().unwrap()
+        );
+    });
 }
 
 #[cargo_test]
@@ -577,4 +587,145 @@ fn with_hash() -> Redactions {
     redactions.insert("[HASH]", regex).unwrap();
 
     redactions
+}
+
+#[cargo_test(nightly, reason = "--output-format is unstable")]
+fn installed_objects_survive_doc_json_replacement() {
+    Package::new("bar", "1.0.0")
+        .file("src/lib.rs", "#[cfg(docsrs)] pub fn newly_documented() {}")
+        .publish();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+        [package]
+        name = "foo"
+        version = "0.1.0"
+        edition = "2021"
+        [dependencies]
+        bar = "1"
+    "#,
+        )
+        .file("src/lib.rs", "")
+        .build();
+    let doc = || {
+        let mut cmd = p.cargo(
+            "doc -p bar --no-deps --output-format json -Zunstable-options -Zshared-object-storage",
+        );
+        cmd.masquerade_as_nightly_cargo(&["rustdoc-output-format", "shared-object-storage"])
+            .env("__CARGO_TEST_SHARED_STORAGE_FORCE_HARDLINK", "1")
+            .env("CARGO_BUILD_BUILD_DIR", p.root().join("build"));
+        cmd
+    };
+    doc().run();
+    let output = p
+        .glob("build/debug/build/bar/*/out/bar.json")
+        .next()
+        .unwrap()
+        .unwrap();
+    let reference = output
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("fingerprint/output-hash");
+    let verify = || {
+        let bytes = fs::read(&output).unwrap();
+        let digest = blake3::hash(&bytes).to_string();
+        let hash = fs::read_to_string(&reference).unwrap();
+        let aggregate = fs::read(object(&hash)).unwrap();
+        assert_eq!(blake3::hash(&aggregate).to_string(), hash);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&aggregate).unwrap(),
+            serde_json::json!({"objects":{"bar.json":digest}})
+        );
+        assert_eq!(fs::read(object(&digest)).unwrap(), bytes);
+        object(&digest)
+    };
+    let stored = verify();
+    assert_linked(&output, &stored);
+    let original = fs::read_to_string(&stored).unwrap();
+    assert!(!original.contains("newly_documented"));
+    let foreign = output.with_file_name("other.json");
+    fs::write(&foreign, "unowned").unwrap();
+    doc().env("RUSTDOCFLAGS", "--cfg docsrs").run();
+    let replacement = verify();
+    assert_ne!(stored, replacement);
+    assert_linked(&output, &replacement);
+    assert!(!same_file::is_same_file(&output, &stored).unwrap());
+    assert!(
+        fs::read_to_string(&output)
+            .unwrap()
+            .contains("newly_documented")
+    );
+    assert_eq!(fs::read_to_string(&stored).unwrap(), original);
+    assert_eq!(fs::read_to_string(&foreign).unwrap(), "unowned");
+
+    // A rebuild can disable storage while an earlier link is still present.
+    // Rebuild twice to exercise both linked and private inputs.
+    let saved = fs::read(&replacement).unwrap();
+    for flags in ["", "--cfg docsrs"] {
+        p.cargo("doc -p bar --no-deps --output-format json -Zunstable-options")
+            .masquerade_as_nightly_cargo(&["rustdoc-output-format"])
+            .env("CARGO_BUILD_BUILD_DIR", p.root().join("build"))
+            .env("RUSTDOCFLAGS", flags)
+            .run();
+        assert!(!reference.exists());
+        assert!(!same_file::is_same_file(&output, &replacement).unwrap());
+        assert_eq!(fs::read(&replacement).unwrap(), saved);
+        assert_eq!(
+            fs::read_to_string(&output)
+                .unwrap()
+                .contains("newly_documented"),
+            !flags.is_empty()
+        );
+    }
+}
+
+#[cargo_test]
+fn storage_eligibility_follows_actual_outputs() {
+    Package::new("tool", "1.0.0")
+        .file("src/main.rs", "fn main() {}")
+        .publish();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+        [package]
+        name = "foo"
+        version = "0.1.0"
+        edition = "2021"
+        [dependencies]
+        tool = { version = "1", artifact = "bin" }
+    "#,
+        )
+        .file("src/lib.rs", "")
+        .build();
+
+    for _ in 0..2 {
+        p.cargo("build -Zbindeps -Zshared-object-storage")
+            .masquerade_as_nightly_cargo(&["bindeps", "shared-object-storage"])
+            .run();
+        assert!(
+            p.glob("target/debug/build/tool/*/artifact/bin/tool*")
+                .next()
+                .unwrap()
+                .unwrap()
+                .is_file()
+        );
+        // Neither the local library nor a dependency writing outside out/
+        // can publish the contents of the unit directory.
+        assert!(
+            p.glob("target/debug/build/*/*/fingerprint/output-hash")
+                .next()
+                .is_none()
+        );
+        let manifest = partitioned_hash(&partitioned_file("build-index"));
+        let bytes = fs::read(object(&manifest)).unwrap();
+        assert_eq!(blake3::hash(&bytes).to_string(), manifest);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({"unit_outputs":[]})
+        );
+    }
 }

@@ -70,27 +70,64 @@ impl SharedStorage {
     }
 
     pub fn insert_or_dedup_out_dir(&self, out_dir: &Path) -> CargoResult<String> {
-        let mut objects = BTreeMap::new();
-        for entry in walkdir::WalkDir::new(out_dir) {
-            let Ok(entry) = entry else {
-                continue;
-            };
-            if entry.file_type().is_file() {
-                let hash = self
-                    .insert_or_dedup_file(entry.path())?
-                    .to_hex()
-                    .to_string();
-                trace!(path = ?entry.path(), hash, "inserted file into object storage");
-                let path = entry.path().strip_prefix(out_dir)?.to_path_buf();
-                ensure!(
-                    valid_relative_path(&path),
-                    "invalid output path `{}`",
-                    path.display()
-                );
-                objects.insert(path, hash);
-            }
-        }
+        ensure!(
+            out_dir.symlink_metadata()?.is_dir(),
+            "expected output directory `{}`",
+            out_dir.display()
+        );
+        let entries = walkdir::WalkDir::new(out_dir)
+            .follow_root_links(false)
+            .into_iter()
+            .map(|entry| entry.map_err(io::Error::from));
+        self.insert_tree(out_dir, entries)
+    }
 
+    fn insert_tree(
+        &self,
+        out_dir: &Path,
+        entries: impl Iterator<Item = io::Result<walkdir::DirEntry>>,
+    ) -> CargoResult<String> {
+        let mut objects = BTreeMap::new();
+        for entry in entries {
+            let entry = entry.with_context(|| format!("failed to walk `{}`", out_dir.display()))?;
+            if entry.file_type().is_dir() {
+                continue;
+            }
+            ensure!(
+                entry.file_type().is_file(),
+                "unsupported output `{}`",
+                entry.path().display()
+            );
+            let path = entry.path().strip_prefix(out_dir)?.to_path_buf();
+            ensure!(
+                valid_relative_path(&path),
+                "invalid output path `{}`",
+                path.display()
+            );
+            let hash = self.insert_or_dedup_file(entry.path())?.to_string();
+            trace!(path = ?entry.path(), hash, "inserted file into object storage");
+            objects.insert(path, hash);
+        }
+        self.store_output(objects)
+    }
+
+    /// Rustdoc JSON targets can share a directory. Publish only the declared file.
+    pub(super) fn insert_output_file(&self, path: &Path) -> CargoResult<String> {
+        let name = PathBuf::from(path.file_name().unwrap());
+        ensure!(
+            valid_relative_path(&name)
+                && path.parent().unwrap().symlink_metadata()?.is_dir()
+                && path.symlink_metadata()?.is_file(),
+            "invalid output `{}`",
+            path.display()
+        );
+        let hash = self.insert_or_dedup_file(path)?.to_string();
+        self.store_output(BTreeMap::from([(name, hash)]))
+    }
+
+    fn store_output(&self, objects: BTreeMap<PathBuf, String>) -> CargoResult<String> {
+        // All eligible compiler modes produce at least one output.
+        ensure!(!objects.is_empty(), "no compiler outputs to store");
         let buf = serde_json::to_vec(&UnitOutputEntry { objects })?;
         let digest = self.store_bytes(&buf)?;
         Ok(digest.to_string())
@@ -292,6 +329,14 @@ impl SharedStorage {
                 .set_modified(metadata.modified()?);
             std::fs::set_times(&staged, times)?;
         } else {
+            // A hard link cannot carry independent permissions or timestamps.
+            // Keep the private copy if linking would change its metadata.
+            let stored = storage_path.symlink_metadata()?;
+            if stored.permissions() != metadata.permissions()
+                || stored.modified()? != metadata.modified()?
+            {
+                return Ok(());
+            }
             std::fs::hard_link(storage_path, &staged)?;
         }
         #[cfg(target_os = "linux")]
@@ -421,6 +466,9 @@ impl UnitOutputEntry {
         if serde_json::to_vec(&entry).ok()? != bytes {
             return None;
         }
+        if entry.objects.is_empty() {
+            return None;
+        }
         for (path, hash) in &entry.objects {
             if hash.len() != 64
                 || !hash
@@ -487,6 +535,65 @@ mod tests {
         std::os::unix::fs::symlink(root.path(), partition).unwrap();
         assert!(storage.save_build_outputs(&hashes).is_err());
         assert!(!root.path().join(timestamp.file_name().unwrap()).exists());
+    }
+
+    #[test]
+    fn traversal_failure_never_publishes_partial_output() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = SharedStorage::for_test(root.path());
+        let out = root.path().join("out");
+        assert!(storage.insert_or_dedup_out_dir(&out).is_err());
+        fs::create_dir_all(out.join("nested")).unwrap();
+        assert!(storage.insert_or_dedup_out_dir(&out).is_err());
+        SharedStorage::write_test_output(out.join("a"), "first");
+        SharedStorage::write_test_output(out.join("nested/b"), "second");
+        let entries = walkdir::WalkDir::new(&out)
+            .sort_by_file_name()
+            .into_iter()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                if entry.path().ends_with("nested/b") {
+                    Err(io::Error::from(ErrorKind::PermissionDenied))
+                } else {
+                    Ok(entry)
+                }
+            });
+        let error = storage.insert_tree(&out, entries).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            ErrorKind::PermissionDenied
+        );
+        let first = blake3::hash(b"first").to_string();
+        assert!(storage.layout.object(&first).exists());
+        let partial = serde_json::to_vec(&serde_json::json!({"objects":{"a":first}})).unwrap();
+        assert!(
+            !storage
+                .layout
+                .object(&blake3::hash(&partial).to_hex())
+                .exists()
+        );
+        #[cfg(unix)]
+        {
+            let link = out.join("foreign");
+            std::os::unix::fs::symlink(root.path(), &link).unwrap();
+            assert!(storage.insert_or_dedup_out_dir(&out).is_err());
+            assert!(storage.insert_or_dedup_out_dir(&link).is_err());
+            fs::remove_file(link).unwrap();
+        }
+        let hash = storage.insert_or_dedup_out_dir(&out).unwrap();
+        let bytes = fs::read(storage.layout.object(&hash)).unwrap();
+        assert_eq!(hash, blake3::hash(&bytes).to_string());
+        let entry: UnitOutputEntry = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            entry.objects,
+            BTreeMap::from([
+                (PathBuf::from("a"), first),
+                (
+                    PathBuf::from("nested").join("b"),
+                    blake3::hash(b"second").to_string()
+                ),
+            ])
+        );
     }
 
     #[test]

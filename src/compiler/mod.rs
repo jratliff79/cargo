@@ -1253,6 +1253,8 @@ fn rustdoc(
 
     let crate_name = unit.target.crate_name();
     let is_json_output = build_runner.bcx.build_config.intent.wants_doc_json_output();
+    let out_dir = build_runner.files().out_dir(unit);
+    let outputs = build_runner.outputs(unit)?;
     let doc_dir = build_runner.files().output_dir(unit);
     // Create the documentation directory ahead of time as rustdoc currently has
     // a bug where concurrent invocations will race to create this directory if
@@ -1334,6 +1336,15 @@ fn rustdoc(
                 if !failed_scrape_units.contains(metadata) {
                     rustdoc.arg("--with-examples").arg(output_path);
                 }
+            }
+        }
+
+        // Rustdoc overwrites outputs in place. Detach any hard links left by
+        // previous builds, including when storage is disabled this time.
+        // Other targets can share this directory.
+        for output in outputs.iter() {
+            if output.path.starts_with(&out_dir) {
+                remove_stale_file(&output.path)?;
             }
         }
 

@@ -2050,6 +2050,29 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unsupported_output_keeps_compiler_result_without_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(SharedStorage::for_test(dir.path()));
+        let unit = TestUnit::new(dir.path());
+        fs::write(&unit.output_hash_path, "0".repeat(64)).unwrap();
+        let link = unit.out_dir.join("foreign");
+        let messages = build(&unit, &storage, move || {
+            std::os::unix::fs::symlink("missing", link).unwrap();
+        });
+        assert!(matches!(
+            &messages[..],
+            [Message::Finish(_, Artifact::All, Ok(None))]
+        ));
+        assert!(!unit.output_hash_path.exists());
+        assert_eq!(fs::read_to_string(&unit.hash_path).unwrap().len(), 16);
+        assert_eq!(
+            fs::read(unit.out_dir.join("libfoo.rlib")).unwrap(),
+            b"artifact"
+        );
+    }
+
     #[test]
     fn storage_registration_requires_fingerprint() {
         let dir = tempfile::tempdir().unwrap();
