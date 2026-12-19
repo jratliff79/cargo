@@ -31,8 +31,23 @@ fn storage_directory_after_local_eviction() {
         .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
         .run();
     assert!(shared.join("cargo/v1/index").is_dir());
-    local.rm_rf();
     let consumer = app("consumer");
+    let gc = || {
+        let mut cmd = consumer.cargo("clean gc -Zgc -Zshared-object-storage");
+        cmd.masquerade_as_nightly_cargo(&["gc", "shared-object-storage"]);
+        cmd
+    };
+    gc().arg("--max-shared-storage-size=0")
+        .arg("--dry-run")
+        .run();
+    gc().arg("--storage-report")
+        .with_stdout_contains(r#"[..]"named_roots":1,[..]"#)
+        .run();
+    gc().arg("--max-shared-storage-size=0").run();
+    gc().arg("--storage-report")
+        .with_stdout_contains(r#"[..]"named_roots":0,[..]"content_bytes":0[..]"#)
+        .run();
+    // The provider must still supply the dependency after local collection.
     build(&consumer)
         .arg("--offline")
         .env("CARGO_LOG", "cargo::shared_storage=trace")
@@ -98,6 +113,17 @@ fn project_cannot_select_storage_directory() {
         .masquerade_as_nightly_cargo(&["build-cache"])
         .with_status(101)
         .with_stderr_contains("[ERROR] storage.build-cache-wait must be configured by the user")
+        .run();
+    p.change_file(
+        ".cargo/config.toml",
+        "[storage]\nbuild-cache-host-link-id = 'project'\n",
+    );
+    p.cargo("build -Zbuild-cache")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] storage.build-cache-host-link-id must be configured by the user",
+        )
         .run();
     p.change_file(".cargo/config.toml", "");
     p.cargo("build -Zbuild-cache --config storage.build-cache-wait=0")
