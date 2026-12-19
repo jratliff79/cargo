@@ -101,7 +101,10 @@ impl Request {
             let InputDigest::Blake3(digest) = &file.digest else {
                 anyhow::bail!("invalid source digest");
             };
-            anyhow::ensure!(self.sources.get(relative) == Some(digest), "unknown source");
+            anyhow::ensure!(
+                self.sources.files.get(relative) == Some(digest),
+                "unknown source"
+            );
             let input = self.recipe.package.join(relative);
             let input = if self.recipe.source.is_relative() {
                 input.strip_prefix(&self.recipe.cwd)?

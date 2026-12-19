@@ -520,7 +520,7 @@ impl Recipe {
             hash.field("output", name.as_os_str().as_encoded_bytes());
         }
         let sources = package_snapshot(&self.package)?;
-        for (path, digest) in &sources {
+        for (path, digest) in &sources.files {
             hash.hash_field("source", path.as_os_str().as_encoded_bytes(), *digest);
         }
         Some(Request {
@@ -618,17 +618,20 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
 }
 
 fn file_digest(path: &Path) -> Option<ContentHash> {
-    digest_with_buffer(path, &mut [0; 64 * 1024])
+    digest_with_buffer(fs::File::open(path).ok()?, &mut [0; 64 * 1024])
 }
 
-fn digest_with_buffer(path: &Path, buffer: &mut [u8]) -> Option<ContentHash> {
+fn digest_with_buffer(file: fs::File, buffer: &mut [u8]) -> Option<ContentHash> {
+    Some(hash_input(file, buffer)?.finalize().into())
+}
+
+fn hash_input(file: fs::File, buffer: &mut [u8]) -> Option<blake3::Hasher> {
     let started = tracing::enabled!(tracing::Level::TRACE).then(std::time::Instant::now);
-    let file = fs::File::open(path).ok()?;
     let hasher = super::store::copy_and_hash(file, io::sink(), buffer).ok()?;
     if let Some(started) = started {
         tracing::trace!(bytes = hasher.count(), elapsed = ?started.elapsed(), "build cache input hashed");
     }
-    Some(hasher.finalize().into())
+    Some(hasher)
 }
 
 // Cargo's explicit linker and link flags are rejected by hash_arguments.
@@ -670,12 +673,31 @@ fn hash_linker(hash: &mut KeyHasher, cmd: &ProcessBuilder, sysroot: &Path) -> Op
     Some(())
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct PackageSources {
+    files: BTreeMap<PathBuf, ContentHash>,
+    large_files: BTreeMap<PathBuf, u64>,
+}
+
 /// Capture the entire unpacked package before invoking rustc. This covers
 /// newly discovered reads, deletions and changes to shadowing module paths.
-fn package_snapshot(root: &Path) -> Option<BTreeMap<PathBuf, ContentHash>> {
+fn package_snapshot(root: &Path) -> Option<PackageSources> {
     // The checkout's administrative files contain machine-local data. A
     // compiler read there cannot be recorded because it won't have a digest.
-    snapshot(root, package_entry)
+    let mut sources = PackageSources::default();
+    visit_inputs(root, package_entry, |relative, file, buffer| {
+        let hasher = hash_input(file, buffer)?;
+        if hasher.count() >= 64 * 1024 {
+            sources
+                .large_files
+                .insert(relative.to_owned(), hasher.count());
+        }
+        sources
+            .files
+            .insert(relative.to_owned(), hasher.finalize().into());
+        Some(())
+    })?;
+    Some(sources)
 }
 
 fn package_entry(entry: &walkdir::DirEntry) -> bool {
@@ -687,7 +709,8 @@ fn snapshot(
     include: impl FnMut(&walkdir::DirEntry) -> bool,
 ) -> Option<BTreeMap<PathBuf, ContentHash>> {
     let mut sources = BTreeMap::new();
-    visit_inputs(root, include, |relative, digest| {
+    visit_inputs(root, include, |relative, file, buffer| {
+        let digest = digest_with_buffer(file, buffer)?;
         sources.insert(relative.to_owned(), digest);
         Some(())
     })?;
@@ -696,19 +719,29 @@ fn snapshot(
 
 /// Re-read the tree without allocating a second map. Stop on the first
 /// addition or changed input. The final count also catches deletions.
-fn unchanged_inputs(root: &Path, expected: &BTreeMap<PathBuf, ContentHash>) -> bool {
-    visit_inputs(root, package_entry, |relative, digest| {
-        (expected.get(relative)? == &digest).then_some(())
-    }) == Some(expected.len())
+fn unchanged_inputs(root: &Path, expected: &PackageSources) -> bool {
+    visit_inputs(root, package_entry, |relative, file, buffer| {
+        let digest = expected.files.get(relative)?;
+        // Reject a resized large input before rereading it. Metadata alone
+        // cannot prove equality. A writer with an existing writable mapping
+        // can change bytes without another timestamp update.
+        if let Some(&size) = expected.large_files.get(relative)
+            && file.metadata().ok()?.len() != size
+        {
+            tracing::trace!("build cache input size changed");
+            return None;
+        }
+        (*digest == digest_with_buffer(file, buffer)?).then_some(())
+    }) == Some(expected.files.len())
 }
 
 fn visit_inputs(
     root: &Path,
     include: impl FnMut(&walkdir::DirEntry) -> bool,
-    mut visit: impl FnMut(&Path, ContentHash) -> Option<()>,
+    mut visit: impl FnMut(&Path, fs::File, &mut [u8]) -> Option<()>,
 ) -> Option<usize> {
     // Avoid clearing a large buffer for each file in packages with many
-    // small modules. Every validation still reads the complete contents.
+    // small modules.
     let mut buffer = vec![0; 64 * 1024];
     let mut count = 0;
     for entry in walkdir::WalkDir::new(root)
@@ -727,7 +760,7 @@ fn visit_inputs(
         if relative.to_str()?.contains(['\n', '\r']) {
             return None;
         }
-        visit(relative, digest_with_buffer(entry.path(), &mut buffer)?)?;
+        visit(relative, fs::File::open(entry.path()).ok()?, &mut buffer)?;
         count += 1;
     }
     Some(count)
@@ -738,7 +771,7 @@ pub(crate) enum Compilation {
     Pipelined {
         recipe: Recipe,
         metadata: ContentHash,
-        sources: BTreeMap<PathBuf, ContentHash>,
+        sources: PackageSources,
     },
 }
 
@@ -781,7 +814,7 @@ impl Compilation {
                 let Some(request) = recipe.ready(cmd) else {
                     return Ok(None);
                 };
-                if request.sources != sources
+                if request.sources.files != sources.files
                     || request.recipe.dependencies.metadata() != Some(metadata)
                 {
                     return Ok(None);
@@ -798,7 +831,7 @@ pub(crate) struct Request {
     recipe: Recipe,
     dependencies: ContentHash,
     digest: ContentHash,
-    sources: BTreeMap<PathBuf, ContentHash>,
+    sources: PackageSources,
 }
 
 /// Only a known path-free report may be replayed across worktrees.
@@ -918,7 +951,7 @@ impl Request {
             let Ok(relative) = path.strip_prefix(&recipe.package) else {
                 return Ok(None);
             };
-            let Some(digest) = self.sources.get(relative) else {
+            let Some(digest) = self.sources.files.get(relative) else {
                 return Ok(None);
             };
             inputs.push(CandidateFile {
@@ -1121,7 +1154,7 @@ mod tests {
         fs::write(root.join("empty"), "").unwrap();
         let expected = package_snapshot(root).unwrap();
         assert_eq!(
-            expected[Path::new("module.rs")],
+            expected.files[Path::new("module.rs")],
             ContentHash::of_bytes(&bytes)
         );
         assert!(unchanged_inputs(root, &expected));
@@ -1135,6 +1168,27 @@ mod tests {
     }
 
     #[test]
+    fn restored_mtime_does_not_hide_large_package_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input");
+        fs::write(&path, vec![1; 128 * 1024]).unwrap();
+        let mtime = path.metadata().unwrap().modified().unwrap();
+        let expected = package_snapshot(dir.path()).unwrap();
+        assert!(unchanged_inputs(dir.path(), &expected));
+        assert_eq!(expected.large_files[Path::new("input")], 128 * 1024);
+        fs::write(&path, vec![2; 256 * 1024]).unwrap();
+        assert!(!unchanged_inputs(dir.path(), &expected));
+        fs::write(&path, vec![2; 128 * 1024]).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert!(!unchanged_inputs(dir.path(), &expected));
+    }
+
+    #[test]
     fn changed_package_bytes_change_identity() {
         let tmp = tempfile::tempdir().unwrap();
         let package = tmp.path().join("pkg");
@@ -1142,6 +1196,6 @@ mod tests {
         fs::write(package.join("input"), "one").unwrap();
         let before = package_snapshot(&package).unwrap();
         fs::write(package.join("input"), "two").unwrap();
-        assert_ne!(before, package_snapshot(&package).unwrap());
+        assert_ne!(before.files, package_snapshot(&package).unwrap().files);
     }
 }
