@@ -45,6 +45,17 @@ fn setting(gctx: &GlobalContext, key: &[&str]) -> CargoResult<Option<String>> {
     Ok(Some(value.val))
 }
 
+/// A script or macro may link native inputs that rustc does not list in
+/// dep-info. Only the user can vouch for their immutable environment.
+pub(crate) fn host_link_id(gctx: &GlobalContext) -> CargoResult<Option<String>> {
+    let id = setting(gctx, &["storage", "build-cache-host-link-id"])?;
+    ensure!(
+        id.as_ref().is_none_or(|value| !value.trim().is_empty()),
+        "storage.build-cache-host-link-id cannot be empty"
+    );
+    Ok(id)
+}
+
 fn path(gctx: &GlobalContext, key: &[&str]) -> CargoResult<Option<PathBuf>> {
     let Some(value) = setting(gctx, key)? else {
         return Ok(None);

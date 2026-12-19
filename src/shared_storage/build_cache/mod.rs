@@ -60,6 +60,7 @@ impl Admission<'_> {
 }
 
 pub(crate) struct UnitCache {
+    host_link_id: Option<String>,
     excluded: BTreeSet<String>,
     compilations: Outcomes,
     scripts: Outcomes,
@@ -88,6 +89,7 @@ impl Drop for UnitCache {
 impl UnitCache {
     pub(crate) fn new(store: Arc<Store>, gctx: &GlobalContext) -> CargoResult<Self> {
         Ok(Self {
+            host_link_id: super::tier::host_link_id(gctx)?,
             excluded: gctx
                 .get::<Option<Vec<String>>>(["storage", "build-cache-exclude"])?
                 .unwrap_or_default()
@@ -347,6 +349,14 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     } else {
         return Err(Bypass::SourceKind);
     };
+    if product != Product::Library {
+        let id = runner
+            .unit_cache
+            .as_ref()
+            .and_then(|cache| cache.host_link_id.as_deref())
+            .ok_or(Bypass::NativeLinks)?;
+        key.str_field("host-link-id", id);
+    }
     match product {
         Product::Library => {}
         Product::BuildScript => key.str_field("product", "build-script"),
@@ -381,19 +391,32 @@ impl Product {
             return Some(Self::Library);
         }
         // Linked host products have different output and tool requirements.
-        // Start with dependency-free compilations and the default GNU toolchain.
+        // Only link completed Rust libraries with the default GNU toolchain.
         if unit.mode != CompileMode::Build
             || !unit.kind.is_host()
             || unit.profile.debuginfo.is_turned_on()
             || runner.bcx.rustc().host.as_str() != "x86_64-unknown-linux-gnu"
-            || !runner.unit_deps(unit).is_empty()
             || !matches!(unit.profile.trim_paths, TomlTrimPaths::All)
         {
             return None;
         }
+        // Reject native links and custom code generation throughout the graph.
+        // A build script below a library can also supply implicit link inputs.
+        for dep in dependencies::producers(runner, unit)? {
+            if dep.mode != CompileMode::Build
+                || dep.pkg.manifest().links().is_some()
+                || !dep.rustflags.is_empty()
+                || !dep.profile.rustflags.is_empty()
+                || dep.profile.codegen_backend.is_some()
+                || runner.bcx.extra_args_for(dep).is_some()
+            {
+                return None;
+            }
+        }
         if unit.target.is_custom_build() {
             Some(Self::BuildScript)
-        } else if unit.target.proc_macro()
+        } else if runner.unit_deps(unit).is_empty()
+            && unit.target.proc_macro()
             && matches!(
                 unit.target.rustc_crate_types().as_slice(),
                 [CrateType::ProcMacro]

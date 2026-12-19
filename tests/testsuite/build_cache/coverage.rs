@@ -8,7 +8,7 @@
 //! | Explicit target | Object trimming without debuginfo | Changed profile or target |
 //! | Transitive dependencies | Finished leaf outputs | Changed bytes or metadata only so far |
 //! | Build script | Same stdout and generated files | Changed directives, files or missing evidence |
-//! | Build script executable | Standalone host compilation | Changed source or toolchain |
+//! | Build script executable | Completed Rust libraries | Changed source, artifact or toolchain |
 //! | Procedural macro | Standalone host compilation | Expansion in consumers |
 //! | Other targets | Never | Binaries, docs and script runs |
 
@@ -407,6 +407,8 @@ fn build_script_compilation_is_separate_from_execution() {
         ("producer", 0, 42),
         ("consumer", 0, 17),
         ("changed", 1, 17),
+        ("unknown", 0, 17),
+        ("new_link_inputs", 0, 17),
         ("custom", 0, 17),
         ("repeated", 0, 17),
     ] {
@@ -430,6 +432,14 @@ fn build_script_compilation_is_separate_from_execution() {
             .arg("--config")
             .arg("profile.dev.debug=false")
             .env("INPUT", input.to_string());
+        if root != "unknown" {
+            let id = if root == "new_link_inputs" {
+                "changed"
+            } else {
+                "fixture"
+            };
+            cmd.env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", id);
+        }
         if matches!(root, "custom" | "repeated") {
             cmd.env("LIBRARY_PATH", p.root().with_file_name("native"));
         }
@@ -474,6 +484,7 @@ fn proc_macro_compilation_preserves_expansion() {
             .arg("--config")
             .arg("profile.dev.debug=false")
             .env("INPUT", input.to_string());
+        cmd.env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture");
         if root == "consumer" {
             cmd.with_stderr_does_not_contain(LEAF);
         } else {
@@ -526,6 +537,70 @@ fn object_trimming_with_explicit_target() {
         let bin = out.join("debug").join(p.bin("app").file_name().unwrap());
         p.process(bin)
             .with_stdout_data(&format!("42 [ROOT]/{root}\n"))
+            .run();
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn add_helpers(p: &Project, section: &str, value: u32) {
+    p.change_file(
+        "leaf/Cargo.toml",
+        &(p.read_file("leaf/Cargo.toml")
+            + &format!("\n[{section}]\nhelper = {{ path = \"../helper\" }}\n")),
+    );
+    p.change_file(
+        "helper/Cargo.toml",
+        r#"
+        [package]
+        name = "helper"
+        version = "0.1.0"
+        edition = "2021"
+        [dependencies]
+        base = { path = "../base" }
+    "#,
+    );
+    p.change_file(
+        "helper/src/lib.rs",
+        "pub fn value() -> u32 { base::value() }",
+    );
+    p.change_file(
+        "base/Cargo.toml",
+        "[package]\nname = \"base\"\nversion = \"0.1.0\"\n",
+    );
+    p.change_file(
+        "base/src/lib.rs",
+        &format!("pub fn value() -> u32 {{ {value} }}"),
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn build_script_tracks_transitive_build_dependencies() {
+    const SCRIPT: &str = "[RUNNING] [..]rustc --crate-name build_script_build [..]";
+    for (root, value) in [("producer", 42), ("consumer", 42), ("changed", 17)] {
+        let p = fixture(
+            root,
+            r#"pub fn value()->u32 {env!("RESULT").parse().unwrap()}"#,
+        );
+        add_helpers(&p, "build-dependencies", value);
+        p.change_file(
+            "leaf/build.rs",
+            r#"fn main() { println!("cargo:rustc-env=RESULT={}", helper::value()); }"#,
+        );
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .arg("--config")
+            .arg("profile.dev.debug=false");
+        cmd.env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture");
+        if root == "consumer" {
+            cmd.with_stderr_does_not_contain(SCRIPT);
+        } else {
+            cmd.with_stderr_contains(SCRIPT);
+        }
+        cmd.with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]")
+            .run();
+        p.process(p.bin("app"))
+            .with_stdout_data(&format!("{value} [ROOT]/{root}\n"))
             .run();
     }
 }
