@@ -445,10 +445,22 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
 }
 
 fn file_digest(path: &Path) -> Option<ContentHash> {
+    digest_with_buffer(path, &mut [0; 64 * 1024])
+}
+
+fn digest_with_buffer(path: &Path, buffer: &mut [u8]) -> Option<ContentHash> {
+    use std::io::Read as _;
     let started = tracing::enabled!(tracing::Level::TRACE).then(std::time::Instant::now);
-    let file = fs::File::open(path).ok()?;
+    let mut file = fs::File::open(path).ok()?;
     let mut hasher = blake3::Hasher::new();
-    hasher.update_reader(file).ok()?;
+    loop {
+        match file.read(buffer) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buffer[..n]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+    }
     if let Some(started) = started {
         tracing::trace!(bytes = hasher.count(), elapsed = ?started.elapsed(), "build cache input hashed");
     }
@@ -459,21 +471,45 @@ fn file_digest(path: &Path) -> Option<ContentHash> {
 /// newly discovered reads, deletions and changes to shadowing module paths.
 fn snapshot(root: &Path) -> Option<BTreeMap<PathBuf, ContentHash>> {
     let mut sources = BTreeMap::new();
+    visit_inputs(root, |relative, digest| {
+        sources.insert(relative.to_owned(), digest);
+        Some(())
+    })?;
+    Some(sources)
+}
+
+/// Re-read the tree without allocating a second map. Stop on the first
+/// addition or changed input. The final count also catches deletions.
+fn unchanged_inputs(root: &Path, expected: &BTreeMap<PathBuf, ContentHash>) -> bool {
+    visit_inputs(root, |relative, digest| {
+        (expected.get(relative)? == &digest).then_some(())
+    }) == Some(expected.len())
+}
+
+fn visit_inputs(
+    root: &Path,
+    mut visit: impl FnMut(&Path, ContentHash) -> Option<()>,
+) -> Option<usize> {
+    // Avoid clearing a large buffer for each file in packages with many
+    // small modules. Every validation still reads the complete contents.
+    let mut buffer = vec![0; 64 * 1024];
+    let mut count = 0;
     for entry in walkdir::WalkDir::new(root).follow_root_links(false) {
         let entry = entry.ok()?;
         if entry.file_type().is_dir() {
             continue;
         }
-        if !entry.file_type().is_file() || sources.len() >= 4096 {
+        if !entry.file_type().is_file() || count >= 4096 {
             return None;
         }
         let relative = entry.path().strip_prefix(root).ok()?;
         if relative.to_str()?.contains(['\n', '\r']) {
             return None;
         }
-        sources.insert(relative.to_owned(), file_digest(entry.path())?);
+        visit(relative, digest_with_buffer(entry.path(), &mut buffer)?)?;
+        count += 1;
     }
-    Some(sources)
+    Some(count)
 }
 
 pub(crate) struct Request {
@@ -555,7 +591,7 @@ impl Request {
 
     fn unchanged(&self) -> bool {
         self.recipe.dependencies.digest(&self.recipe.cache) == Some(self.dependencies)
-            && snapshot(&self.recipe.package).as_ref() == Some(&self.sources)
+            && unchanged_inputs(&self.recipe.package, &self.sources)
     }
 
     fn lookup(&self, cmd: &ProcessBuilder) -> Option<Manifest> {
@@ -794,6 +830,30 @@ mod tests {
         let mut output = KeyHasher::new("test");
         output.field("out-dir", b"");
         assert_ne!(output.finish_hash(), digest(&["out-dir"]));
+    }
+
+    #[test]
+    fn recheck_complete_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let module = root.join("module.rs");
+        let extra = root.join("added.rs");
+        let bytes = vec![1; 64 * 1024 + 3];
+        fs::write(&module, &bytes).unwrap();
+        fs::write(root.join("empty"), "").unwrap();
+        let expected = snapshot(root).unwrap();
+        assert_eq!(
+            expected[Path::new("module.rs")],
+            ContentHash::of_bytes(&bytes)
+        );
+        assert!(unchanged_inputs(root, &expected));
+        fs::write(&extra, "").unwrap();
+        assert!(!unchanged_inputs(root, &expected));
+        fs::remove_file(extra).unwrap();
+        fs::write(&module, vec![2; bytes.len()]).unwrap();
+        assert!(!unchanged_inputs(root, &expected));
+        fs::remove_file(module).unwrap();
+        assert!(!unchanged_inputs(root, &expected));
     }
 
     #[test]
