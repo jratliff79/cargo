@@ -4,7 +4,11 @@
 //! which blobs they reference, or decide whether a candidate applies.
 
 mod directory;
+#[cfg(unix)]
+mod ipc;
 mod persistence;
+#[cfg(unix)]
+mod protocol;
 pub(crate) use persistence::Persistence;
 #[cfg(test)]
 mod tests;

@@ -1,6 +1,10 @@
 //! Reuse across private build directories.
 
 mod directory;
+#[cfg(unix)]
+mod ipc;
+#[cfg(unix)]
+mod provider;
 
 use crate::prelude::*;
 use cargo_test_support::registry::Package;

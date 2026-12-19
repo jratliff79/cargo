@@ -1,0 +1,58 @@
+syntax = "proto3";
+package cargo.storage.v1;
+
+// Unary Connect requests over a local socket. Only the control messages
+// travel over HTTP. A transfer uses a private directory shared by the peers.
+service StorageService {
+  rpc GetCapabilities(Offer) returns (Capabilities);
+  rpc Get(Transfer) returns (TransferResult);
+  rpc Put(Transfer) returns (TransferResult);
+  rpc PutIf(Transfer) returns (TransferResult);
+}
+
+message Offer {
+  uint32 max_message_bytes = 1;
+  uint32 max_token_bytes = 2;
+}
+
+message Capabilities {
+  // Fully qualified service name and a stable, opaque repository identity.
+  string service = 1;
+  string repository = 2;
+  uint32 max_message_bytes = 3;
+  uint32 max_token_bytes = 4;
+  Access access = 5;
+}
+
+enum Access {
+  ACCESS_UNSPECIFIED = 0;
+  ACCESS_READ_ONLY = 1;
+  // Accept immutable puts and atomic, conditional index updates.
+  ACCESS_READ_WRITE = 2;
+}
+
+message Transfer {
+  // The server must reject any mismatch before accessing staging.
+  string repository = 1;
+  // object/, manifest/ or index/ followed by 64 lowercase hex digits.
+  string key = 2;
+  string staging = 3;
+  // PutIf only. Absence means the index must be absent.
+  optional string expected_token = 4;
+}
+
+message TransferResult {
+  Status status = 1;
+  // Set only for a successful Get.
+  optional uint64 size = 2;
+  // Set only for a successful index Get.
+  optional string token = 3;
+}
+
+enum Status {
+  STATUS_UNSPECIFIED = 0;
+  STATUS_MISSING = 1;
+  STATUS_PRESENT = 2;
+  STATUS_STORED = 3;
+  STATUS_CONFLICT = 4;
+}

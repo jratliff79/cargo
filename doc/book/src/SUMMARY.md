@@ -36,6 +36,7 @@
     * [Build Scripts](reference/build-scripts.md)
         * [Build Script Examples](reference/build-script-examples.md)
     * [Build Cache](reference/build-cache.md)
+        * [Local Storage Protocol](reference/storage-protocol.md)
     * [Package ID Specifications](reference/pkgid-spec.md)
     * [External Tools](reference/external-tools.md)
     * [Registries](reference/registries.md)

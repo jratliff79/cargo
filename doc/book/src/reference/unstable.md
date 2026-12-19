@@ -2190,6 +2190,17 @@ Only share a directory with users you trust to provide executable code.
 Artifacts can contain source paths, diagnostics and other private data.
 Content digests detect damage but do not authenticate publishers.
 
+### Sharing compiled libraries through a local service
+
+On Unix, set `storage.endpoint` to the absolute path of a listening Unix
+domain socket. The service must implement Cargo's experimental
+[local storage protocol](storage-protocol.md). Configure the endpoint in
+your Cargo home, via `CARGO_STORAGE_ENDPOINT` or with `--config`.
+Cargo does not start a service. Set at most one of `storage.dir` and
+`storage.endpoint`. Offline and frozen builds skip socket access. An
+unavailable service leaves the local store usable. A service without
+conditional updates can supply existing entries but gets no uploads.
+
 ## builtin-dependencies
 * Tracking Issue: [rust-lang/cargo#16960](https://github.com/rust-lang/cargo/issues/16960)
 - RFC: [rust-lang/rfcs#3875](https://rust-lang.github.io/rfcs/3875-build-std-explicit-dependencies.html)

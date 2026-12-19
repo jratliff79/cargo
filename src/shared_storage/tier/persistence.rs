@@ -317,12 +317,29 @@ pub(crate) struct Persistence {
 
 impl Persistence {
     pub(crate) fn start(gctx: &GlobalContext, store: Arc<Store>) -> CargoResult<Option<Self>> {
-        let Some(dir) = setting(gctx, "dir")? else {
-            return Ok(None);
+        let worker = match (setting(gctx, "dir")?, setting(gctx, "endpoint")?) {
+            (Some(_), Some(_)) => {
+                anyhow::bail!("configure only one of storage.dir and storage.endpoint")
+            }
+            (Some(dir), None) => {
+                let path = dir.join("cargo").join("v1");
+                let tier = Box::new(Directory::new(&path));
+                Self::spawn(store, path, tier)
+            }
+            #[cfg(unix)]
+            (None, Some(path)) if gctx.network_allowed() => {
+                let tier = super::ipc::Client::new(path.clone(), store.layout.staging.clone());
+                Self::spawn(store, path, Box::new(tier))
+            }
+            _ => return Ok(None),
         };
-        let path = dir.join("cargo").join("v1");
-        let tier = Box::new(Directory::new(&path));
-        Ok(Some(Self::spawn(store, path, tier)?))
+        match worker {
+            Ok(worker) => Ok(Some(worker)),
+            Err(_) => {
+                tracing::debug!("storage worker unavailable");
+                Ok(None)
+            }
+        }
     }
 
     fn spawn(store: Arc<Store>, path: PathBuf, mut tier: Box<dyn Tier>) -> CargoResult<Self> {
