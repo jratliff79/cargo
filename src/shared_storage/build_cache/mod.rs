@@ -17,20 +17,34 @@ use serde::{Deserialize, Serialize};
 
 use super::keys::{ContentHash, InputDigest, LookupKey, RootedPath};
 use super::store::{Candidate, CandidateEnv, CandidateFile, LoadedManifest, Store, StoredFile};
-use crate::CargoResult;
+use super::tier::Persistence;
 use crate::compiler::{BuildRunner, CompileMode, Unit, fingerprint};
+use crate::{CargoResult, GlobalContext};
 
 pub(crate) struct UnitCache {
+    persistence: Option<Persistence>,
     store: Arc<Store>,
     // One compiler and sysroot per build. Avoid reading the driver for every unit.
     compiler: OnceLock<Option<ContentHash>>,
 }
 
 impl UnitCache {
-    pub(crate) fn new(store: Arc<Store>) -> Self {
-        Self {
+    pub(crate) fn new(store: Arc<Store>, gctx: &GlobalContext) -> CargoResult<Self> {
+        Ok(Self {
+            persistence: Persistence::start(gctx, store.clone())?,
             store,
             compiler: OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn prefetch(&self, runner: &BuildRunner<'_, '_>) {
+        if let Some(tier) = &self.persistence {
+            let keys = runner
+                .bcx
+                .unit_graph
+                .keys()
+                .filter_map(|unit| lookup_key(runner, unit));
+            tier.prefetch(&self.store, keys);
         }
     }
 }
@@ -498,8 +512,18 @@ pub(crate) struct Publication {
 
 impl Publication {
     pub(crate) fn publish(self) {
+        let upload = self
+            .cache
+            .persistence
+            .as_ref()
+            .map(|_| self.candidate.clone());
         if let Err(error) = self.cache.store.update_index(self.key, self.candidate) {
             tracing::debug!(%error, "failed to publish cached compilation");
+        } else if let Some(candidate) = upload
+            && let Some(tier) = &self.cache.persistence
+            && tier.schedule(self.key, &candidate).is_err()
+        {
+            tracing::debug!("could not queue storage upload");
         }
     }
 }

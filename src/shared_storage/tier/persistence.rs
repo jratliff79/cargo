@@ -1,0 +1,651 @@
+//! Best-effort persistence for a single build, including any exclusive retry.
+//!
+//! Only the worker touches the tier. Local publication records a small intent
+//! before notifying it. The manifest digest commits to the complete set of
+//! members, so neither the channel nor the outbox needs to hold open files.
+
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::ensure;
+use cargo_util::paths;
+use serde::{Deserialize, Serialize};
+
+use super::directory::Directory;
+use super::{Blob, Fetch, Publication, Root};
+use super::{Candidate, ContentHash, Index, LookupKey, MAX_CANDIDATES, Tier, fetch, publish};
+use crate::config::Scope;
+use crate::shared_storage::read_limited;
+use crate::shared_storage::store::Store;
+use crate::{CargoResult, GlobalContext};
+
+const PREFETCH: Duration = Duration::from_millis(250);
+const FLUSH: Duration = Duration::from_millis(500);
+const MAX_PENDING: usize = 256;
+const MAX_KEYS: usize = 128;
+const CHANNEL: usize = 32;
+
+fn setting(gctx: &GlobalContext, name: &str) -> CargoResult<Option<PathBuf>> {
+    let Some(value) = gctx.get_string(["storage", name])? else {
+        return Ok(None);
+    };
+    let definition = &value.definition;
+    match definition.scope() {
+        Scope::Environment | Scope::Cli => {}
+        Scope::Path
+            if definition.origin().as_path().is_some_and(|path| {
+                path.parent() == Some(gctx.cargo_home().as_path_unlocked())
+                    && matches!(
+                        path.file_name().and_then(|s| s.to_str()),
+                        Some("config" | "config.toml")
+                    )
+            }) => {}
+        _ => anyhow::bail!("storage.{name} must be configured by the user"),
+    }
+    let path = PathBuf::from(value.val);
+    ensure!(path.is_absolute(), "storage.{name} needs an absolute path");
+    Ok(Some(path))
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+struct Intent {
+    key: LookupKey,
+    entry: ContentHash,
+    candidate: ContentHash,
+}
+
+impl Intent {
+    fn new(key: LookupKey, candidate: &Candidate) -> CargoResult<Self> {
+        Ok(Self {
+            key,
+            entry: candidate.entry,
+            candidate: ContentHash::of_bytes(&serde_json::to_vec(candidate)?),
+        })
+    }
+}
+
+struct Outbox {
+    dir: PathBuf,
+    repository: ContentHash,
+    pending: AtomicUsize,
+}
+
+impl Outbox {
+    fn open(store: &Store, destination: &Path, repository: ContentHash) -> CargoResult<Self> {
+        let mut id = blake3::Hasher::new();
+        id.update(b"cargo-storage-outbox-v1");
+        id.update(repository.to_hex().as_str().as_bytes());
+        id.update(paths::path2bytes(destination)?.as_ref());
+        let dir = store
+            .layout
+            .root
+            .join(".outbox")
+            .join(id.finalize().to_hex().as_str());
+        paths::create_dir_all(&dir)?;
+        let count = fs::read_dir(&dir)?
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+            .take(MAX_PENDING)
+            .count();
+        Ok(Self {
+            dir,
+            repository,
+            pending: AtomicUsize::new(count),
+        })
+    }
+
+    fn record(&self, intent: &Intent) -> CargoResult<Option<PathBuf>> {
+        if self
+            .pending
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < MAX_PENDING).then_some(n + 1)
+            })
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let result = (|| {
+            let data = serde_json::to_vec(intent)?;
+            let path = self
+                .dir
+                .join(format!("{}.json", ContentHash::of_bytes(&data)));
+            let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
+            tmp.write_all(&data)?;
+            match tmp.persist_noclobber(&path) {
+                Ok(_) => Ok(Some(path)),
+                Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        })();
+        if !matches!(result, Ok(Some(_))) {
+            self.pending.fetch_sub(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn acknowledge(&self, path: &Path) {
+        if fs::remove_file(path).is_ok() {
+            let _ = self
+                .pending
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        }
+    }
+
+    fn replay(&self, tier: &mut dyn Tier, store: &Store, path: &Path) -> CargoResult<Delivery> {
+        let bytes = match read_limited(path, 512) {
+            Ok(bytes) => bytes,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) =>
+            {
+                return Ok(Delivery::Obsolete);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let Ok(intent) = serde_json::from_slice::<Intent>(&bytes) else {
+            return Ok(Delivery::Obsolete);
+        };
+        if path.file_stem() != Some(ContentHash::of_bytes(&bytes).to_hex().as_str().as_ref()) {
+            return Ok(Delivery::Obsolete);
+        }
+        // A newer root may no longer contain this precise request. Never
+        // publish a reread index with the closure of an older manifest.
+        let current = store.current_index(intent.key)?;
+        for candidate in current.candidates {
+            if candidate.entry == intent.entry
+                && Intent::new(intent.key, &candidate)?.candidate == intent.candidate
+            {
+                ensure!(
+                    tier.repository()? == Some(self.repository),
+                    "storage repository changed"
+                );
+                if let Err(error) = publish(tier, &store.layout, intent.key, candidate) {
+                    // Provider errors can be transient too. Only discard when
+                    // the local closure has actually been evicted.
+                    let layout = &store.layout;
+                    if !layout.manifest_path(intent.entry).try_exists()? {
+                        return Ok(Delivery::Obsolete);
+                    }
+                    for hash in super::members(layout, intent.entry)? {
+                        if !layout.object_path(hash).try_exists()? {
+                            return Ok(Delivery::Obsolete);
+                        }
+                    }
+                    return Err(error);
+                }
+                return Ok(Delivery::Published);
+            }
+        }
+        Ok(Delivery::Obsolete)
+    }
+}
+
+enum Delivery {
+    Published,
+    Obsolete,
+}
+
+enum Work {
+    Fetch {
+        keys: Vec<LookupKey>,
+        deadline: Instant,
+        reply: SyncSender<Ready>,
+    },
+    Publish(PathBuf),
+}
+
+struct Ready {
+    key: LookupKey,
+    index: Index,
+}
+
+#[derive(Debug, Default)]
+struct Totals {
+    prefetched: usize,
+    misses: usize,
+    unavailable: usize,
+    invalid: usize,
+    cancelled: usize,
+    conflicts: usize,
+    bytes_read: u64,
+    bytes_written: u64,
+    uploads: usize,
+    obsolete: usize,
+}
+
+impl Totals {
+    fn failure(&mut self, error: &anyhow::Error) {
+        let kind = error.downcast_ref::<io::Error>().map(io::Error::kind);
+        match kind {
+            Some(
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted,
+            ) => self.cancelled += 1,
+            Some(io::ErrorKind::InvalidData) | None => self.invalid += 1,
+            Some(_) => self.unavailable += 1,
+        }
+    }
+}
+
+/// Check the caller's deadline between members and retries, including when
+/// one index references many manifests. Each operation opens at most one
+/// staged payload. The connection also enforces its own I/O timeout.
+struct Transfer<'a> {
+    tier: &'a mut dyn Tier,
+    totals: &'a mut Totals,
+    stop: &'a OnceLock<Instant>,
+    deadline: Option<Instant>,
+    operations: usize,
+}
+
+impl Transfer<'_> {
+    fn check(&mut self) -> CargoResult<()> {
+        let now = Instant::now();
+        if self.deadline.is_some_and(|end| now >= end)
+            || self.stop.get().is_some_and(|end| now >= *end)
+        {
+            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+        }
+        self.operations += 1;
+        ensure!(
+            self.operations <= 4096,
+            "storage transfer exceeds item limit"
+        );
+        Ok(())
+    }
+}
+
+impl Tier for Transfer<'_> {
+    fn repository(&mut self) -> CargoResult<Option<ContentHash>> {
+        self.check()?;
+        self.tier.repository()
+    }
+
+    fn get(&mut self, blob: Blob, into: &mut File) -> CargoResult<Fetch> {
+        self.check()?;
+        let result = self.tier.get(blob, into)?;
+        self.totals.bytes_read += into.metadata()?.len();
+        Ok(result)
+    }
+
+    fn put(&mut self, blob: Blob, source: &Path) -> CargoResult<()> {
+        self.check()?;
+        let len = source.symlink_metadata()?.len();
+        self.tier.put(blob, source)?;
+        self.totals.bytes_written += len;
+        Ok(())
+    }
+
+    fn read(&mut self, key: LookupKey) -> CargoResult<Option<Root>> {
+        self.check()?;
+        let root = self.tier.read(key)?;
+        if let Some(root) = &root {
+            self.totals.bytes_read += root.bytes.len() as u64;
+        }
+        Ok(root)
+    }
+
+    fn replace(
+        &mut self,
+        key: LookupKey,
+        expected: Option<&str>,
+        bytes: &[u8],
+    ) -> CargoResult<Publication> {
+        self.check()?;
+        let result = self.tier.replace(key, expected, bytes)?;
+        match result {
+            Publication::Committed => self.totals.bytes_written += bytes.len() as u64,
+            Publication::Conflict => self.totals.conflicts += 1,
+        }
+        Ok(result)
+    }
+}
+
+pub(crate) struct Persistence {
+    queue: Option<SyncSender<Work>>,
+    done: Mutex<Receiver<Totals>>,
+    outbox: Arc<OnceLock<Outbox>>,
+    stop: Arc<OnceLock<Instant>>,
+}
+
+impl Persistence {
+    pub(crate) fn start(gctx: &GlobalContext, store: Arc<Store>) -> CargoResult<Option<Self>> {
+        let Some(dir) = setting(gctx, "dir")? else {
+            return Ok(None);
+        };
+        let path = dir.join("cargo").join("v1");
+        let tier = Box::new(Directory::new(&path));
+        Ok(Some(Self::spawn(store, path, tier)?))
+    }
+
+    fn spawn(store: Arc<Store>, path: PathBuf, mut tier: Box<dyn Tier>) -> CargoResult<Self> {
+        let (tx, rx) = mpsc::sync_channel(CHANNEL);
+        let (finish, done) = mpsc::sync_channel(1);
+        let outbox = Arc::new(OnceLock::new());
+        let stop = Arc::new(OnceLock::new());
+        let worker = Worker {
+            store,
+            outbox: outbox.clone(),
+            stop: stop.clone(),
+            totals: Totals::default(),
+        };
+        std::thread::Builder::new()
+            .name("cargo-storage".into())
+            .spawn(move || {
+                let totals = worker.run(tier.as_mut(), path, rx);
+                let _ = finish.send(totals);
+            })?;
+        Ok(Self {
+            queue: Some(tx),
+            done: Mutex::new(done),
+            outbox,
+            stop,
+        })
+    }
+
+    pub(crate) fn prefetch(&self, store: &Store, keys: impl Iterator<Item = LookupKey>) {
+        let deadline = Instant::now() + PREFETCH;
+        let keys = keys
+            .take(MAX_KEYS)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let (reply, results) = mpsc::sync_channel(0);
+        let task = Work::Fetch {
+            keys,
+            deadline,
+            reply,
+        };
+        if self.queue.as_ref().unwrap().try_send(task).is_err() {
+            return;
+        }
+        while let Ok(ready) =
+            results.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            if Instant::now() >= deadline {
+                break;
+            }
+            // Only this thread can link a result into an index. Dropping
+            // the receiver leaves late immutable transfers unreferenced.
+            if store
+                .edit_index(ready.key, |local| {
+                    ready.index.merge_newer_with_limit(local, MAX_CANDIDATES)
+                })
+                .is_err()
+            {
+                tracing::debug!("could not import shared storage index");
+            }
+        }
+    }
+
+    pub(crate) fn schedule(&self, key: LookupKey, candidate: &Candidate) -> CargoResult<()> {
+        if let Some(outbox) = self.outbox.get()
+            && let Some(path) = outbox.record(&Intent::new(key, candidate)?)?
+        {
+            // A saturated queue leaves the intent available on restart.
+            if self
+                .queue
+                .as_ref()
+                .unwrap()
+                .try_send(Work::Publish(path))
+                .is_err()
+            {
+                tracing::debug!("storage upload queued for replay");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Persistence {
+    fn drop(&mut self) {
+        let started = Instant::now();
+        let _ = self.stop.set(started + FLUSH);
+        self.queue.take();
+        let totals = self.done.get_mut().unwrap().recv_timeout(FLUSH);
+        let pending = self
+            .outbox
+            .get()
+            .map_or(0, |queue| queue.pending.load(Ordering::Relaxed));
+        tracing::debug!(?totals, pending, elapsed = ?started.elapsed(), "storage flush");
+    }
+}
+
+struct Worker {
+    store: Arc<Store>,
+    outbox: Arc<OnceLock<Outbox>>,
+    stop: Arc<OnceLock<Instant>>,
+    totals: Totals,
+}
+
+impl Worker {
+    fn expired(&self) -> bool {
+        self.stop
+            .get()
+            .is_some_and(|deadline| Instant::now() >= *deadline)
+    }
+
+    fn run(mut self, tier: &mut dyn Tier, path: PathBuf, rx: Receiver<Work>) -> Totals {
+        let mut replay = Vec::new();
+        if let Ok(Some(id)) = tier.repository()
+            && let Ok(outbox) = Outbox::open(&self.store, &path, id)
+            && let Ok(entries) = fs::read_dir(&outbox.dir)
+        {
+            replay.extend(
+                entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+                    .take(MAX_PENDING),
+            );
+            let _ = self.outbox.set(outbox);
+        }
+        // Admission has priority over retries from an earlier process.
+        for message in rx {
+            if self.expired() {
+                break;
+            }
+            match message {
+                Work::Fetch {
+                    keys,
+                    deadline,
+                    reply,
+                } => {
+                    for key in keys {
+                        if Instant::now() >= deadline || self.expired() {
+                            break;
+                        }
+                        let mut transfer = Transfer {
+                            tier,
+                            totals: &mut self.totals,
+                            stop: &self.stop,
+                            deadline: Some(deadline),
+                            operations: 0,
+                        };
+                        match fetch(&mut transfer, &self.store, key) {
+                            Ok(_) if Instant::now() >= deadline => {
+                                self.totals.cancelled += 1;
+                                break;
+                            }
+                            Ok(index) if index.candidates.is_empty() => self.totals.misses += 1,
+                            Ok(index) => {
+                                if reply.send(Ready { key, index }).is_err() {
+                                    self.totals.cancelled += 1;
+                                    break;
+                                }
+                                // Handoff only. The compiler independently
+                                // checks whether it can use the candidate.
+                                self.totals.prefetched += 1;
+                            }
+                            Err(error) => {
+                                self.totals.failure(&error);
+                                tracing::debug!("storage lookup failed");
+                            }
+                        }
+                    }
+                }
+                Work::Publish(path) => self.deliver(tier, &path),
+            }
+            for path in replay.drain(..) {
+                if self.expired() {
+                    break;
+                }
+                self.deliver(tier, &path);
+            }
+        }
+        self.totals
+    }
+
+    fn deliver(&mut self, tier: &mut dyn Tier, path: &Path) {
+        let Some(outbox) = self.outbox.get() else {
+            return;
+        };
+        let mut transfer = Transfer {
+            tier,
+            totals: &mut self.totals,
+            stop: &self.stop,
+            deadline: None,
+            operations: 0,
+        };
+        match outbox.replay(&mut transfer, &self.store, path) {
+            Ok(Delivery::Published) => self.totals.uploads += 1,
+            Ok(Delivery::Obsolete) => self.totals.obsolete += 1,
+            Err(error) => {
+                self.totals.failure(&error);
+                tracing::debug!("storage upload deferred");
+                return;
+            }
+        }
+        outbox.acknowledge(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::candidate;
+    use super::*;
+
+    #[test]
+    fn cancelled_prefetch_installs_only_immutable_data() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let source = Store::open(&tmp.path().join("source"))?;
+        let store = Arc::new(Store::open(&tmp.path().join("consumer"))?);
+        let path = tmp.path().join("remote");
+        let mut remote = Directory::new(&path);
+        let key = LookupKey::from_hash(ContentHash::of_bytes(b"key"));
+        let item = candidate(&source, b"payload");
+        publish(&mut remote, &source.layout, key, item)?;
+
+        let worker = Worker {
+            store: store.clone(),
+            outbox: Arc::default(),
+            stop: Arc::default(),
+            totals: Totals::default(),
+        };
+        let (queue, rx) = mpsc::sync_channel(1);
+        let (reply, results) = mpsc::sync_channel(0);
+        queue
+            .try_send(Work::Fetch {
+                keys: vec![key],
+                deadline: Instant::now() + Duration::from_secs(30),
+                reply,
+            })
+            .unwrap();
+        drop(queue);
+        // The caller stopped waiting while the transfer was queued.
+        drop(results);
+        let totals = worker.run(&mut remote, path, rx);
+        assert_eq!(totals.prefetched, 0);
+        assert_eq!(totals.cancelled, 1);
+        assert!(store.object_present(ContentHash::of_bytes(b"payload")));
+        assert!(store.current_index(key)?.candidates.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn replay_checks_destination_and_current_membership() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(&tmp.path().join("home"))?;
+        let path = tmp.path().join("remote");
+        let mut remote = Directory::new(&path);
+        let key = LookupKey::from_hash(ContentHash::of_bytes(b"key"));
+        let item = candidate(&store, b"contents");
+        store.update_index(key, item.clone())?;
+        let id = remote.repository()?.unwrap();
+        let outbox = Outbox::open(&store, &path, id)?;
+        let intent = outbox.record(&Intent::new(key, &item)?)?.unwrap();
+        // A second process may finish the same work after an interrupted reply.
+        for _ in 0..2 {
+            assert!(matches!(
+                outbox.replay(&mut remote, &store, &intent)?,
+                Delivery::Published
+            ));
+        }
+        fs::rename(&path, tmp.path().join("old"))?;
+        let replacement = Outbox::open(&store, &path, remote.repository()?.unwrap())?;
+        assert_ne!(replacement.dir, outbox.dir);
+        assert!(outbox.replay(&mut remote, &store, &intent).is_err());
+        assert!(remote.read(key)?.is_none());
+        store.edit_index(key, |_| Index::default())?;
+        assert!(matches!(
+            outbox.replay(&mut remote, &store, &intent)?,
+            Delivery::Obsolete
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_member_cannot_publish_a_root() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(&tmp.path().join("home"))?;
+        let path = tmp.path().join("remote");
+        let mut remote = Directory::new(&path);
+        let key = LookupKey::from_hash(ContentHash::of_bytes(b"key"));
+        let item = candidate(&store, b"contents");
+        store.update_index(key, item.clone())?;
+        let outbox = Outbox::open(&store, &path, remote.repository()?.unwrap())?;
+        let intent = outbox.record(&Intent::new(key, &item)?)?.unwrap();
+        fs::remove_file(store.layout.object_path(ContentHash::of_bytes(b"contents")))?;
+        assert!(matches!(
+            outbox.replay(&mut remote, &store, &intent)?,
+            Delivery::Obsolete
+        ));
+        assert!(remote.read(key)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn saturated_queue_is_replayed_after_restart() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(&tmp.path().join("local"))?);
+        let path = tmp.path().join("tier");
+        let mut tier = Directory::new(&path);
+        let id = tier.repository()?.unwrap();
+        let outbox = Outbox::open(&store, &path, id)?;
+        let item = candidate(&store, b"same");
+        // Simulate exit between writing an intent and the worker receiving it.
+        let mut keys = Vec::new();
+        for n in 0..=CHANNEL {
+            let key = LookupKey::from_hash(ContentHash::of_bytes(&n.to_le_bytes()));
+            store.update_index(key, item.clone())?;
+            outbox.record(&Intent::new(key, &item)?)?.unwrap();
+            keys.push(key);
+        }
+        let worker =
+            Persistence::spawn(store.clone(), path.clone(), Box::new(Directory::new(&path)))?;
+        worker.prefetch(&store, std::iter::empty());
+        drop(worker);
+        for key in keys {
+            assert!(tier.read(key)?.is_some());
+        }
+        assert_eq!(fs::read_dir(&outbox.dir)?.count(), 0);
+        Ok(())
+    }
+}

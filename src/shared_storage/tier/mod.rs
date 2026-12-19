@@ -4,6 +4,8 @@
 //! which blobs they reference, or decide whether a candidate applies.
 
 mod directory;
+mod persistence;
+pub(crate) use persistence::Persistence;
 #[cfg(test)]
 mod tests;
 
@@ -76,6 +78,8 @@ enum Fetch {
 
 /// A single worker owns the connection. Fetches write only to private files.
 trait Tier: Send {
+    /// Stable repository identity. Read-only tiers have no upload destination.
+    fn repository(&mut self) -> CargoResult<Option<ContentHash>>;
     fn get(&mut self, blob: Blob, into: &mut File) -> CargoResult<Fetch>;
     fn put(&mut self, blob: Blob, source: &Path) -> CargoResult<()>;
     fn read(&mut self, key: LookupKey) -> CargoResult<Option<Root>>;

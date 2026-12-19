@@ -1,0 +1,81 @@
+use super::*;
+use cargo_test_support::paths::{self, CargoPathExt};
+
+#[cargo_test]
+fn storage_directory_after_local_eviction() {
+    Package::new("regdep", "0.1.0")
+        .file(
+            "src/lib.rs",
+            r#"pub fn value() -> &'static str { env!("LIB_INPUT") }"#,
+        )
+        .publish();
+    let shared = paths::root().join("shared");
+    let build = |p: &Project| {
+        let mut command = p.cargo("build -v -Zbuild-cache");
+        command
+            .masquerade_as_nightly_cargo(&["build-cache"])
+            .env("CARGO_STORAGE_DIR", &shared)
+            .env("LIB_INPUT", "first")
+            .arg("--config")
+            .arg(r#"profile.dev.trim-paths="all""#);
+        command
+    };
+    let local = paths::cargo_home().join("storage");
+    build(&app("seed"))
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .run();
+    assert!(shared.join("cargo/v1/index").is_dir());
+    local.rm_rf();
+    let consumer = app("consumer");
+    build(&consumer)
+        .arg("--offline")
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name app [..]")
+        .run();
+    consumer
+        .process(consumer.bin("app"))
+        .with_stdout_data("first\n")
+        .run();
+    build(&consumer)
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name [..]")
+        .run();
+
+    // A different environment observation must trigger a real compilation.
+    build(&app("changed"))
+        .env("LIB_INPUT", "second")
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .run();
+    local.rm_rf();
+    build(&app("again"))
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .run();
+
+    local.rm_rf();
+    shared.join("cargo/v1/objects").rm_rf();
+    build(&app("missing"))
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .run();
+    local.rm_rf();
+    build(&app("recovered"))
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .run();
+}
+
+#[cargo_test]
+fn project_cannot_select_storage_directory() {
+    Package::new("regdep", "0.1.0")
+        .file("src/lib.rs", "pub fn value() {}")
+        .publish();
+    let p = app("consumer");
+    let shared = paths::root().join("untrusted");
+    p.change_file(
+        ".cargo/config.toml",
+        &format!("[storage]\ndir = {:?}\n", shared),
+    );
+    p.cargo("build -Zbuild-cache")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .with_status(101)
+        .with_stderr_contains("[ERROR] storage.dir must be configured by the user")
+        .run();
+    assert!(!shared.exists());
+}

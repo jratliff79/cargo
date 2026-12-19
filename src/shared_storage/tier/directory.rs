@@ -9,7 +9,7 @@ use anyhow::ensure;
 use cargo_util::paths;
 
 use super::super::{locking, read_limited};
-use super::{Blob, Fetch, LookupKey, Publication, Root, SharedStorageLayout, Tier};
+use super::{Blob, ContentHash, Fetch, LookupKey, Publication, Root, SharedStorageLayout, Tier};
 use crate::CargoResult;
 
 pub(super) struct Directory {
@@ -32,6 +32,24 @@ fn copy(blob: Blob, path: &Path, dest: &mut File) -> CargoResult<Fetch> {
 }
 
 impl Tier for Directory {
+    fn repository(&mut self) -> CargoResult<Option<ContentHash>> {
+        // Replacing a directory at the same path starts a new trust domain.
+        let path = self.layout.root.join(".repository");
+        if !path.try_exists()? {
+            paths::create_dir_all(&self.layout.root)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(&self.layout.root)?;
+            tmp.write_all(&rand::random::<[u8; 32]>())?;
+            match tmp.persist_noclobber(&path) {
+                Ok(_) => {}
+                Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let id = read_limited(&path, 32)?;
+        ensure!(id.len() == 32, "invalid storage repository identity");
+        Ok(Some(ContentHash::of_bytes(&id)))
+    }
+
     fn get(&mut self, blob: Blob, into: &mut File) -> CargoResult<Fetch> {
         let path = blob.path(&self.layout);
         match path.symlink_metadata() {

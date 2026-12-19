@@ -1,5 +1,7 @@
 //! Reuse across private build directories.
 
+mod directory;
+
 use crate::prelude::*;
 use cargo_test_support::registry::Package;
 use cargo_test_support::{Project, project};

@@ -2171,6 +2171,25 @@ also contain paths or values read from the environment.
 To force a local rebuild, clean the workspace and build with the cache disabled.
 If you enabled it in Cargo configuration, set `unstable.build-cache = false`.
 
+### Sharing compiled libraries through a directory
+
+Set `storage.dir` in your Cargo home configuration, with `--config`, or
+through `CARGO_STORAGE_DIR`. Use an absolute path to a trusted directory.
+Project configuration cannot select a destination. Cargo uses a private
+store in each Cargo home and copies verified files to and from a separate
+`cargo/v1` directory under this path. This local option works offline.
+
+Cargo tries to restore artifacts before admitting compiler work. It bounds
+the wait and falls back to compilation on a miss or a storage failure.
+After local publication, a background worker uploads complete entries.
+Interrupted uploads can resume on the next build with the same directory
+and repository identity. Replacing the directory disables replay of old
+uploads. Deleting the local cache also removes its pending uploads.
+
+Only share a directory with users you trust to provide executable code.
+Artifacts can contain source paths, diagnostics and other private data.
+Content digests detect damage but do not authenticate publishers.
+
 ## builtin-dependencies
 * Tracking Issue: [rust-lang/cargo#16960](https://github.com/rust-lang/cargo/issues/16960)
 - RFC: [rust-lang/rfcs#3875](https://rust-lang.github.io/rfcs/3875-build-std-explicit-dependencies.html)

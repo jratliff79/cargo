@@ -4,7 +4,7 @@ use serde_json::json;
 use std::fs;
 use std::io::Write;
 
-fn candidate(store: &Store, data: &[u8]) -> Candidate {
+pub(super) fn candidate(store: &Store, data: &[u8]) -> Candidate {
     let src = store.layout.root.join("output");
     fs::write(&src, data).unwrap();
     let hash = ContentHash::of_bytes(data);

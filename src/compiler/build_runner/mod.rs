@@ -326,6 +326,11 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     ) -> CargoResult<BuildAttemptOutcome<'a, 'gctx>> {
         self.lto = super::lto::generate(self.bcx)?;
         self.prepare_units()?;
+        if recovery.is_none()
+            && let Some(cache) = &self.unit_cache
+        {
+            cache.prefetch(&self);
+        }
         if let Some(recovery) = recovery {
             self.require_exclusive(&recovery.reason)?;
             self.locks.recover(recovery, self.files().layouts().count());
@@ -390,10 +395,19 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         }
         if let Some(store) = self.bcx.gctx.shared_store() {
             self.unit_cache = Some(Arc::new(
-                crate::shared_storage::build_cache::UnitCache::new(Arc::clone(store)),
+                crate::shared_storage::build_cache::UnitCache::new(
+                    Arc::clone(store),
+                    self.bcx.gctx,
+                )?,
             ));
         }
-        self.compile(&exec)
+        // Keep the persistence worker alive across both attempts. Flush
+        // after the runners and their unit guards are gone, including on
+        // errors and before a caller can replace the process with a binary.
+        let cache = self.unit_cache.clone();
+        let result = self.compile(&exec);
+        drop(cache);
+        result
     }
 
     /// Collect the result before reporting success, with all late inputs protected.
