@@ -194,6 +194,11 @@ struct Totals {
     invalid: usize,
     cancelled: usize,
     conflicts: usize,
+    index_reads: usize,
+    index_writes: usize,
+    blob_reads: usize,
+    blob_writes: usize,
+    io_time: Duration,
     bytes_read: u64,
     bytes_written: u64,
     uploads: usize,
@@ -225,7 +230,10 @@ struct Transfer<'a> {
 }
 
 impl Transfer<'_> {
-    fn check(&mut self) -> CargoResult<()> {
+    fn call<T>(
+        &mut self,
+        operation: impl FnOnce(&mut dyn Tier) -> CargoResult<T>,
+    ) -> CargoResult<T> {
         let now = Instant::now();
         if self.deadline.is_some_and(|end| now >= end)
             || self.stop.get().is_some_and(|end| now >= *end)
@@ -237,34 +245,35 @@ impl Transfer<'_> {
             self.operations <= 4096,
             "storage transfer exceeds item limit"
         );
-        Ok(())
+        let result = operation(self.tier);
+        self.totals.io_time += now.elapsed();
+        result
     }
 }
 
 impl Tier for Transfer<'_> {
     fn repository(&mut self) -> CargoResult<Option<ContentHash>> {
-        self.check()?;
-        self.tier.repository()
+        self.call(|tier| tier.repository())
     }
 
     fn get(&mut self, blob: Blob, into: &mut File) -> CargoResult<Fetch> {
-        self.check()?;
-        let result = self.tier.get(blob, into)?;
+        let result = self.call(|tier| tier.get(blob, into))?;
+        self.totals.blob_reads += 1;
         self.totals.bytes_read += into.metadata()?.len();
         Ok(result)
     }
 
     fn put(&mut self, blob: Blob, source: &Path) -> CargoResult<()> {
-        self.check()?;
         let len = source.symlink_metadata()?.len();
-        self.tier.put(blob, source)?;
+        self.call(|tier| tier.put(blob, source))?;
+        self.totals.blob_writes += 1;
         self.totals.bytes_written += len;
         Ok(())
     }
 
     fn read(&mut self, key: LookupKey) -> CargoResult<Option<Root>> {
-        self.check()?;
-        let root = self.tier.read(key)?;
+        let root = self.call(|tier| tier.read(key))?;
+        self.totals.index_reads += 1;
         if let Some(root) = &root {
             self.totals.bytes_read += root.bytes.len() as u64;
         }
@@ -277,8 +286,8 @@ impl Tier for Transfer<'_> {
         expected: Option<&str>,
         bytes: &[u8],
     ) -> CargoResult<Publication> {
-        self.check()?;
-        let result = self.tier.replace(key, expected, bytes)?;
+        let result = self.call(|tier| tier.replace(key, expected, bytes))?;
+        self.totals.index_writes += 1;
         match result {
             Publication::Committed => self.totals.bytes_written += bytes.len() as u64,
             Publication::Conflict => self.totals.conflicts += 1,

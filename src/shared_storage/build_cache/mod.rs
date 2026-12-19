@@ -407,10 +407,13 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
 }
 
 fn file_digest(path: &Path) -> Option<ContentHash> {
+    let started = tracing::enabled!(tracing::Level::TRACE).then(std::time::Instant::now);
     let file = fs::File::open(path).ok()?;
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(file).ok()?;
-    tracing::trace!(bytes = hasher.count(), "build cache input hashed");
+    if let Some(started) = started {
+        tracing::trace!(bytes = hasher.count(), elapsed = ?started.elapsed(), "build cache input hashed");
+    }
     Some(hasher.finalize().into())
 }
 
