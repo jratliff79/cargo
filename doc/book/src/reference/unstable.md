@@ -2201,6 +2201,8 @@ Cargo can also reuse a library that depends on a tree of Rust libraries or
 its own build script. It compares the finished dependencies' artifacts,
 script directives and generated files by content. When only metadata is
 available, Cargo can start the compiler immediately to preserve pipelining.
+If the dependencies finish before that compilation ends, Cargo can record
+the result after verifying the original metadata against the finished files.
 Cargo compiles other units normally. Compiler wrappers, custom rustflags,
 and inputs outside the package can also prevent reuse. Cargo checks the
 compiler, command, package contents, and environment variables reported

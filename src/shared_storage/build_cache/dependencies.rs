@@ -95,8 +95,33 @@ impl Inputs {
         self.artifacts.contains_key(path)
     }
 
+    pub(super) fn complete(&self, cache: &UnitCache) -> bool {
+        self.is_empty() || self.producers.is_subset(&cache.completed.lock().unwrap())
+    }
+
+    // An rlib consumer can start with only metadata. Capture exactly those
+    // files so that recording can verify them again after the producers finish.
+    pub(super) fn metadata(&self) -> Option<ContentHash> {
+        if self.generated.is_some() {
+            return None;
+        }
+        let mut hash = KeyHasher::new("rustc-metadata-v1");
+        let mut count = 0;
+        for (path, relative) in &self.artifacts {
+            if path.extension()? == "rmeta" {
+                hash.hash_field(
+                    "metadata",
+                    relative.as_os_str().as_encoded_bytes(),
+                    file_digest(path)?,
+                );
+                count += 1;
+            }
+        }
+        (count == self.producers.len()).then(|| hash.finish_hash())
+    }
+
     pub(super) fn digest(&self, cache: &UnitCache) -> Option<ContentHash> {
-        if !self.is_empty() && !self.producers.is_subset(&cache.completed.lock().unwrap()) {
+        if !self.complete(cache) {
             return None;
         }
         let mut hash = KeyHasher::new("library-dependencies-v1");

@@ -304,7 +304,29 @@ impl Recipe {
         })
     }
 
-    pub(crate) fn request(self, cmd: &ProcessBuilder) -> Option<Request> {
+    pub(crate) fn request(self, cmd: &ProcessBuilder) -> Option<Compilation> {
+        if self.dependencies.complete(&self.cache) {
+            return Some(Compilation::Ready(self.ready(cmd)?));
+        }
+        // Never wait for object files, or restore on provisional evidence.
+        // Only pure library builds can use metadata for every extern.
+        if self.outputs.iter().any(|name| {
+            name.extension()
+                .is_none_or(|ext| ext != "rlib" && ext != "rmeta")
+        }) {
+            return None;
+        }
+        let metadata = self.dependencies.metadata()?;
+        let sources = snapshot(&self.package)?;
+        tracing::trace!("build cache deferring publication until dependencies finish");
+        Some(Compilation::Pipelined {
+            recipe: self,
+            metadata,
+            sources,
+        })
+    }
+
+    fn ready(self, cmd: &ProcessBuilder) -> Option<Request> {
         if cmd.get_cwd()? != self.cwd
             || self.output.to_str()?.contains(['\n', '\r'])
             || self.package.to_str()?.contains(['\n', '\r', '='])
@@ -503,6 +525,64 @@ fn visit_inputs(
     Some(count)
 }
 
+pub(crate) enum Compilation {
+    Ready(Request),
+    Pipelined {
+        recipe: Recipe,
+        metadata: ContentHash,
+        sources: BTreeMap<PathBuf, ContentHash>,
+    },
+}
+
+impl Compilation {
+    pub(crate) fn outcomes(&self) -> &Outcomes {
+        let recipe = match self {
+            Self::Ready(request) => &request.recipe,
+            Self::Pipelined { recipe, .. } => recipe,
+        };
+        &recipe.cache.compilations
+    }
+
+    pub(crate) fn stage(
+        &self,
+        cmd: &ProcessBuilder,
+        dep_info: &Path,
+    ) -> CargoResult<Option<stage::Staged>> {
+        match self {
+            Self::Ready(request) => request.stage(cmd, dep_info),
+            Self::Pipelined { .. } => Ok(None),
+        }
+    }
+
+    pub(crate) fn record(
+        self,
+        cmd: &ProcessBuilder,
+        dep_info: &Path,
+        started: filetime::FileTime,
+    ) -> CargoResult<Option<Publication>> {
+        let request = match self {
+            Self::Ready(request) => request,
+            Self::Pipelined {
+                recipe,
+                metadata,
+                sources,
+            } => {
+                let Some(request) = recipe.ready(cmd) else {
+                    return Ok(None);
+                };
+                if request.sources != sources
+                    || request.recipe.dependencies.metadata() != Some(metadata)
+                {
+                    return Ok(None);
+                }
+                tracing::trace!("build cache verified completed pipeline inputs");
+                request
+            }
+        };
+        request.record(cmd, dep_info, started)
+    }
+}
+
 pub(crate) struct Request {
     recipe: Recipe,
     dependencies: ContentHash,
@@ -576,10 +656,6 @@ fn env_digest(cmd: &ProcessBuilder, name: &str) -> Option<ContentHash> {
 }
 
 impl Request {
-    pub(crate) fn outcomes(&self) -> &Outcomes {
-        &self.recipe.cache.compilations
-    }
-
     fn unchanged(&self) -> bool {
         self.recipe.dependencies.digest(&self.recipe.cache) == Some(self.dependencies)
             && unchanged_inputs(&self.recipe.package, &self.sources)

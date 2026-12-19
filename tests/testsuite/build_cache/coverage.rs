@@ -236,3 +236,28 @@ fn transitive_library_inputs() {
         .with_stderr_contains(UPPER)
         .run();
 }
+
+#[cargo_test]
+fn pipelined_library_with_completed_inputs() {
+    for (root, leaf) in [
+        ("producer", SOURCE),
+        ("consumer", SOURCE),
+        ("changed", "pub const fn value()->u32 {17}"),
+    ] {
+        let p = fixture(root, leaf);
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"]);
+        if root == "producer" {
+            cmd.arg("-j2").with_stderr_contains(MID);
+        } else if root == "consumer" {
+            cmd.arg("-j1").with_stderr_does_not_contain(MID);
+        } else {
+            cmd.arg("-j1").with_stderr_contains(MID);
+        }
+        cmd.run();
+        let expected = if root == "changed" { 17 } else { 42 };
+        p.process(p.bin("app"))
+            .with_stdout_data(&format!("{expected} [ROOT]/{root}\n"))
+            .run();
+    }
+}
