@@ -736,6 +736,11 @@ impl<'gctx> DrainState<'gctx> {
     ) -> Result<Option<RetryReason>, ErrorToHandle> {
         if std::mem::take(&mut self.queue_changed) {
             while let Some((unit, job, priority)) = self.queue.dequeue() {
+                if job.is_dirty()
+                    && let Some(cache) = &runner.unit_cache
+                {
+                    cache.runnable(runner.bcx.unit_to_index[&unit], priority, unit.mode);
+                }
                 self.enqueue_ready(
                     runner,
                     Pending {

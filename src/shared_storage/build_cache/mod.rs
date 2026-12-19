@@ -15,7 +15,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cargo_util::collections::HashSet;
 use cargo_util::{ProcessBuilder, paths};
@@ -60,6 +60,7 @@ pub(crate) struct UnitCache {
     compilations: Outcomes,
     scripts: Outcomes,
     persistence: Option<Persistence>,
+    lookups: OnceLock<BTreeMap<UnitIndex, LookupKey>>,
     store: Arc<Store>,
     toolchains: toolchain::Toolchains,
     /// Metadata readiness does not imply that all objects have been published.
@@ -84,6 +85,7 @@ impl UnitCache {
         Ok(Self {
             compilations: Outcomes::default(),
             scripts: Outcomes::default(),
+            lookups: OnceLock::new(),
             persistence: Persistence::start(gctx, store.clone())?,
             store,
             toolchains: toolchain::Toolchains::default(),
@@ -108,6 +110,19 @@ impl UnitCache {
         self.persistence.is_some()
     }
 
+    pub(crate) fn runnable(&self, index: UnitIndex, priority: usize, mode: CompileMode) {
+        if let Some(tier) = &self.persistence
+            && let Some(key) = self.lookups.get().and_then(|keys| keys.get(&index))
+        {
+            // Favor units on long dependency paths. Within a path, a
+            // code-generating invocation typically costs more than a check.
+            let cost = priority
+                .saturating_mul(2)
+                .saturating_add(if mode.is_check() { 1 } else { 2 });
+            tier.prioritize(*key, cost);
+        }
+    }
+
     pub(crate) fn prefetch(&self, runner: &BuildRunner<'_, '_>, units: &[Unit]) {
         if let Some(tier) = &self.persistence {
             // Inspection visits consumers first. A limited prefetch budget
@@ -120,6 +135,7 @@ impl UnitCache {
                     .iter()
                     .all(|dep| !dirty.contains(&dep.unit))
             });
+            let mut lookups = BTreeMap::new();
             let keys = ready.into_iter().chain(waiting).filter_map(|unit| {
                 lookup(runner, unit)
                     .ok()
@@ -127,9 +143,10 @@ impl UnitCache {
                     .or_else(|| {
                         script::Recipe::prepare(runner, unit).map(|recipe| recipe.lookup_key())
                     })
-                    .inspect(
-                        |key| tracing::trace!(target = %unit.target.name(), %key, "build cache lookup"),
-                    )
+                    .inspect(|key| {
+                        lookups.insert(runner.bcx.unit_to_index[unit], *key);
+                        tracing::trace!(target = %unit.target.name(), %key, "build cache lookup");
+                    })
             });
             let jobs = runner.bcx.build_config.jobs;
             // Script directives and [env] can override the inherited
@@ -148,6 +165,7 @@ impl UnitCache {
             } else {
                 tier.prefetch_matching(&self.store, keys, jobs, |_| true);
             }
+            let _ = self.lookups.set(lookups);
         }
     }
 }

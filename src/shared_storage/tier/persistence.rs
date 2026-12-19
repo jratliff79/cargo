@@ -5,7 +5,8 @@
 //! before notifying it. The manifest digest commits to the complete set of
 //! members, so neither the channel nor the outbox needs to hold open files.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -197,6 +198,58 @@ impl Outbox {
 enum Delivery {
     Published,
     Obsolete,
+}
+
+/// Break ties in discovery order. A newly runnable job can move before
+/// speculative reads, but no key can be assigned to two connections.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Priority {
+    cost: usize,
+    order: Reverse<usize>,
+    key: LookupKey,
+}
+
+#[derive(Default)]
+struct Schedule {
+    pending: BTreeMap<LookupKey, Priority>,
+    ranked: BTreeSet<Priority>,
+}
+
+impl Schedule {
+    fn new(keys: &[LookupKey]) -> Self {
+        let pending: BTreeMap<_, _> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, &key)| {
+                (
+                    key,
+                    Priority {
+                        cost: 0,
+                        order: Reverse(i),
+                        key,
+                    },
+                )
+            })
+            .collect();
+        let ranked = pending.values().copied().collect();
+        Self { pending, ranked }
+    }
+
+    fn prioritize(&mut self, key: LookupKey, cost: usize) {
+        if let Some(rank) = self.pending.get_mut(&key)
+            && rank.cost < cost
+        {
+            self.ranked.remove(rank);
+            rank.cost = cost;
+            self.ranked.insert(*rank);
+        }
+    }
+
+    fn claim(&mut self) -> Option<LookupKey> {
+        let key = self.ranked.pop_last()?.key;
+        self.pending.remove(&key);
+        Some(key)
+    }
 }
 
 enum Work {
@@ -398,6 +451,7 @@ impl Tier for Transfer<'_> {
 pub(crate) struct Persistence {
     queue: Option<SyncSender<Work>>,
     done: Mutex<Receiver<Totals>>,
+    reads: Arc<Mutex<Schedule>>,
     outbox: Arc<OnceLock<Outbox>>,
     stop: Arc<OnceLock<Instant>>,
     cancelled: Arc<OnceLock<()>>,
@@ -437,7 +491,9 @@ impl Persistence {
         let outbox = Arc::new(OnceLock::new());
         let stop = Arc::new(OnceLock::new());
         let cancelled = Arc::default();
+        let reads = Arc::default();
         let worker = Worker {
+            reads: Arc::clone(&reads),
             store,
             outbox: outbox.clone(),
             stop: stop.clone(),
@@ -452,12 +508,17 @@ impl Persistence {
                 let _ = finish.send(totals);
             })?;
         Ok(Self {
+            reads,
             queue: Some(tx),
             done: Mutex::new(done),
             outbox,
             stop,
             cancelled,
         })
+    }
+
+    pub(crate) fn prioritize(&self, key: LookupKey, cost: usize) {
+        self.reads.lock().unwrap().prioritize(key, cost);
     }
 
     pub(crate) fn cancel_prefetch(&self) {
@@ -598,15 +659,21 @@ impl Lookups<'_> {
     fn background(
         &self,
         tier: &mut dyn Tier,
-        keys: &[LookupKey],
+        schedule: &Mutex<Schedule>,
+        count: usize,
         readers: usize,
         totals: &mut Totals,
     ) {
         let next = AtomicUsize::new(0);
-        let claim = || keys.get(next.fetch_add(1, Ordering::Relaxed)).copied();
+        let claim = || {
+            if next.fetch_add(1, Ordering::Relaxed) >= count {
+                return None;
+            }
+            schedule.lock().unwrap().claim()
+        };
         std::thread::scope(|scope| {
             let mut helpers = Vec::new();
-            for _ in 1..readers.min(keys.len()) {
+            for _ in 1..readers.min(count) {
                 let Some(mut reader) = tier.reader() else {
                     break;
                 };
@@ -633,6 +700,7 @@ impl Lookups<'_> {
 
 struct Worker {
     store: Arc<Store>,
+    reads: Arc<Mutex<Schedule>>,
     outbox: Arc<OnceLock<Outbox>>,
     stop: Arc<OnceLock<Instant>>,
     cancelled: Arc<OnceLock<()>>,
@@ -679,6 +747,9 @@ impl Worker {
                     };
                     let (first, remaining) = keys.split_at(keys.len().min(INITIAL_LOOKUPS));
                     batch.read(tier, first.iter().copied(), Some(&reply), &mut self.totals);
+                    if !remaining.is_empty() {
+                        *self.reads.lock().unwrap() = Schedule::new(remaining);
+                    }
                     // Release the planner. No writer or jobserver slot waits on the tail.
                     drop(reply);
                     // Only build graphs have a tail. Source requests use one
@@ -689,7 +760,8 @@ impl Worker {
                     {
                         let store = self.store.clone();
                         let cancelled = self.cancelled.clone();
-                        let skip = first.len();
+                        let reads = self.reads.clone();
+                        let count = remaining.len();
                         let handle = std::thread::Builder::new()
                             .name("cargo-storage-prefetch".into())
                             .spawn(move || {
@@ -702,12 +774,18 @@ impl Worker {
                                     interested: &interested,
                                 };
                                 let mut totals = Totals::default();
-                                for group in keys[skip..].chunks(LOOKUP_BATCH) {
+                                for start in (0..count).step_by(LOOKUP_BATCH) {
                                     if batch.expired() {
                                         break;
                                     }
                                     totals.batches += 1;
-                                    batch.background(reader.as_mut(), group, readers, &mut totals);
+                                    batch.background(
+                                        reader.as_mut(),
+                                        &reads,
+                                        (count - start).min(LOOKUP_BATCH),
+                                        readers,
+                                        &mut totals,
+                                    );
                                 }
                                 totals
                             });
@@ -795,6 +873,7 @@ mod tests {
 
         let worker = Worker {
             store: store.clone(),
+            reads: Arc::default(),
             outbox: Arc::default(),
             stop: Arc::default(),
             cancelled: Arc::default(),
@@ -848,6 +927,7 @@ mod tests {
         drop(queue);
         let worker = Worker {
             store,
+            reads: Arc::default(),
             outbox: Arc::default(),
             stop: Arc::default(),
             cancelled: Arc::default(),
@@ -858,6 +938,21 @@ mod tests {
         assert_eq!(totals.batches, 3);
         assert_eq!(totals.index_reads, count - INITIAL_LOOKUPS);
         Ok(())
+    }
+
+    #[test]
+    fn newly_ready_keys_overtake_speculative_reads_once() {
+        let keys = [0, 1, 2, 3].map(|n| LookupKey::from_hash(ContentHash::of_bytes(&[n])));
+        let mut schedule = Schedule::new(&keys);
+        schedule.prioritize(keys[2], 5);
+        schedule.prioritize(keys[3], 9);
+        schedule.prioritize(keys[3], 3);
+        assert_eq!(schedule.claim(), Some(keys[3]));
+        schedule.prioritize(keys[3], 42);
+        assert_eq!(schedule.claim(), Some(keys[2]));
+        assert_eq!(schedule.claim(), Some(keys[0]));
+        assert_eq!(schedule.claim(), Some(keys[1]));
+        assert!(schedule.claim().is_none());
     }
 
     #[test]
@@ -878,7 +973,13 @@ mod tests {
         };
         for readers in [1, MAX_READERS] {
             let mut totals = Totals::default();
-            batch.background(&mut tier, &keys, readers, &mut totals);
+            batch.background(
+                &mut tier,
+                &Mutex::new(Schedule::new(&keys)),
+                keys.len(),
+                readers,
+                &mut totals,
+            );
             assert_eq!(totals.index_reads, keys.len());
             assert_eq!(totals.misses, keys.len());
             assert_eq!(totals.index_writes, 0);
