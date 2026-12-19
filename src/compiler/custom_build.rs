@@ -375,6 +375,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
     tracing::debug!("preparing build script command for {}", unit.pkg);
     assert!(unit.mode.is_run_custom_build());
     let bcx = &build_runner.bcx;
+    let recipe = crate::shared_storage::build_cache::script::Recipe::prepare(build_runner, unit);
     let dependencies = build_runner.unit_deps(unit);
     let build_script_unit = build_script_unit(build_runner, unit);
     let script_dir = build_runner.files().build_script_dir(build_script_unit);
@@ -607,6 +608,9 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             }
         }
 
+        // Only the fully assembled command under write admission is authoritative.
+        let request = recipe.and_then(|recipe| recipe.request(&cmd));
+
         // And now finally, run the build command itself!
         state.running(&cmd);
         let timestamp = paths::set_invocation_time(&timestamp_file)?;
@@ -717,6 +721,15 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             &msrv,
         )?;
 
+        if let Some(request) = request {
+            match request.record(&cmd, &output.stdout, &output.stderr, &parsed_output) {
+                Ok(Some(publication)) => state.cache_publication.set(Some(Box::new(publication))),
+                Ok(None) => {
+                    tracing::trace!("script cache bypass: unsupported effects or changed inputs")
+                }
+                Err(error) => tracing::debug!(%error, "failed to cache build script output"),
+            }
+        }
         if json_messages {
             emit_build_output(state, &parsed_output, script_out_dir.as_path(), id)?;
         }

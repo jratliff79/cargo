@@ -375,6 +375,20 @@ To pass the arguments to the subcommand, remove `--`",
                 let global_args = GlobalArgs::new(sub_args);
                 let new_args = cli(gctx).no_binary_name(true).try_get_matches_from(alias)?;
 
+                // A workspace can define aliases. Never let their expansion
+                // grant permission to reuse a build script's effects.
+                if new_args
+                    .get_many::<String>("unstable-features")
+                    .is_some_and(|mut flags| {
+                        flags.any(|flag| flag.starts_with("build-cache-script="))
+                    })
+                {
+                    return Err(anyhow!(
+                        "pass `-Zbuild-cache-script` before the alias or invoke the built-in command directly"
+                    )
+                    .into());
+                }
+
                 let Some(new_cmd) = new_args.subcommand_name() else {
                     return Err(anyhow!(
                         "subcommand is required, add a subcommand to the command alias `alias.{cmd}`"

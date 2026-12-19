@@ -6,6 +6,7 @@ mod directory;
 mod ipc;
 #[cfg(unix)]
 mod provider;
+mod scripts;
 
 use crate::prelude::*;
 use cargo_test_support::registry::Package;

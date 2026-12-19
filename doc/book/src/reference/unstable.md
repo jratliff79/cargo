@@ -2176,6 +2176,39 @@ also contain paths or values read from the environment.
 To force a local rebuild, clean the workspace and build with the cache disabled.
 If you enabled it in Cargo configuration, set `unstable.build-cache = false`.
 
+### Trusting a deterministic build script
+
+`-Zbuild-cache-script=NAME` with `-Zbuild-cache` authorizes Cargo to record
+the output of **one trusted workspace member** named `NAME`. The option
+is command-line only. Cargo still runs the script on each dirty build.
+
+This option is an assertion by the user. Cargo cannot sandbox a script or
+infer determinism from its rerun directives. Only use it for a script that:
+
+* Is a pure function of file names and contents inside its package, Cargo's
+  target, feature and profile settings, and declared environment values.
+  It must declare all file and inherited environment reads with
+  `rerun-if-changed` and `rerun-if-env-changed`.
+* Uses `OUT_DIR` and manifest paths only to locate files. It must ignore
+  prior outputs, file metadata, jobserver state, dynamic library paths and
+  other machine-specific settings. It must never depend on the clock,
+  randomness, subprocesses, external tools or the network.
+* Writes only regular UTF-8 files and directories inside `OUT_DIR`, with
+  no other side effects. Its output streams and generated data must be
+  portable and safe to share with all readers of the cache.
+
+Cargo limits this experiment to packages below the workspace root, without
+build dependencies or `links`. It requires an empty output directory and
+at least one relative file watch. Only rerun directives, `rustc-cfg`,
+`rustc-check-cfg`, `rustc-env` and warnings are supported. Cargo checks
+the executable, tools, package contents and directory membership, along
+with the command environment and declared environment values. It leaves
+overrides in effect and ignores scripts outside this subset.
+
+Pass `-Zbuild-cache-script` before a Cargo alias or invoke the built-in
+command directly. A workspace can define aliases, so Cargo rejects this
+option when it appears in the expanded command.
+
 ### Sharing compiled libraries through a directory
 
 Set `storage.dir` in your Cargo home configuration, with `--config`, or
