@@ -328,10 +328,11 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
         key
     } else if id.source_id().is_path() {
         // With object-only trimming rustc can retain absolute paths in
-        // metadata. hash_arguments keeps the package location in the key.
+        // metadata and debug sections. Bind both the package and the
+        // working directory even if the source argument is relative.
         match unit.profile.trim_paths {
             TomlTrimPaths::All => {}
-            TomlTrimPaths::Object if !unit.profile.debuginfo.is_turned_on() => {}
+            TomlTrimPaths::Object => {}
             _ => return Err(Bypass::UntrimmedPaths),
         }
         let root = unit.pkg.root();
@@ -688,6 +689,9 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
     // Even an empty rlib can embed absolute source paths in metadata.
     if !portable {
         hash.field("cwd", recipe.package.as_os_str().as_encoded_bytes());
+        if matches!(recipe.trim, TomlTrimPaths::Object) {
+            hash.field("workspace", recipe.cwd.as_os_str().as_encoded_bytes());
+        }
     }
     Some(())
 }

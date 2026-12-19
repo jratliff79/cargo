@@ -5,7 +5,7 @@
 //! | Registry library | Pinned source | Changed package, tool, flags or environment |
 //! | Git library | Same resolved commit | Different commit or source |
 //! | Path dependency | Trimmed workspace library | Untrimmed, incremental, wrapper |
-//! | Explicit target | Object trimming without debuginfo | Changed profile or target |
+//! | Explicit target | Object trimming at the same source path | Changed profile or target |
 //! | Transitive dependencies | Finished leaf outputs | Changed bytes or metadata only so far |
 //! | Build script | Same stdout and generated files | Changed directives, files or missing evidence |
 //! | Build script executable | Completed Rust libraries | Changed source, artifact or toolchain |
@@ -726,5 +726,37 @@ fn primary_library_with_internal_output_directories() {
             cmd.with_stderr_contains(LIB);
         }
         cmd.run();
+    }
+}
+
+#[cargo_test]
+fn object_trimming_with_debug_info_is_location_and_profile_specific() {
+    let p = fixture("original", SOURCE);
+    let moved = fixture("moved", SOURCE);
+    for profile in ["dev", "release"] {
+        for case in ["producer", "consumer", "changed", "moved"] {
+            let project = if case == "moved" { &moved } else { &p };
+            let mut cmd = project.cargo("build -v -Zbuild-cache");
+            cmd.masquerade_as_nightly_cargo(&["build-cache"])
+                .env(
+                    "CARGO_TARGET_DIR",
+                    p.root().with_file_name(format!("{profile}-{case}")),
+                )
+                .arg("--profile")
+                .arg(profile)
+                .arg("--config")
+                .arg(format!(r#"profile.{profile}.trim-paths="object""#))
+                .arg("--config")
+                .arg(format!(
+                    "profile.{profile}.debug={}",
+                    if case == "changed" { 1 } else { 2 }
+                ));
+            if case == "consumer" {
+                cmd.with_stderr_does_not_contain(LEAF);
+            } else {
+                cmd.with_stderr_contains(LEAF);
+            }
+            cmd.run();
+        }
     }
 }
