@@ -817,8 +817,8 @@ impl<'gctx> DrainState<'gctx> {
                         {
                             lease::Probe::Proceed => {}
                             lease::Probe::Owner(file) => lease = Some(file),
-                            lease::Probe::Busy => {
-                                self.leases.park(pending, index);
+                            lease::Probe::Busy(hint) => {
+                                self.leases.park(pending, index, hint);
                                 misses += 1;
                                 continue;
                             }

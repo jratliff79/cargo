@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use cargo_util::paths;
 
@@ -18,7 +19,7 @@ use crate::shared_storage::{check_directory, locking, open_regular};
 pub(crate) enum Probe {
     Proceed,
     Owner(File),
-    Busy,
+    Busy(Hint),
 }
 
 fn bounded_digest(path: &Path, budget: &mut u64) -> Option<ContentHash> {
@@ -144,26 +145,53 @@ fn script_key(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> 
     Some(key.finish_hash())
 }
 
-pub(crate) fn probe(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Probe {
+/// A hint may defer a pending command while a lease is busy. Refresh it
+/// periodically so changed inputs can stop waiting for an unrelated owner.
+#[derive(Clone, Copy)]
+pub(crate) struct Hint {
+    key: ContentHash,
+    observed: Instant,
+}
+
+pub(crate) fn probe(runner: &BuildRunner<'_, '_>, unit: &Unit, hint: Option<Hint>) -> Probe {
     let Some(cache) = &runner.unit_cache else {
         return Probe::Proceed;
     };
     let leases = &cache.store.layout.leases;
-    let key = if unit.mode.is_run_custom_build() {
-        script_key(runner, unit)
-    } else {
-        rustc_miss(runner, unit)
-    };
-    let Some(key) = key else {
-        return Probe::Proceed;
-    };
     if cfg!(target_os = "solaris") || crate::util::flock::is_on_nfs_mount(leases.parent().unwrap())
     {
         return Probe::Proceed;
     }
-    match try_acquire(leases, key) {
+    probe_key(leases, hint, Instant::now(), || {
+        if unit.mode.is_run_custom_build() {
+            script_key(runner, unit)
+        } else {
+            rustc_miss(runner, unit)
+        }
+    })
+}
+
+fn probe_key(
+    leases: &Path,
+    hint: Option<Hint>,
+    now: Instant,
+    observe: impl Fn() -> Option<ContentHash>,
+) -> Probe {
+    const MAX_AGE: Duration = Duration::from_millis(500);
+    let recent = hint.filter(|hint| now.duration_since(hint.observed) < MAX_AGE);
+    let hint = if let Some(hint) = recent {
+        hint
+    } else if let Some(key) = observe() {
+        Hint { key, observed: now }
+    } else {
+        return Probe::Proceed;
+    };
+    match try_acquire(leases, hint.key) {
+        // Recheck both the current index and the inputs before assigning
+        // ownership. Changed inputs can proceed without coordinating.
+        Ok(Some(_)) if recent.is_some() && observe() != Some(hint.key) => Probe::Proceed,
         Ok(Some(lease)) => Probe::Owner(lease),
-        Ok(None) => Probe::Busy,
+        Ok(None) => Probe::Busy(hint),
         Err(err) => {
             tracing::debug!(?err, "skipping build cache lease");
             Probe::Proceed
@@ -201,6 +229,38 @@ mod tests {
         assert_ne!(first, source_evidence(root).unwrap());
         fs::write(&module, vec![0; 256 * 1024]).unwrap();
         assert!(source_evidence(root).is_none());
+    }
+
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    #[test]
+    fn busy_polling_rechecks_inputs_before_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let leases = &dir.path().join("leases");
+        let first = ContentHash::of_bytes(b"first");
+        let second = ContentHash::of_bytes(b"second");
+        let owner = try_acquire(leases, first).unwrap().unwrap();
+        let now = Instant::now();
+        let Probe::Busy(hint) = probe_key(leases, None, now, || Some(first)) else {
+            panic!("expected contention");
+        };
+        assert!(matches!(
+            probe_key(leases, Some(hint), now, || panic!("unexpected rehash")),
+            Probe::Busy(_)
+        ));
+        let later = now + Duration::from_secs(1);
+        assert!(matches!(
+            probe_key(leases, Some(hint), later, || Some(second)),
+            Probe::Owner(_)
+        ));
+        drop(owner);
+        assert!(matches!(
+            probe_key(leases, Some(hint), now, || Some(second)),
+            Probe::Proceed
+        ));
+        assert!(matches!(
+            probe_key(leases, Some(hint), now, || Some(first)),
+            Probe::Owner(_)
+        ));
     }
 
     #[cfg(all(unix, not(target_os = "solaris")))]

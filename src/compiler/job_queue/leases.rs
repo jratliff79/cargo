@@ -19,6 +19,7 @@ const MAX_WAIT: Duration = Duration::from_secs(10);
 const MAX_DELAY: Duration = Duration::from_millis(80);
 
 pub(super) struct Wait {
+    hint: Option<lease::Hint>,
     start: Instant,
     delay: Duration,
 }
@@ -75,8 +76,9 @@ impl Leases {
             tracing::debug!(?index, "build cache lease wait expired");
             return lease::Probe::Proceed;
         }
-        let probe = lease::probe(runner, &job.unit);
-        if !matches!(probe, lease::Probe::Busy)
+        let hint = job.lease_wait.as_ref().and_then(|wait| wait.hint);
+        let probe = lease::probe(runner, &job.unit, hint);
+        if !matches!(probe, lease::Probe::Busy(_))
             && let Some(wait) = &job.lease_wait
         {
             tracing::debug!(?index, elapsed = ?wait.start.elapsed(), "finished waiting for build cache lease");
@@ -95,15 +97,17 @@ impl Leases {
         self.waiting.first_key_value().map(|(key, _)| key.at)
     }
 
-    pub(super) fn park(&mut self, mut job: Pending, index: UnitIndex) {
+    pub(super) fn park(&mut self, mut job: Pending, index: UnitIndex, hint: lease::Hint) {
         let now = Instant::now();
         let wait = job.lease_wait.get_or_insert_with(|| {
             tracing::debug!(?index, "waiting for build cache lease");
             Wait {
+                hint: None,
                 start: now,
                 delay: Duration::from_millis(5),
             }
         });
+        wait.hint = Some(hint);
         let wake = Wake {
             at: wait.next(now),
             index,
@@ -128,6 +132,7 @@ mod tests {
     fn retries_respect_original_deadline() {
         let start = Instant::now();
         let mut wait = Wait {
+            hint: None,
             start,
             delay: Duration::from_millis(5),
         };
