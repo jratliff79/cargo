@@ -2,7 +2,9 @@
 //! computable without constructing a command. Only the full request and the
 //! predicates from the compiler's dep-info can authorize reuse.
 
-use std::collections::BTreeMap;
+mod stage;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -67,7 +69,7 @@ pub(crate) fn lookup_key(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Lo
     {
         return None;
     }
-    let mut key = KeyHasher::new("cargo-registry-library-v1");
+    let mut key = KeyHasher::new("cargo-registry-library-v2");
     key.str_field("package", &id.to_string());
     key.str_field("source", id.source_id().url().as_str());
     key.str_field("checksum", unit.pkg.summary().checksum()?);
@@ -83,6 +85,7 @@ pub(crate) struct Recipe {
     source: PathBuf,
     build: PathBuf,
     output: PathBuf,
+    outputs: BTreeSet<PathBuf>,
     sysroot: PathBuf,
     trim: TomlTrimPaths,
     messages: PathBuf,
@@ -95,13 +98,28 @@ impl Recipe {
             tracing::trace!(?unit, "build cache bypass: unsupported unit");
             return None;
         };
+        let output = runner.files().output_dir(unit);
+        let mut outputs = BTreeSet::new();
+        for file in &*runner.outputs(unit).ok()? {
+            let name = file.path.strip_prefix(&output).ok()?;
+            if name.components().count() != 1
+                || !matches!(name.extension()?.to_str()?, "rlib" | "rmeta")
+            {
+                return None;
+            }
+            outputs.insert(name.to_owned());
+        }
+        if outputs.is_empty() {
+            return None;
+        }
         Some(Self {
             cache,
+            outputs,
             key,
             package: unit.pkg.root().to_owned(),
             source: unit.target.src_path().path()?.to_owned(),
             build: runner.bcx.ws.build_dir().into_path_unlocked(),
-            output: runner.files().output_dir(unit),
+            output,
             sysroot: runner.bcx.target_data.info(unit.kind).sysroot.clone(),
             trim: unit.profile.trim_paths.clone(),
             messages: runner.files().message_cache_path(unit),
@@ -142,6 +160,9 @@ impl Recipe {
                     None => None,
                 },
             );
+        }
+        for name in &self.outputs {
+            hash.field("output", name.as_os_str().as_encoded_bytes());
         }
         let sources = snapshot(&self.package)?;
         for (path, digest) in &sources {
@@ -323,7 +344,7 @@ fn env_digest(cmd: &ProcessBuilder, name: &str) -> Option<ContentHash> {
 }
 
 impl Request {
-    pub(crate) fn observe(&self, cmd: &ProcessBuilder) {
+    fn lookup(&self, cmd: &ProcessBuilder) -> Option<Manifest> {
         let store = &self.recipe.cache.store;
         for candidate in store.read_index(self.recipe.key).candidates {
             if candidate.request != Some(self.digest)
@@ -338,32 +359,39 @@ impl Request {
                 && manifest.request == self.digest
                 && manifest.inputs == candidate.files
                 && manifest.env == candidate.env
-                && snapshot(&self.recipe.package).as_ref() == Some(&self.sources)
             {
-                tracing::trace!(key = %self.recipe.key, "build cache predicted hit");
-                return;
+                return Some(manifest);
             }
         }
         tracing::trace!(key = %self.recipe.key, "build cache miss");
+        None
     }
 
-    pub(crate) fn record(self, cmd: &ProcessBuilder, dep_info: &Path) -> CargoResult<()> {
+    pub(crate) fn record(
+        self,
+        cmd: &ProcessBuilder,
+        dep_info: &Path,
+        started: filetime::FileTime,
+    ) -> CargoResult<Option<Publication>> {
         let recipe = &self.recipe;
         let Some(diagnostics) = Diagnostics::read(&recipe.messages) else {
-            return Ok(());
+            return Ok(None);
         };
         if snapshot(&recipe.package).as_ref() != Some(&self.sources) {
-            return Ok(());
+            return Ok(None);
         }
         let dep = fingerprint::parse_rustc_dep_info(dep_info)?;
         let mut inputs = Vec::new();
         for path in dep.files.keys() {
             let path = recipe.package.join(path);
+            if paths::mtime(&path)? >= started {
+                return Ok(None);
+            }
             let Ok(relative) = path.strip_prefix(&recipe.package) else {
-                return Ok(());
+                return Ok(None);
             };
             let Some(digest) = self.sources.get(relative) else {
-                return Ok(());
+                return Ok(None);
             };
             inputs.push(CandidateFile {
                 path: RootedPath::Pkg(paths::path2bytes(relative)?.to_vec()),
@@ -371,7 +399,7 @@ impl Request {
             });
         }
         if inputs.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         inputs.sort_by(|a, b| a.path.cmp(&b.path));
         let mut env = Vec::new();
@@ -379,7 +407,7 @@ impl Request {
             if !valid_env_name(&name)
                 || cmd.get_env(&name).as_deref() != value.as_deref().map(std::ffi::OsStr::new)
             {
-                return Ok(());
+                return Ok(None);
             }
             env.push(CandidateEnv {
                 value_hash: env_digest(cmd, &name),
@@ -387,25 +415,92 @@ impl Request {
             });
         }
         env.sort_by(|a, b| a.name.cmp(&b.name));
+        let store = &recipe.cache.store;
+        let mut files = BTreeMap::new();
+        for name in &recipe.outputs {
+            let path = recipe.output.join(name);
+            if !path.symlink_metadata()?.is_file() {
+                return Ok(None);
+            }
+            let Some(hash) = artifact_digest(&path, recipe)? else {
+                return Ok(None);
+            };
+            let object = store.store_object(&path, hash)?;
+            files.insert(name.clone(), object.file);
+        }
         let manifest = Manifest {
             diagnostics,
-            files: BTreeMap::new(),
+            files,
             request: self.digest,
             inputs,
             env,
         };
-        let store = &recipe.cache.store;
         let (entry, _pin) = store.write_manifest(&manifest)?;
-        store.update_index(
-            recipe.key,
-            Candidate {
+        Ok(Some(Publication {
+            cache: recipe.cache.clone(),
+            key: recipe.key,
+            candidate: Candidate {
                 request: Some(self.digest),
                 entry,
                 files: manifest.inputs,
                 env: manifest.env,
             },
-        )?;
-        Ok(())
+        }))
+    }
+}
+
+/// Scan and hash in a single pass, carrying enough bytes between reads
+/// to catch paths split across buffer boundaries.
+fn artifact_digest(path: &Path, recipe: &Recipe) -> io::Result<Option<ContentHash>> {
+    use std::io::Read as _;
+
+    let mut roots = vec![&recipe.build, &recipe.output];
+    if matches!(recipe.trim, TomlTrimPaths::All) {
+        roots.push(&recipe.package);
+    }
+    let patterns = roots
+        .iter()
+        .map(|root| memchr::memmem::Finder::new(root.as_os_str().as_encoded_bytes()))
+        .collect::<Vec<_>>();
+    let overlap = patterns
+        .iter()
+        .map(|p| p.needle().len())
+        .max()
+        .unwrap()
+        .saturating_sub(1);
+    let mut bytes = vec![0; 64 * 1024 + overlap];
+    let mut retained = 0;
+    let mut hash = blake3::Hasher::new();
+    let mut file = fs::File::open(path)?;
+    loop {
+        let n = file.read(&mut bytes[retained..])?;
+        if n == 0 {
+            break;
+        }
+        let end = retained + n;
+        if patterns.iter().any(|p| p.find(&bytes[..end]).is_some()) {
+            return Ok(None);
+        }
+        hash.update(&bytes[retained..end]);
+        retained = overlap.min(end);
+        bytes.copy_within(end - retained..end, 0);
+    }
+    Ok(Some(hash.finalize().into()))
+}
+
+/// The store's shared lock keeps the manifest and its objects alive until
+/// the writer publishes the local fingerprint and commits this index update.
+pub(crate) struct Publication {
+    cache: Arc<UnitCache>,
+    key: LookupKey,
+    candidate: Candidate,
+}
+
+impl Publication {
+    pub(crate) fn publish(self) {
+        if let Err(error) = self.cache.store.update_index(self.key, self.candidate) {
+            tracing::debug!(%error, "failed to publish cached compilation");
+        }
     }
 }
 

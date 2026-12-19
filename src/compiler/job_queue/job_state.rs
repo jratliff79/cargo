@@ -56,6 +56,9 @@ pub struct JobState<'a, 'gctx> {
     id: JobId,
 
     metadata: Cell<MetadataState>,
+    /// A compiled library is discoverable only after the local write succeeds.
+    pub(in crate::compiler) cache_publication:
+        Cell<Option<Box<crate::shared_storage::build_cache::Publication>>>,
 
     warning_handling: WarningHandling,
 
@@ -76,6 +79,7 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
             messages,
             output,
             id,
+            cache_publication: Cell::new(None),
             metadata: Cell::new(if rmeta_required {
                 MetadataState::Required
             } else {

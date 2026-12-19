@@ -102,6 +102,7 @@ Each new feature described below should explain how to use it.
     * [json-target-spec](#json-target-spec) --- Allows the use of `.json` custom target specs.
     * [hint-msrv](#hint-msrv) --- Allows Cargo to set `-Zhint-msrv`
     * [shared-object-storage](#shared-object-storage) --- Deduplicates build artifacts between workspaces
+    * [build-cache](#build-cache) --- Reuses compiled registry libraries across build directories.
 * rustdoc
     * [rustdoc-map](#rustdoc-map) --- Provides mappings for documentation to link to external sites like [docs.rs](https://docs.rs/).
     * [scrape-examples](#scrape-examples) --- Shows examples within documentation.
@@ -2138,6 +2139,37 @@ remain outside shared storage across builds.
 
 Note that some configuration options can improve or degrade the storage reduction rate.
 A notable example of this [`profile.trim-paths`](profiles.md#trim-paths) which helps by reducing the number of absolute paths in compiler outputs making more deduplication possible.
+
+## build-cache
+
+With `-Zbuild-cache`, Cargo can skip a rustc invocation by restoring a matching
+library from `$CARGO_HOME/storage`. Each workspace keeps its own target and
+build directories. This option works independently of
+[shared object storage](#shared-object-storage).
+
+```console
+$ cargo +nightly build -Zbuild-cache
+```
+
+The experiment covers `build` and `check` for registry libraries with a package
+checksum and no dependencies or build script. Cargo compiles other units
+normally. Compiler wrappers, custom rustflags, and inputs outside the package
+can also prevent reuse. Cargo checks the compiler, command, package contents,
+and environment variables reported by rustc before accepting a match.
+
+The registry source path normally affects the result. To make results portable
+across registry directories, consider setting
+[`trim-paths`](profiles.md#trim-paths) to `"all"` in the selected profile.
+Cargo preserves the requested path and debugging settings.
+
+Only use a cache whose writers you trust to supply executable code. Cargo
+checks stored files for corruption. Anyone able to replace both the files and
+their recorded hashes can supply a different build. Compiled artifacts can
+also contain paths or values read from the environment.
+
+`cargo clean` removes local build outputs and leaves the shared cache available.
+To force a local rebuild, clean the workspace and build with the cache disabled.
+If you enabled it in Cargo configuration, set `unstable.build-cache = false`.
 
 ## builtin-dependencies
 * Tracking Issue: [rust-lang/cargo#16960](https://github.com/rust-lang/cargo/issues/16960)

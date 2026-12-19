@@ -1,0 +1,137 @@
+//! Prepare a complete replacement privately. A failed stage has no effects
+//! on the output directory, diagnostics or translated dep-info.
+
+use std::fmt::Write as _;
+use tempfile::TempDir;
+
+use super::*;
+
+pub(crate) struct Staged {
+    dir: TempDir,
+    raw: PathBuf,
+    diagnostics: Diagnostics,
+}
+
+impl Staged {
+    pub(crate) fn install(
+        self,
+        output: &Path,
+        dep_info: &Path,
+        translate: impl FnOnce(&Path, &Path) -> CargoResult<()>,
+    ) -> CargoResult<Option<&'static str>> {
+        match dep_info.symlink_metadata() {
+            Ok(meta) => anyhow::ensure!(
+                meta.is_file(),
+                "invalid dep-info destination: {}",
+                dep_info.display()
+            ),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let translated =
+            tempfile::NamedTempFile::new_in(dep_info.parent().unwrap())?.into_temp_path();
+        translate(&self.raw, &translated)?;
+        // The dirty job created an empty directory. One rename installs all
+        // compiler outputs. No compiler may run after this mutation fails.
+        fs::remove_dir(output)?;
+        fs::rename(self.dir.path(), output)?;
+        translated.persist(dep_info)?;
+        Ok(match self.diagnostics {
+            Diagnostics::Silent => None,
+            Diagnostics::EmptyUnusedExterns => Some(Diagnostics::EMPTY_UNUSED_EXTERNS),
+        })
+    }
+}
+
+impl Request {
+    pub(crate) fn stage(
+        &self,
+        cmd: &ProcessBuilder,
+        dep_info: &Path,
+    ) -> CargoResult<Option<Staged>> {
+        let Some(manifest) = self.lookup(cmd) else {
+            return Ok(None);
+        };
+        let recipe = &self.recipe;
+        anyhow::ensure!(
+            recipe.outputs.iter().eq(manifest.files.keys()),
+            "unexpected compiler outputs"
+        );
+        let dir = tempfile::tempdir_in(recipe.output.parent().unwrap())?;
+        for (name, file) in &manifest.files {
+            recipe
+                .cache
+                .store
+                .materialize_object(file, &dir.path().join(name))?;
+        }
+        let contents = self.dep_info(&manifest, cmd, dep_info)?;
+        let raw = dir.path().join(dep_info.file_name().unwrap());
+        fs::write(&raw, contents)?;
+        if snapshot(&recipe.package).as_ref() != Some(&self.sources) {
+            return Ok(None);
+        }
+        recipe.cache.store.touch_index(recipe.key);
+        Ok(Some(Staged {
+            dir,
+            raw,
+            diagnostics: manifest.diagnostics,
+        }))
+    }
+
+    /// Reconstruct the makefile for this invocation. Never move a producer's
+    /// absolute paths or environment values into another build.
+    fn dep_info(
+        &self,
+        manifest: &Manifest,
+        cmd: &ProcessBuilder,
+        path: &Path,
+    ) -> CargoResult<String> {
+        let mut inputs = Vec::new();
+        for file in &manifest.inputs {
+            let RootedPath::Pkg(bytes) = &file.path else {
+                anyhow::bail!("invalid source root");
+            };
+            let relative = Path::new(std::str::from_utf8(bytes)?);
+            let InputDigest::Blake3(digest) = &file.digest else {
+                anyhow::bail!("invalid source digest");
+            };
+            anyhow::ensure!(self.sources.get(relative) == Some(digest), "unknown source");
+            let input = self.recipe.package.join(relative);
+            inputs.push(input.to_str().unwrap().replace(' ', "\\ "));
+        }
+        anyhow::ensure!(!inputs.is_empty(), "missing dep-info");
+        let prerequisites = inputs.join(" ");
+        let mut text = String::new();
+        writeln!(text, "{}: {prerequisites}\n", path.display())?;
+        for name in &self.recipe.outputs {
+            writeln!(
+                text,
+                "{}: {prerequisites}\n",
+                self.recipe.output.join(name).display()
+            )?;
+        }
+        for input in inputs {
+            writeln!(text, "{input}:")?;
+        }
+        for var in &manifest.env {
+            let name = &var.name;
+            anyhow::ensure!(valid_env_name(name), "invalid variable");
+            write!(text, "\n# env-dep:{name}")?;
+            if let Some(value) = cmd.get_env(name) {
+                let value = value
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("invalid environment value"))?;
+                write!(
+                    text,
+                    "={}",
+                    value
+                        .replace('\\', "\\\\")
+                        .replace('\n', "\\n")
+                        .replace('\r', "\\r")
+                )?;
+            }
+            text.push('\n');
+        }
+        Ok(text)
+    }
+}

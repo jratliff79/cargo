@@ -2036,15 +2036,15 @@ fn write_fingerprint(loc: &Path, fingerprint: &Fingerprint) -> CargoResult<()> {
     // as we can use the full hash.
     let hash = fingerprint.hash_u64();
     debug!("write fingerprint ({:x}) : {}", hash, loc.display());
-    paths::write(loc, util::to_hex(hash).as_bytes())?;
 
-    let json = serde_json::to_string(fingerprint).unwrap();
+    let json = serde_json::to_string(fingerprint)?;
     if cfg!(debug_assertions) {
         let f: Fingerprint = serde_json::from_str(&json).unwrap();
         assert_eq!(f.hash_u64(), hash);
     }
     paths::write(&loc.with_extension("json"), json.as_bytes())?;
-    Ok(())
+    // Write the hash last so a failed JSON write can't make the next build look fresh.
+    paths::write(loc, util::to_hex(hash).as_bytes())
 }
 
 fn touch_fingerprint(path: &Path) {
@@ -2139,10 +2139,12 @@ fn _compare_old_fingerprint(
     let old_fingerprint: Fingerprint = serde_json::from_str(&old_fingerprint_json)
         .with_context(|| internal("failed to deserialize json"))?;
     // Fingerprint can be empty after a failed rebuild (see `UnitWriteClaim::invalidate`).
-    if !old_fingerprint_short.is_empty() {
-        debug_assert_eq!(
-            util::to_hex(old_fingerprint.hash_u64()),
-            old_fingerprint_short
+    if !old_fingerprint_short.is_empty()
+        && util::to_hex(old_fingerprint.hash_u64()) != old_fingerprint_short
+    {
+        anyhow::bail!(
+            "fingerprint hash in `{}` does not match the detailed fingerprint",
+            old_hash_path.display()
         );
     }
 

@@ -202,6 +202,9 @@ impl InvalidatedUnit {
             None => None,
         };
         self.fingerprint_publisher.publish()?;
+        if let Some(publication) = state.cache_publication.take() {
+            publication.publish();
+        }
         Ok(hash)
     }
 }

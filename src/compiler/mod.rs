@@ -638,7 +638,12 @@ fn rustc(
     if hide_diagnostics_for_scrape_unit {
         output_options.show_diagnostics = false;
     }
-    let cache_recipe = crate::shared_storage::build_cache::Recipe::prepare(build_runner, unit);
+    // Restoring a library must never bypass an auxiliary output.
+    let cache_recipe = if sbom.is_none() && unremap_content.is_none() {
+        crate::shared_storage::build_cache::Recipe::prepare(build_runner, unit)
+    } else {
+        None
+    };
     let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
     return Ok(Work::new(move |state| {
         // Remove all files from the out dir to avoid overwriting a file that is hardlinked
@@ -672,9 +677,44 @@ fn rustc(
             add_custom_flags(&mut rustc, &script_outputs, script_metadatas)?;
         }
 
+        let translate = |raw: &Path, dest: &Path| {
+            fingerprint::translate_dep_info(
+                raw,
+                dest,
+                &cwd,
+                &pkg_root,
+                &build_dir,
+                &ws_root,
+                &rustc,
+                // Registry source files do not enter the local fingerprint.
+                is_local,
+                &env_config,
+            )
+        };
         let request = cache_recipe.and_then(|recipe| recipe.request(&rustc));
         if let Some(request) = &request {
-            request.observe(&rustc);
+            let staged = request.stage(&rustc, &rustc_dep_info_loc);
+            match staged {
+                Ok(Some(staged)) => {
+                    let timestamp = paths::set_invocation_time(&timestamp_file)?;
+                    let message = staged.install(&root, &dep_info_loc, translate)?;
+                    paths::set_file_time_no_err(dep_info_loc, timestamp);
+                    if let Some(line) = message {
+                        on_stderr_line(
+                            state,
+                            line,
+                            package_id,
+                            &manifest,
+                            &target,
+                            &mut output_options,
+                        )?;
+                    }
+                    tracing::trace!(%package_id, "restored cached compilation");
+                    return Ok(());
+                }
+                Ok(None) => {}
+                Err(error) => tracing::debug!(%error, "failed to stage cached compilation"),
+            }
         }
         state.running(&rustc);
         let timestamp = paths::set_invocation_time(&timestamp_file)?;
@@ -755,19 +795,7 @@ fn rustc(
         debug_assert_eq!(output_options.errors_seen, 0);
 
         if rustc_dep_info_loc.exists() {
-            fingerprint::translate_dep_info(
-                &rustc_dep_info_loc,
-                &dep_info_loc,
-                &cwd,
-                &pkg_root,
-                &build_dir,
-                &ws_root,
-                &rustc,
-                // Do not track source files in the fingerprint for registry dependencies.
-                is_local,
-                &env_config,
-            )
-            .with_context(|| {
+            translate(&rustc_dep_info_loc, &dep_info_loc).with_context(|| {
                 internal(format!(
                     "could not parse/generate dep info at: {}",
                     rustc_dep_info_loc.display()
@@ -776,10 +804,14 @@ fn rustc(
             // This mtime shift allows Cargo to detect if a source file was
             // modified in the middle of the build.
             paths::set_file_time_no_err(dep_info_loc, timestamp);
-            if let Some(request) = request
-                && let Err(error) = request.record(&rustc, &rustc_dep_info_loc)
-            {
-                tracing::debug!(%error, "failed to record compilation inputs");
+            if let Some(request) = request {
+                match request.record(&rustc, &rustc_dep_info_loc, timestamp) {
+                    Ok(Some(publication)) => {
+                        state.cache_publication.set(Some(Box::new(publication)))
+                    }
+                    Ok(None) => {}
+                    Err(error) => tracing::debug!(%error, "failed to record compilation inputs"),
+                }
             }
         }
 

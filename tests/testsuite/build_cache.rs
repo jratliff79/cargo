@@ -36,18 +36,223 @@ fn compare_registry_inputs() {
     let build = |dir: &str| {
         let mut cmd = app(dir).cargo("build -v -Zbuild-cache");
         cmd.masquerade_as_nightly_cargo(&["build-cache"])
-            .env("CARGO_LOG", "cargo::shared_storage::build_cache=trace")
-            .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]");
+            .env("CARGO_LOG", "cargo::shared_storage::build_cache=trace");
         cmd
     };
     build("first")
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
         .with_stderr_contains("[..]build cache miss[..]")
         .run();
     build("some space")
-        .with_stderr_contains("[..]build cache predicted hit[..]")
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name app [..]")
         .run();
     build("empty")
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
         .env("LIB_INPUT", "")
         .with_stderr_contains("[..]build cache miss[..]")
         .run();
+}
+
+#[cargo_test]
+fn private_directories_and_fresh_rebuild() {
+    Package::new("regdep", "0.1.0")
+        .file("src/lib.rs", r#"pub fn value() -> u32 { 42 }"#)
+        .publish();
+    let seed = app("seed");
+    let consumer = app("private build");
+    let build = |p: &Project| {
+        let mut command =
+            p.cargo("build -v -Zbuild-cache -Zfine-grain-locking -Zshared-object-storage");
+        command
+            .masquerade_as_nightly_cargo(&[
+                "build-cache",
+                "fine-grain-locking",
+                "shared-object-storage",
+            ])
+            .env("CARGO_BUILD_BUILD_DIR", p.root().join("intermediate"))
+            .arg("--config")
+            .arg(r#"profile.dev.trim-paths="all""#);
+        command
+    };
+    build(&seed)
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .run();
+    build(&consumer)
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name app [..]")
+        .run();
+    consumer
+        .process(consumer.bin("app"))
+        .with_stdout_data("42\n")
+        .run();
+    build(&consumer)
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name [..]")
+        .run();
+}
+
+#[cargo_test]
+fn corrupt_metadata_falls_back_before_installation() {
+    Package::new("regdep", "0.1.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 7 }")
+        .publish();
+    let build = |p: &Project| {
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"]);
+        cmd
+    };
+    let seed = app("seed");
+    build(&seed).run();
+    let metadata = seed
+        .glob("target/debug/build/regdep/*/out/*.rmeta")
+        .next()
+        .unwrap()
+        .unwrap();
+    let digest = blake3::hash(&std::fs::read(metadata).unwrap()).to_hex();
+    let path = cargo_test_support::paths::home()
+        .join(".cargo/storage/v2/objects")
+        .join(&digest[..2])
+        .join(&digest[2..]);
+    assert!(path.is_file());
+    std::fs::write(&path, "damaged").unwrap();
+    let second = app("second");
+    build(&second)
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .run();
+    second
+        .process(second.bin("app"))
+        .with_stdout_data("7\n")
+        .run();
+    build(&app("third"))
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .run();
+}
+
+#[cargo_test]
+fn failed_local_publication_does_not_seed_the_cache() {
+    Package::new("regdep", "0.1.0")
+        .file(
+            "src/lib.rs",
+            r#"pub fn value() -> &'static str { env!("LIB_INPUT") }"#,
+        )
+        .publish();
+    let build = |p: &Project| {
+        let mut cmd = p.cargo("check -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .env("LIB_INPUT", "new");
+        cmd
+    };
+    let seed = app("seed");
+    build(&seed).env("LIB_INPUT", "old").run();
+    let marker = seed
+        .glob("target/debug/build/regdep/*/fingerprint/lib-regdep")
+        .next()
+        .unwrap()
+        .unwrap();
+    let details = marker.with_extension("json");
+    std::fs::remove_file(&details).unwrap();
+    std::fs::create_dir(&details).unwrap();
+    build(&seed)
+        .with_status(101)
+        .with_stderr_contains("[ERROR] failed to write [..]lib-regdep.json[..]")
+        .run();
+    assert!(std::fs::read(&marker).unwrap().is_empty());
+    std::fs::remove_dir(details).unwrap();
+    build(&app("other"))
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .run();
+    build(&seed)
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .run();
+    assert!(!std::fs::read(&marker).unwrap().is_empty());
+}
+
+#[cargo_test]
+fn obstructed_dep_info_prevents_installation() {
+    Package::new("regdep", "0.1.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 9 }")
+        .publish();
+    let build = |p: &Project| {
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"]);
+        cmd
+    };
+    let seed = app("seed");
+    build(&seed).run();
+    let consumer = app("consumer");
+    let dep = seed
+        .glob("target/debug/build/regdep/*/fingerprint/dep-lib-regdep")
+        .next()
+        .unwrap()
+        .unwrap();
+    let dep = consumer.root().join(dep.strip_prefix(seed.root()).unwrap());
+    std::fs::create_dir_all(&dep).unwrap();
+    build(&consumer)
+        .with_status(101)
+        .with_stderr_contains("[ERROR] invalid dep-info destination[..]")
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .run();
+    assert!(!dep.with_file_name("lib-regdep").exists());
+    assert_eq!(
+        consumer
+            .glob("target/debug/build/regdep/*/out/*.rlib")
+            .count(),
+        0
+    );
+    std::fs::remove_dir(dep).unwrap();
+    build(&consumer)
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .run();
+    consumer
+        .process(consumer.bin("app"))
+        .with_stdout_data("9\n")
+        .run();
+}
+
+#[cargo_test]
+fn disabled_or_unsupported_commands_run_normally() {
+    Package::new("regdep", "0.1.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 5 }")
+        .publish();
+    app("seed")
+        .cargo("build -Zbuild-cache")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .run();
+    app("disabled")
+        .cargo("build -v")
+        .env("CARGO_LOG", "cargo::shared_storage::build_cache=trace")
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .with_stderr_does_not_contain("[..]build cache input hashed[..]")
+        .run();
+    app("custom")
+        .cargo("build -v -Zbuild-cache")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .env("RUSTFLAGS", "--cfg=custom")
+        .env("CARGO_LOG", "cargo::shared_storage::build_cache=trace")
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .with_stderr_does_not_contain("[..]build cache input hashed[..]")
+        .run();
+}
+
+#[cargo_test]
+fn external_reads_are_not_shared() {
+    Package::new("regdep", "0.1.0")
+        .file(
+            "src/lib.rs",
+            r#"pub fn value() -> &'static str { include_str!(env!("EXTERNAL_INPUT")) }"#,
+        )
+        .publish();
+    let input = cargo_test_support::paths::root().join("external input.txt");
+    for name in ["one", "two"] {
+        let p = app(name);
+        std::fs::write(&input, name).unwrap();
+        p.cargo("build -v -Zbuild-cache")
+            .masquerade_as_nightly_cargo(&["build-cache"])
+            .env("EXTERNAL_INPUT", &input)
+            .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
+            .run();
+        p.process(p.bin("app"))
+            .with_stdout_data(&format!("{name}\n"))
+            .run();
+    }
 }

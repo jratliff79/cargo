@@ -8,10 +8,11 @@
 use std::fs;
 use std::io::prelude::*;
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::process::Stdio;
 
 use cargo_test_support::registry::Package;
-use cargo_test_support::{basic_manifest, project, rustc_host, rustc_host_env, str};
+use cargo_test_support::{Project, basic_manifest, project, rustc_host, rustc_host_env, str};
 
 use super::death;
 use crate::prelude::*;
@@ -1829,6 +1830,98 @@ fn lld_is_fresh() {
         .with_stderr_data(str![[r#"
 [FRESH] foo v0.1.0 ([ROOT]/foo)
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+}
+
+fn checked_library() -> (Project, PathBuf) {
+    let p = project()
+        .file("src/lib.rs", r#"pub const VALUE: &str = env!("VARIANT");"#)
+        .build();
+    p.cargo("check").env("VARIANT", "old").run();
+    let hash = p
+        .glob("target/debug/build/foo/*/fingerprint/lib-foo")
+        .next()
+        .unwrap()
+        .unwrap();
+    (p, hash)
+}
+
+#[cargo_test]
+fn failed_fingerprint_json_write_forces_rebuild() {
+    let (p, hash) = checked_library();
+    let json = hash.with_extension("json");
+
+    // Make writing the details fail even when running as root.
+    fs::remove_file(&json).unwrap();
+    fs::create_dir(&json).unwrap();
+    p.cargo("check -v")
+        .env("VARIANT", "new")
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[CHECKING] foo v0.0.1 ([ROOT]/foo)
+[RUNNING] `rustc --crate-name foo [..]`
+[ERROR] failed to write `[ROOT]/foo/target/debug/build/foo/[HASH]/fingerprint/lib-foo.json`
+
+Caused by:
+...
+"#]])
+        .run();
+    assert_eq!(fs::read(&hash).unwrap(), b"");
+
+    fs::remove_dir(&json).unwrap();
+    p.cargo("check -v")
+        .env("VARIANT", "new")
+        .with_stderr_data(str![[r#"
+[CHECKING] foo v0.0.1 ([ROOT]/foo)
+[RUNNING] `rustc --crate-name foo [..]`
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+    assert!(json.is_file());
+    p.cargo("check -v")
+        .env("VARIANT", "new")
+        .with_stderr_data(str![[r#"
+[FRESH] foo v0.0.1 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn inconsistent_fingerprint_cannot_explain_rebuild() {
+    let (p, hash) = checked_library();
+    let valid = fs::read_to_string(&hash).unwrap();
+    let digit = if valid.starts_with('0') { '1' } else { '0' };
+    let other = format!("{digit}{}", &valid[1..]);
+
+    // Neither a malformed hash nor a different valid hash matches the details.
+    for damaged in ["invalid", &other] {
+        fs::write(&hash, damaged).unwrap();
+        p.cargo("check -v")
+            .env("VARIANT", "old")
+            .with_stderr_data(str![[r#"
+[CHECKING] foo v0.0.1 ([ROOT]/foo)
+[RUNNING] `rustc --crate-name foo [..]`
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+            .run();
+        assert_eq!(fs::read_to_string(&hash).unwrap(), valid);
+    }
+
+    // A failed rebuild leaves an empty hash but can still explain the change.
+    fs::write(&hash, "").unwrap();
+    p.cargo("check -v")
+        .env("VARIANT", "new")
+        .with_stderr_data(str![[r#"
+[DIRTY] foo v0.0.1 ([ROOT]/foo): the environment variable VARIANT changed
+[CHECKING] foo v0.0.1 ([ROOT]/foo)
+[RUNNING] `rustc --crate-name foo [..]`
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
