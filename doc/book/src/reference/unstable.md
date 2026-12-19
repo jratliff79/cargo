@@ -2201,6 +2201,11 @@ Git libraries resolved to a full commit and workspace libraries with
 at the workspace root, when both output directories are outside its package.
 Compilations with companion path mapping files still run normally. Explicit
 reads of `CARGO_MANIFEST_DIR` remain sensitive to relocation.
+With `trim-paths = "object"` and no debuginfo, Cargo can reuse workspace
+libraries across output directories at the same source location, including
+with an explicit target triple. Metadata can retain absolute paths, so
+moving the workspace still requires compilation in this profile.
+
 Cargo can also reuse a library that depends on a tree of Rust libraries or
 its own build script. It compares the finished dependencies' artifacts,
 script directives and generated files by content. When only metadata is

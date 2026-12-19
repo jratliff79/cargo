@@ -5,6 +5,7 @@
 //! | Registry library | Pinned source | Changed package, tool, flags or environment |
 //! | Git library | Same resolved commit | Different commit or source |
 //! | Path dependency | Trimmed workspace library | Untrimmed, incremental, wrapper |
+//! | Explicit target | Object trimming without debuginfo | Changed profile or target |
 //! | Transitive dependencies | Finished leaf outputs | Changed bytes or metadata only so far |
 //! | Build script | Same stdout and generated files | Changed directives, files or missing evidence |
 //! | Build script executable | Standalone host compilation | Changed source or toolchain |
@@ -481,6 +482,49 @@ fn proc_macro_compilation_preserves_expansion() {
         let expected = input + offset;
         p.process(p.bin("app"))
             .with_stdout_data(&format!("{expected} [ROOT]/{root}\n"))
+            .run();
+    }
+}
+
+#[cargo_test]
+fn object_trimming_with_explicit_target() {
+    let target = cargo_test_support::rustc_host();
+    let original = fixture("original", SOURCE);
+    let moved = fixture("moved", SOURCE);
+    for case in ["producer", "consumer", "profile", "implicit", "relocated"] {
+        let (root, p) = if case == "relocated" {
+            ("moved", &moved)
+        } else {
+            ("original", &original)
+        };
+        let out = p.root().with_file_name(format!("{case}-out"));
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .env("CARGO_TARGET_DIR", &out)
+            .arg("--config")
+            .arg(r#"profile.dev.trim-paths="object""#)
+            .arg("--config")
+            .arg("profile.dev.debug=false");
+        if case != "implicit" {
+            cmd.arg("--target").arg(target);
+        }
+        if case == "profile" {
+            cmd.arg("--config").arg("profile.dev.opt-level=1");
+        }
+        if case == "consumer" {
+            cmd.with_stderr_does_not_contain(LEAF);
+        } else {
+            cmd.with_stderr_contains(LEAF);
+        }
+        cmd.run();
+        let out = if case == "implicit" {
+            out
+        } else {
+            out.join(target)
+        };
+        let bin = out.join("debug").join(p.bin("app").file_name().unwrap());
+        p.process(bin)
+            .with_stdout_data(&format!("42 [ROOT]/{root}\n"))
             .run();
     }
 }

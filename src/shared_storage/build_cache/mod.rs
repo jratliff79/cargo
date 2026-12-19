@@ -237,8 +237,12 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
         key.str_field("version", &id.version().to_string());
         key
     } else if id.source_id().is_path() {
-        if !matches!(unit.profile.trim_paths, TomlTrimPaths::All) {
-            return Err(Bypass::UntrimmedPaths);
+        // With object-only trimming rustc can retain absolute paths in
+        // metadata. hash_arguments keeps the package location in the key.
+        match unit.profile.trim_paths {
+            TomlTrimPaths::All => {}
+            TomlTrimPaths::Object if !unit.profile.debuginfo.is_turned_on() => {}
+            _ => return Err(Bypass::UntrimmedPaths),
         }
         let root = unit.pkg.root();
         let relative = root
