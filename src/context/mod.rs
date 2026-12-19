@@ -233,6 +233,7 @@ pub struct GlobalContext {
     pub nightly_features_allowed: bool,
     /// `WorkspaceRootConfigs` that have been found
     ws_roots: Mutex<HashMap<PathBuf, WorkspaceRootConfig>>,
+    source_cache: OnceLock<Option<crate::shared_storage::source::SourceCache>>,
     shared_store: OnceLock<Option<Arc<crate::shared_storage::store::Store>>>,
     /// The global cache tracker is a database used to track disk cache usage.
     global_cache_tracker: OnceLock<Mutex<GlobalCacheTracker>>,
@@ -346,6 +347,7 @@ impl GlobalContext {
             env_config: Default::default(),
             nightly_features_allowed: matches!(&*features::channel(), "nightly" | "dev"),
             ws_roots: Default::default(),
+            source_cache: Default::default(),
             shared_store: Default::default(),
             global_cache_tracker: Default::default(),
             deferred_global_last_use: Default::default(),
@@ -811,11 +813,39 @@ impl GlobalContext {
             .unstable_advanced_env(self.cli_unstable().advanced_env))
     }
 
+    pub(crate) fn source_cache(&self) -> Option<&crate::shared_storage::source::SourceCache> {
+        if !self.cli_unstable().source_cache {
+            return None;
+        }
+        self.source_cache
+            .get_or_init(|| {
+                let store = self.shared_store()?.clone();
+                crate::shared_storage::source::SourceCache::new(self, store)
+                    .map_err(|error| {
+                        crate::display_warning_with_error(
+                            "disabling source cache",
+                            &error,
+                            &mut self.shell(),
+                        );
+                    })
+                    .ok()
+            })
+            .as_ref()
+    }
+
+    /// Finish any source uploads before process replacement or exit, where
+    /// the global context may never be dropped.
+    pub fn finish_source_cache(&self) {
+        if let Some(Some(cache)) = self.source_cache.get() {
+            cache.finish();
+        }
+    }
+
     /// Open the store at most once across build attempts.
     pub(crate) fn shared_store(&self) -> Option<&Arc<crate::shared_storage::store::Store>> {
         self.shared_store
             .get_or_init(|| {
-                if !self.cli_unstable().build_cache {
+                if !self.cli_unstable().build_cache && !self.cli_unstable().source_cache {
                     return None;
                 }
                 let root = self
@@ -827,7 +857,7 @@ impl GlobalContext {
                     Ok(store) => Some(Arc::new(store)),
                     Err(err) => {
                         crate::display_warning_with_error(
-                            "disabling build cache",
+                            "disabling shared cache",
                             &err,
                             &mut self.shell(),
                         );
@@ -974,6 +1004,9 @@ impl GlobalContext {
                 .ok()
                 .and_then(|n| n.offline)
                 .unwrap_or(false);
+        if self.unstable_flags.source_cache {
+            crate::shared_storage::tier::Destination::configured(self)?;
+        }
         let cli_target_dir = target_dir.as_ref().map(|dir| Filesystem::new(dir.clone()));
         self.target_dir = cli_target_dir;
 

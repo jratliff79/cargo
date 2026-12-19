@@ -125,5 +125,6 @@ pub fn run(
 
     gctx.shell().status("Running", process.to_string())?;
 
+    gctx.finish_source_cache();
     process.exec_replace()
 }

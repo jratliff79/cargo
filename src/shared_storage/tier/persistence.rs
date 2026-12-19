@@ -315,19 +315,34 @@ pub(crate) struct Persistence {
     stop: Arc<OnceLock<Instant>>,
 }
 
-impl Persistence {
-    pub(crate) fn start(gctx: &GlobalContext, store: Arc<Store>) -> CargoResult<Option<Self>> {
-        let worker = match (setting(gctx, "dir")?, setting(gctx, "endpoint")?) {
+pub(crate) enum Destination {
+    Directory(PathBuf),
+    Endpoint(PathBuf),
+}
+
+impl Destination {
+    pub(crate) fn configured(gctx: &GlobalContext) -> CargoResult<Option<Self>> {
+        match (setting(gctx, "dir")?, setting(gctx, "endpoint")?) {
             (Some(_), Some(_)) => {
                 anyhow::bail!("configure only one of storage.dir and storage.endpoint")
             }
-            (Some(dir), None) => {
+            (Some(dir), None) => Ok(Some(Self::Directory(dir))),
+            (None, Some(endpoint)) => Ok(Some(Self::Endpoint(endpoint))),
+            (None, None) => Ok(None),
+        }
+    }
+}
+
+impl Persistence {
+    pub(crate) fn start(gctx: &GlobalContext, store: Arc<Store>) -> CargoResult<Option<Self>> {
+        let worker = match Destination::configured(gctx)? {
+            Some(Destination::Directory(dir)) => {
                 let path = dir.join("cargo").join("v1");
                 let tier = Box::new(Directory::new(&path));
                 Self::spawn(store, path, tier)
             }
             #[cfg(unix)]
-            (None, Some(path)) if gctx.network_allowed() => {
+            Some(Destination::Endpoint(path)) if gctx.network_allowed() => {
                 let tier = super::ipc::Client::new(path.clone(), store.layout.staging.clone());
                 Self::spawn(store, path, Box::new(tier))
             }

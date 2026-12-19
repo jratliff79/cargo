@@ -191,6 +191,7 @@ mod script;
 mod search;
 mod shared_storage;
 mod shell_quoting;
+mod source_cache;
 mod source_replacement;
 mod ssh;
 mod standard_lib;

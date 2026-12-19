@@ -436,9 +436,45 @@ impl<'gctx> RegistryIndex<'gctx> {
             self.gctx.cli_unstable(),
             &self.cache_manager,
         )
-        .await?
-        .unwrap_or_default();
-        Ok(Rc::new(summaries))
+        .await;
+        if self.source_id.is_remote_registry()
+            && let Some(cache) = self.gctx.source_cache()
+            && let Some(url) = crate::shared_storage::source::identity(&self.source_id)
+        {
+            let name = name.to_lowercase();
+            let key = crate::shared_storage::source::key("registry-index", &[url, &name]);
+            if matches!(summaries, Ok(Some(_))) {
+                if let Some(bytes) = self.cache_manager.get(&name)
+                    && let Some(snapshot) = snapshot(&name, &bytes)
+                {
+                    cache.record(key, &snapshot);
+                }
+            } else if !self.gctx.network_allowed()
+                && self.cache_manager.get(&name).is_none()
+                && let Some(bytes) = cache.read(key, MAX_INDEX_ENTRY)
+                && let Some(seed) = self.seed(&name, &bytes)
+            {
+                return Ok(Rc::new(seed));
+            }
+        }
+        Ok(Rc::new(summaries?.unwrap_or_default()))
+    }
+
+    /// A trusted offline seed is invocation-local. Never replace a populated
+    /// index or its HTTP validators with a potentially older snapshot.
+    fn seed(&self, name: &str, data: &[u8]) -> Option<Summaries> {
+        let mut result = Summaries::default();
+        for line in split(data, b'\n') {
+            let entry = IndexSummary::parse(line, self.source_id, self.gctx.cli_unstable()).ok()?;
+            let id = entry.package_id();
+            if !id.name().eq_ignore_ascii_case(name) || matches!(entry, IndexSummary::Invalid(_)) {
+                return None;
+            }
+            result
+                .versions
+                .push((id.version().clone(), RefCell::new(entry.into())));
+        }
+        Some(result)
     }
 
     /// Clears the in-memory summaries cache.
@@ -911,4 +947,36 @@ fn split(haystack: &[u8], needle: u8) -> impl Iterator<Item = &[u8]> {
     }
 
     Split { haystack, needle }
+}
+
+const MAX_INDEX_ENTRY: u64 = 16 << 20;
+
+/// Export only known package fields. In particular, never export config.json,
+/// authorization headers, cache validators or unknown server extensions.
+fn snapshot(name: &str, data: &[u8]) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for (version, line) in SummariesCache::parse(data).ok()?.versions {
+        let pkg: IndexPackage<'_> = serde_json::from_slice(line).ok()?;
+        if !pkg.name.eq_ignore_ascii_case(name) || pkg.vers != version {
+            return None;
+        }
+        for dep in &pkg.deps {
+            if let Some(registry) = &dep.registry {
+                let url = url::Url::parse(registry).ok()?;
+                if !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+                {
+                    return None;
+                }
+            }
+        }
+        serde_json::to_writer(&mut bytes, &pkg).ok()?;
+        bytes.push(b'\n');
+        if bytes.len() as u64 > MAX_INDEX_ENTRY {
+            return None;
+        }
+    }
+    (!bytes.is_empty()).then_some(bytes)
 }

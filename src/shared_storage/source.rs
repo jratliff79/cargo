@@ -1,0 +1,193 @@
+//! Invocation-wide source snapshots. Capture bytes under the package-cache
+//! lock. Only verified immutable objects and keys survive resolution, so a
+//! nested resolution or a build retry cannot queue the same upload twice.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+
+use super::keys::{ContentHash, LookupKey};
+use super::store::{Candidate, LoadedManifest, Store, StoredFile};
+use super::tier::Persistence;
+use crate::workspace::SourceId;
+use crate::{CargoResult, GlobalContext};
+
+/// The effective registry includes source replacement. Credentials in a URL
+/// make it ineligible, even for hashing. Transport configuration stays local.
+pub(crate) fn identity(source: &SourceId) -> Option<&str> {
+    let url = source.url();
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    Some(source.canonical_url().raw_canonicalized_url().as_str())
+}
+
+pub(crate) fn key(kind: &str, fields: &[&str]) -> LookupKey {
+    let mut h = blake3::Hasher::new_derive_key("cargo.source.v1");
+    for field in std::iter::once(kind).chain(fields.iter().copied()) {
+        h.update(&(field.len() as u64).to_le_bytes());
+        h.update(field.as_bytes());
+    }
+    LookupKey::from_hash(h.finalize().into())
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    source: LookupKey,
+    files: BTreeMap<String, StoredFile>,
+}
+
+#[derive(Default)]
+struct Invocation {
+    looked_up: BTreeSet<LookupKey>,
+    pending: BTreeMap<LookupKey, Candidate>,
+}
+
+pub(crate) struct SourceCache {
+    store: Arc<Store>,
+    tier: Mutex<Option<Persistence>>,
+    state: Mutex<Invocation>,
+}
+
+impl SourceCache {
+    pub(crate) fn new(gctx: &GlobalContext, store: Arc<Store>) -> CargoResult<Self> {
+        let tier = Persistence::start(gctx, store.clone())?;
+        Ok(Self {
+            store,
+            tier: Mutex::new(tier),
+            state: Mutex::default(),
+        })
+    }
+
+    /// Read a complete snapshot, bounded by the consumer's format limit.
+    /// Missing or untrusted candidates leave ordinary fetching available.
+    pub(crate) fn read(&self, key: LookupKey, limit: u64) -> Option<Vec<u8>> {
+        if let Some(bytes) = self.read_local(key, limit) {
+            return Some(bytes);
+        }
+        if !self.state.lock().unwrap().looked_up.insert(key) {
+            return None;
+        }
+        self.tier
+            .lock()
+            .unwrap()
+            .as_ref()?
+            .prefetch(&self.store, std::iter::once(key));
+        self.read_local(key, limit)
+    }
+
+    fn read_local(&self, key: LookupKey, limit: u64) -> Option<Vec<u8>> {
+        for candidate in self.store.read_index(key).candidates {
+            let LoadedManifest::Found(_pin, manifest) =
+                self.store.load_manifest::<Snapshot>(candidate.entry)
+            else {
+                continue;
+            };
+            let Some(file) = manifest.files.get("data") else {
+                continue;
+            };
+            if manifest.source != key
+                || manifest.files.len() != 1
+                || candidate.request != Some(file.hash)
+                || !candidate.env.is_empty()
+                || !candidate.files.is_empty()
+            {
+                continue;
+            }
+            let path = self.store.layout.object_path(file.hash);
+            if let Ok(bytes) = super::read_limited(&path, limit)
+                && ContentHash::of_bytes(&bytes) == file.hash
+            {
+                self.store.touch_index(key);
+                tracing::debug!(%key, "loaded source snapshot");
+                return Some(bytes);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn record(&self, key: LookupKey, data: &[u8]) {
+        if let Err(error) = self.capture(key, data) {
+            tracing::debug!(%error, "could not capture source snapshot");
+        }
+    }
+
+    fn capture(&self, key: LookupKey, data: &[u8]) -> CargoResult<()> {
+        let hash = ContentHash::of_bytes(data);
+        if self
+            .state
+            .lock()
+            .unwrap()
+            .pending
+            .get(&key)
+            .is_some_and(|c| c.request == Some(hash))
+        {
+            return Ok(());
+        }
+        let mut staged = tempfile::NamedTempFile::new_in(&self.store.layout.staging)?;
+        staged.write_all(data)?;
+        let object = self.store.store_object(staged.path(), hash)?;
+        let snapshot = Snapshot {
+            source: key,
+            files: BTreeMap::from([("data".to_owned(), object.file)]),
+        };
+        let (entry, _pin) = self.store.write_manifest(&snapshot)?;
+        // A refreshed index is a distinct immutable snapshot. Unlike compiled
+        // outputs, different snapshots of a mutable source can coexist.
+        let candidate = Candidate {
+            request: Some(hash),
+            ..Candidate::unconditional(entry)
+        };
+        self.state.lock().unwrap().pending.insert(key, candidate);
+        Ok(())
+    }
+
+    pub(crate) fn finish(&self) {
+        let tier = self.tier.lock().unwrap().take();
+        let pending = std::mem::take(&mut self.state.lock().unwrap().pending);
+        if pending.is_empty() {
+            return;
+        }
+        if let Some(tier) = &tier {
+            // Wait within the normal prefetch budget for repository discovery
+            // before recording the first upload on a write-only invocation.
+            tier.prefetch(&self.store, std::iter::empty());
+        }
+        for (key, candidate) in pending {
+            if let Err(error) = self
+                .store
+                .update_index_with_limit(key, candidate.clone(), 4)
+            {
+                tracing::debug!(%error, "could not publish source snapshot");
+                continue;
+            }
+            tracing::debug!(%key, "published source snapshot");
+            if let Some(tier) = &tier
+                && let Err(error) = tier.schedule(key, &candidate)
+            {
+                tracing::debug!(%error, "could not schedule source upload");
+            }
+        }
+    }
+}
+
+impl Drop for SourceCache {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.finish();
+        }
+    }
+}
+
+impl std::fmt::Debug for SourceCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceCache").finish_non_exhaustive()
+    }
+}

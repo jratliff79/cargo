@@ -883,6 +883,13 @@ impl<'gctx> Source for RegistrySource<'gctx> {
 
     async fn download(&self, package: PackageId) -> CargoResult<MaybePackage> {
         let hash = self.index.hash(package, &*self.ops).await?;
+        if self.gctx.cli_unstable().source_cache
+            && self.source_id.is_remote_registry()
+            && let Ok(Some(file)) =
+                download::from_storage(self.ops.cache_path(), self.gctx, self.name, package, &hash)
+        {
+            return self.get_pkg(package, &file).await.map(MaybePackage::Ready);
+        }
         match self.ops.download(package, &hash).await? {
             MaybeLock::Ready(file) => self.get_pkg(package, &file).await.map(MaybePackage::Ready),
             MaybeLock::Download {

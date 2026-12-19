@@ -9,7 +9,7 @@ mod ipc;
 mod persistence;
 #[cfg(unix)]
 mod protocol;
-pub(crate) use persistence::Persistence;
+pub(crate) use persistence::{Destination, Persistence};
 #[cfg(test)]
 mod tests;
 

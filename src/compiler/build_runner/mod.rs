@@ -393,7 +393,9 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         if self.build_dir_use == BuildDirUse::FineGrained {
             self.command_preparation = CommandPreparation::Deferred;
         }
-        if let Some(store) = self.bcx.gctx.shared_store() {
+        if self.bcx.gctx.cli_unstable().build_cache
+            && let Some(store) = self.bcx.gctx.shared_store()
+        {
             self.unit_cache = Some(Arc::new(
                 crate::shared_storage::build_cache::UnitCache::new(
                     Arc::clone(store),

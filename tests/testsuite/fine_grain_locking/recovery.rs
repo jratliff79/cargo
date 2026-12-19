@@ -774,3 +774,36 @@ fn set_descriptor_limit(child: &CargoProcess, soft: libc::rlim_t) {
         );
     }
 }
+
+#[cargo_test]
+fn source_cache_publishes_once_on_exclusive_retry() {
+    if !locking_supported() {
+        return;
+    }
+    let p = parent_and_dependency_project(DependencyKind::Registry);
+    p.cargo("check -Zfine-grain-locking")
+        .env("VARIANT", "source")
+        .masquerade_as_nightly_cargo(&["fine-grain-locking"])
+        .run();
+    let parent = UnitFiles::find(&p.build_dir(), "p");
+    let peer = ReadPeer::lock(&p.build_dir(), &parent);
+    p.change_file("src/lib.rs", "pub fn updated() {}");
+    fs::remove_dir_all(paths::cargo_home().join("registry/cache")).unwrap();
+    let mut cmd = p.cargo("check --locked -Zsource-cache -Zfine-grain-locking");
+    cmd.masquerade_as_nightly_cargo(&["source-cache", "fine-grain-locking"])
+        .env("VARIANT", "source")
+        .env("CARGO_LOG", "cargo::util::flock=trace,cargo::shared_storage::source=debug,cargo::ops::resolve=trace");
+    let mut build = CargoProcess::spawn(cmd, &WrapperControls::new());
+    build.wait_for_stderr("waiting for file lock on build directory");
+    assert!(!build.stderr().contains("published source snapshot"));
+    drop(peer);
+    let CargoExit { status, stderr } = build.wait();
+    assert!(status.success(), "{stderr}");
+    assert_eq!(stderr.matches("Downloaded d v0.1.0").count(), 1, "{stderr}");
+    assert_eq!(
+        stderr.matches("published source snapshot").count(),
+        2,
+        "{stderr}"
+    );
+    assert_eq!(stderr.matches("previous: graph:").count(), 2, "{stderr}");
+}

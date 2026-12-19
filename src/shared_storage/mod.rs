@@ -11,6 +11,7 @@ pub(crate) mod build_cache;
 pub(crate) mod keys;
 pub(crate) mod layout;
 pub(crate) mod locking;
+pub(crate) mod source;
 #[allow(
     dead_code,
     reason = "private named-root APIs are used by optional cache clients"

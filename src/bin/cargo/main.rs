@@ -63,6 +63,7 @@ fn main() {
         cli::main(&mut gctx)
     };
 
+    gctx.finish_source_cache();
     match result {
         Err(e) => cargo::exit_with_error(e, &mut *gctx.shell()),
         Ok(()) => {}

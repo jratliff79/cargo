@@ -191,7 +191,9 @@ impl<'a> SummariesCache<'a> {
         while let Some(version) = iter.next() {
             let version = str::from_utf8(version)?;
             let version = Version::parse(version)?;
-            let summary = iter.next().unwrap();
+            let summary = iter
+                .next()
+                .ok_or_else(|| anyhow::format_err!("incomplete registry cache entry"))?;
             ret.versions.push((version, summary));
         }
         Ok(ret)

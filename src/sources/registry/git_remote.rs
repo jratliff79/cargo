@@ -419,7 +419,12 @@ impl<'gctx> RegistryData for GitRegistry<'gctx> {
     }
 
     async fn download(&self, pkg: PackageId, checksum: &str) -> CargoResult<MaybeLock> {
-        let registry_config = self.config().await?.unwrap();
+        // An offline index seed can resolve a package without supplying
+        // registry configuration. Its archive may still be unavailable.
+        let registry_config = self
+            .config()
+            .await?
+            .context("registry index is missing config.json")?;
 
         download::download(
             &self.cache_path,
