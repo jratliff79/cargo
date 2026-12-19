@@ -300,7 +300,7 @@ impl Store {
         check_partition(&src)?;
         let source = open_regular(&src)?;
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        let hasher = copy_and_hash(source, &mut tmp, &mut [0; 64 * 1024])?;
+        let hasher = materialize_and_hash(source, tmp.as_file_mut())?;
         ensure!(
             ContentHash::from_blake3(hasher.finalize()) == file.hash,
             "invalid stored object"
@@ -460,6 +460,31 @@ fn install(staged: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
     }
 }
 
+/// Keep both descriptors open throughout. A clone is an independent
+/// snapshot, so verify the destination even if the source still looks valid.
+fn materialize_and_hash(source: File, destination: &mut File) -> io::Result<blake3::Hasher> {
+    let mut buffer = [0; 64 * 1024];
+    #[cfg(target_os = "linux")]
+    if source.metadata()?.len() >= 128 * 1024 {
+        use std::io::Seek;
+        use std::os::fd::AsRawFd;
+
+        // SAFETY: FICLONE takes the source descriptor by value. Both
+        // descriptors stay live and the destination is a fresh private file.
+        let result =
+            unsafe { libc::ioctl(destination.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) };
+        destination.rewind()?;
+        if result == 0 {
+            tracing::trace!("verifying cloned storage object");
+            return copy_and_hash(destination, io::sink(), &mut buffer);
+        }
+        // A failed clone can have copied a prefix. Start the streaming
+        // fallback with an empty file even on partially supported mounts.
+        destination.set_len(0)?;
+    }
+    copy_and_hash(source, destination, &mut buffer)
+}
+
 /// Hash the bytes written to a private file in the same pass that copies
 /// them. Never reopen the source between verification and materialization.
 pub(super) fn copy_and_hash(
@@ -521,7 +546,10 @@ mod tests {
         let object = store.store_object(&src, hash).unwrap();
         store.materialize_object(&object.file, &dst).unwrap();
         assert_eq!(fs::read(&dst).unwrap(), bytes);
-        fs::write(store.layout.object_path(hash), "corrupted").unwrap();
+        fs::write(&dst, "edited").unwrap();
+        assert_eq!(fs::read(store.layout.object_path(hash)).unwrap(), bytes);
+        fs::write(&dst, &bytes).unwrap();
+        fs::write(store.layout.object_path(hash), vec![2; bytes.len()]).unwrap();
         assert_eq!(fs::read(&dst).unwrap(), bytes);
         let other = dir.path().join("other");
         assert!(store.materialize_object(&object.file, &other).is_err());
