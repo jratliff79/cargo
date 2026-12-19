@@ -55,6 +55,7 @@ pub(crate) struct UnitCache {
     toolchains: toolchain::Toolchains,
     /// Metadata readiness does not imply that all objects have been published.
     completed: Mutex<BTreeSet<UnitIndex>>,
+    artifacts: dependencies::Artifacts,
 }
 
 impl Drop for UnitCache {
@@ -78,6 +79,7 @@ impl UnitCache {
             store,
             toolchains: toolchain::Toolchains::default(),
             completed: Mutex::default(),
+            artifacts: dependencies::Artifacts::default(),
         })
     }
 
@@ -90,6 +92,7 @@ impl UnitCache {
             tier.cancel_prefetch();
         }
         self.completed.lock().unwrap().clear();
+        self.artifacts.clear();
     }
 
     pub(crate) fn has_provider(&self) -> bool {
