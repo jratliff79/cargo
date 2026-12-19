@@ -50,6 +50,7 @@ fn compare_registry_inputs() {
     build("first")
         .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
         .with_stderr_contains("[..]build cache miss[..]")
+        .with_stderr_contains("[..]build cache bypass[..]reason=TargetKind[..]")
         .run();
     build("some space")
         .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")

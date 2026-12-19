@@ -54,7 +54,7 @@ impl UnitCache {
     pub(crate) fn prefetch(&self, runner: &BuildRunner<'_, '_>) {
         if let Some(tier) = &self.persistence {
             let keys = runner.bcx.unit_graph.keys().filter_map(|unit| {
-                lookup_key(runner, unit).or_else(|| {
+                lookup_key(runner, unit).ok().or_else(|| {
                     script::Recipe::prepare(runner, unit).map(|recipe| recipe.lookup_key())
                 })
             });
@@ -78,50 +78,92 @@ impl UnitCache {
     }
 }
 
+/// The first rule that excludes a unit. Avoid logging the command,
+/// source paths or inherited environment when explaining a bypass.
+#[derive(Debug)]
+enum Bypass {
+    TargetKind,
+    Primary,
+    Dependencies,
+    NativeLinks,
+    Wrapper,
+    CompilerOptions,
+    Incremental,
+    Fingerprinting,
+    RegistryChecksum,
+    UntrimmedPaths,
+    PackageLayout,
+    SourceKind,
+}
+
 /// A coarse lookup needs no source reads or dependency observations.
-pub(crate) fn lookup_key(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<LookupKey> {
+fn lookup_key(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<LookupKey, Bypass> {
     let bcx = runner.bcx;
     let compiler = bcx.rustc();
     let id = unit.pkg.package_id();
     if !matches!(
         unit.mode,
         CompileMode::Build | CompileMode::Check { test: false }
-    ) || !matches!(
-        &*unit.target.rustc_crate_types(),
-        [CrateType::Lib | CrateType::Rlib]
     ) || !unit.target.is_lib()
+        || !matches!(
+            &*unit.target.rustc_crate_types(),
+            [CrateType::Lib | CrateType::Rlib]
+        )
         || unit.artifact.is_true()
         || unit.is_std
-        || !dependencies::supported(runner, unit)
-        || unit.pkg.manifest().links().is_some()
-        || runner.is_primary_package(unit)
-        || bcx.roots.contains(unit)
-        || compiler.wrapper.is_some()
-        || compiler.workspace_wrapper.is_some()
-        || !unit.rustflags.is_empty()
+    {
+        return Err(Bypass::TargetKind);
+    }
+    if runner.is_primary_package(unit) || bcx.roots.contains(unit) {
+        return Err(Bypass::Primary);
+    }
+    if unit.pkg.manifest().links().is_some() {
+        return Err(Bypass::NativeLinks);
+    }
+    if !dependencies::supported(runner, unit) {
+        return Err(Bypass::Dependencies);
+    }
+    if compiler.wrapper.is_some() || compiler.workspace_wrapper.is_some() {
+        return Err(Bypass::Wrapper);
+    }
+    if !unit.rustflags.is_empty()
         || !unit.profile.rustflags.is_empty()
-        || unit.profile.incremental
         || unit.profile.codegen_backend.is_some()
         || bcx.extra_args_for(unit).is_some()
-        || bcx.gctx.cli_unstable().binary_dep_depinfo
-        || bcx.gctx.cli_unstable().checksum_freshness
     {
-        return None;
+        return Err(Bypass::CompilerOptions);
+    }
+    if unit.profile.incremental {
+        return Err(Bypass::Incremental);
+    }
+    if bcx.gctx.cli_unstable().binary_dep_depinfo || bcx.gctx.cli_unstable().checksum_freshness {
+        return Err(Bypass::Fingerprinting);
     }
     let mut key = if id.source_id().is_registry() {
         let mut key = KeyHasher::new("cargo-registry-library-v2");
         key.str_field("package", &id.to_string());
         key.str_field("source", id.source_id().url().as_str());
-        key.str_field("checksum", unit.pkg.summary().checksum()?);
+        key.str_field(
+            "checksum",
+            unit.pkg
+                .summary()
+                .checksum()
+                .ok_or(Bypass::RegistryChecksum)?,
+        );
         key
-    } else if id.source_id().is_path() && matches!(unit.profile.trim_paths, TomlTrimPaths::All) {
+    } else if id.source_id().is_path() {
+        if !matches!(unit.profile.trim_paths, TomlTrimPaths::All) {
+            return Err(Bypass::UntrimmedPaths);
+        }
         let root = unit.pkg.root();
-        let relative = root.strip_prefix(bcx.ws.root()).ok()?;
+        let relative = root
+            .strip_prefix(bcx.ws.root())
+            .map_err(|_| Bypass::PackageLayout)?;
         if relative.as_os_str().is_empty()
             || bcx.ws.build_dir().into_path_unlocked().starts_with(root)
             || bcx.ws.target_dir().into_path_unlocked().starts_with(root)
         {
-            return None;
+            return Err(Bypass::PackageLayout);
         }
         let mut key = KeyHasher::new("cargo-workspace-library-v1");
         key.str_field("name", &id.name());
@@ -129,11 +171,11 @@ pub(crate) fn lookup_key(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Lo
         key.field("package", relative.as_os_str().as_encoded_bytes());
         key
     } else {
-        return None;
+        return Err(Bypass::SourceKind);
     };
     key.str_field("version", &compiler.verbose_version);
     key.str_field("unit", &runner.files().metadata(unit).unit_id().to_string());
-    Some(key.finish_key())
+    Ok(key.finish_key())
 }
 
 pub(crate) struct Recipe {
@@ -154,10 +196,9 @@ pub(crate) struct Recipe {
 impl Recipe {
     pub(crate) fn prepare(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
         let cache = runner.unit_cache.clone()?;
-        let Some(key) = lookup_key(runner, unit) else {
-            tracing::trace!(?unit, "build cache bypass: unsupported unit");
-            return None;
-        };
+        let key = lookup_key(runner, unit)
+            .inspect_err(|reason| tracing::trace!(?reason, target = %unit.target.name(), "build cache bypass"))
+            .ok()?;
         let output = runner.files().output_dir(unit);
         let mut outputs = BTreeSet::new();
         for file in &*runner.outputs(unit).ok()? {

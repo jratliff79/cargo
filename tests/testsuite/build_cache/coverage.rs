@@ -120,7 +120,7 @@ fn moved_application_keeps_its_own_paths() {
         .arg("--config")
         .arg(r#"profile.dev.trim-paths="none""#)
         .env("CARGO_LOG", "cargo::shared_storage::build_cache=trace")
-        .with_stderr_contains("[..]build cache bypass: unsupported unit[..]")
+        .with_stderr_contains("[..]build cache bypass[..]reason=UntrimmedPaths[..]")
         .with_stderr_contains(LEAF)
         .run();
 }
