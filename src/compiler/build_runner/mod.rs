@@ -410,9 +410,11 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         // after the runners and their unit guards are gone, including on
         // errors and before a caller can replace the process with a binary.
         let cache = self.unit_cache.clone();
-        let result = self.compile(&exec);
-        drop(cache);
-        result
+        let result = self.compile(&exec)?;
+        if let Some(cache) = cache {
+            cache.finish()?;
+        }
+        Ok(result)
     }
 
     /// Collect the result before reporting success, with all late inputs protected.

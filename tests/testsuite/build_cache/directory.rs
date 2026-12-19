@@ -22,6 +22,8 @@ fn storage_directory_after_local_eviction() {
     };
     let local = paths::cargo_home().join("storage");
     build(&app("seed"))
+        .arg("--config")
+        .arg("storage.build-cache-wait=15")
         .env("CARGO_LOG", "cargo::shared_storage=trace")
         .with_stderr_contains("[..]build cache executing key=[..]")
         .with_stderr_contains("[..]storage publication queued key=[..]")
@@ -90,4 +92,17 @@ fn project_cannot_select_storage_directory() {
         .with_stderr_contains("[ERROR] storage.dir must be configured by the user")
         .run();
     assert!(!shared.exists());
+
+    p.change_file(".cargo/config.toml", "[storage]\nbuild-cache-wait = 30\n");
+    p.cargo("build -Zbuild-cache")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .with_status(101)
+        .with_stderr_contains("[ERROR] storage.build-cache-wait must be configured by the user")
+        .run();
+    p.change_file(".cargo/config.toml", "");
+    p.cargo("build -Zbuild-cache --config storage.build-cache-wait=0")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .with_status(101)
+        .with_stderr_contains("[ERROR] storage.build-cache-wait must be between 1 and 300 seconds")
+        .run();
 }

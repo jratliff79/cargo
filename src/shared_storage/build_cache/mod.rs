@@ -60,6 +60,7 @@ pub(crate) struct UnitCache {
     compilations: Outcomes,
     scripts: Outcomes,
     persistence: Option<Persistence>,
+    publication_wait: Option<std::time::Duration>,
     lookups: OnceLock<BTreeMap<UnitIndex, LookupKey>>,
     store: Arc<Store>,
     toolchains: toolchain::Toolchains,
@@ -86,12 +87,23 @@ impl UnitCache {
             compilations: Outcomes::default(),
             scripts: Outcomes::default(),
             lookups: OnceLock::new(),
+            publication_wait: super::tier::publication_wait(gctx)?,
             persistence: Persistence::start(gctx, store.clone())?,
             store,
             toolchains: toolchain::Toolchains::default(),
             completed: Mutex::default(),
             artifacts: dependencies::Artifacts::default(),
         })
+    }
+
+    pub(crate) fn finish(&self) -> CargoResult<()> {
+        if let Some(wait) = self.publication_wait {
+            let tier = self.persistence.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("storage.build-cache-wait requires an enabled storage destination")
+            })?;
+            tier.finish(wait)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn completed(&self, index: UnitIndex) {

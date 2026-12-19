@@ -2335,6 +2335,23 @@ existing entries and receives no uploads. The identity returned by the
 service and the endpoint path scope pending uploads. Selecting a different
 destination leaves the old queue untouched.
 
+### Waiting for build cache publication
+
+By default Cargo makes a best effort to publish reusable results and leaves
+pending uploads in the local store for a later invocation. Before discarding
+a private Cargo home, use `--config storage.build-cache-wait=30` with
+`-Zbuild-cache` and a writable storage destination to wait up to 30 seconds
+at the end of a successful build. The setting accepts an integer from 1 to
+300 seconds in user configuration, the environment or on the command line.
+A project cannot request this wait.
+
+Cargo reports an error if the destination is unavailable or read-only, if
+uploads could not be queued, or if delivery still has pending work at the
+deadline. Failed transfers can leave work for another invocation. This
+check covers queued build results for this destination. It neither makes
+every unit eligible nor guarantees retention or a future hit. Source
+snapshots are published independently.
+
 ### Named storage providers
 
 You can name a provider in `$CARGO_HOME/config.toml`. Select it with

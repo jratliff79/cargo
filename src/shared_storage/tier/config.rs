@@ -58,6 +58,22 @@ fn path(gctx: &GlobalContext, key: &[&str]) -> CargoResult<Option<PathBuf>> {
     Ok(Some(path))
 }
 
+/// A workspace cannot force callers to wait for a remote publication.
+pub(crate) fn publication_wait(gctx: &GlobalContext) -> CargoResult<Option<std::time::Duration>> {
+    let Some(seconds) = gctx.get::<Option<Value<u32>>>(["storage", "build-cache-wait"])? else {
+        return Ok(None);
+    };
+    ensure!(
+        trusted(gctx, &seconds.definition),
+        "storage.build-cache-wait must be configured by the user"
+    );
+    ensure!(
+        (1..=300).contains(&seconds.val),
+        "storage.build-cache-wait must be between 1 and 300 seconds"
+    );
+    Ok(Some(std::time::Duration::from_secs(seconds.val.into())))
+}
+
 fn command(gctx: &GlobalContext, name: &str) -> CargoResult<Option<Command>> {
     let Some(args) =
         gctx.get::<Option<Vec<Value<String>>>>(["storage", "providers", name, "command"])?

@@ -109,8 +109,7 @@ impl Outbox {
             })
             .is_err()
         {
-            tracing::debug!("storage outbox full");
-            return Ok(None);
+            anyhow::bail!("storage outbox full");
         }
         let result = (|| {
             let data = serde_json::to_vec(intent)?;
@@ -455,7 +454,8 @@ impl Tier for Transfer<'_> {
 }
 
 pub(crate) struct Persistence {
-    queue: Option<SyncSender<Work>>,
+    queue: Mutex<Option<SyncSender<Work>>>,
+    unqueued: AtomicUsize,
     done: Mutex<Receiver<Totals>>,
     reads: Arc<Mutex<Schedule>>,
     outbox: Arc<OnceLock<Outbox>>,
@@ -515,7 +515,8 @@ impl Persistence {
             })?;
         Ok(Self {
             reads,
-            queue: Some(tx),
+            queue: Mutex::new(Some(tx)),
+            unqueued: AtomicUsize::new(0),
             done: Mutex::new(done),
             outbox,
             stop,
@@ -558,7 +559,13 @@ impl Persistence {
             deadline,
             reply,
         };
-        if self.queue.as_ref().unwrap().try_send(task).is_err() {
+        if self
+            .queue
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|tx| tx.try_send(task).is_err())
+        {
             return;
         }
         while let Ok(ready) =
@@ -572,35 +579,72 @@ impl Persistence {
     }
 
     pub(crate) fn schedule(&self, key: LookupKey, candidate: &Candidate) -> CargoResult<()> {
-        if let Some(outbox) = self.outbox.get()
-            && let Some(path) = outbox.record(&Intent::new(key, candidate)?)?
-        {
+        self.enqueue(key, candidate).inspect_err(|_| {
+            self.unqueued.fetch_add(1, Ordering::Relaxed);
+        })
+    }
+
+    fn enqueue(&self, key: LookupKey, candidate: &Candidate) -> CargoResult<()> {
+        let Some(outbox) = self.outbox.get() else {
+            self.unqueued.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        };
+        if let Some(path) = outbox.record(&Intent::new(key, candidate)?)? {
             tracing::trace!(%key, "storage publication queued");
             // Wake the worker only on the transition to nonempty. A full
             // channel already guarantees a wakeup. The durable intent
             // survives shutdown even if no more messages are processed.
             let mut ready = outbox.ready.lock().unwrap();
             ready.push_back(path);
-            if ready.len() == 1 {
-                let _ = self.queue.as_ref().unwrap().try_send(Work::Publish);
+            if ready.len() == 1
+                && let Some(tx) = self.queue.lock().unwrap().as_ref()
+            {
+                let _ = tx.try_send(Work::Publish);
             }
         }
+        Ok(())
+    }
+
+    /// Close after all producers have finished. The explicit completion
+    /// check runs outside unit locks and before a caller can exec a binary.
+    pub(crate) fn finish(&self, wait: Duration) -> CargoResult<()> {
+        let started = Instant::now();
+        self.cancel_prefetch();
+        if self.stop.set(started + wait).is_err() {
+            return Ok(());
+        }
+        self.queue.lock().unwrap().take();
+        let totals = self
+            .done
+            .lock()
+            .unwrap()
+            .recv_timeout(wait.saturating_sub(started.elapsed()));
+        let pending = self
+            .outbox
+            .get()
+            .map_or(0, |queue| queue.pending.load(Ordering::Relaxed));
+        let unqueued = self.unqueued.load(Ordering::Relaxed);
+        tracing::debug!(?totals, pending, unqueued, elapsed = ?started.elapsed(), "storage flush");
+        ensure!(
+            totals.is_ok(),
+            "storage publication did not finish within {} seconds",
+            wait.as_secs_f64()
+        );
+        ensure!(
+            self.outbox.get().is_some(),
+            "storage destination unavailable or read-only"
+        );
+        ensure!(
+            pending == 0 && unqueued == 0,
+            "storage publication incomplete ({pending} pending, {unqueued} could not be queued)"
+        );
         Ok(())
     }
 }
 
 impl Drop for Persistence {
     fn drop(&mut self) {
-        let started = Instant::now();
-        self.cancel_prefetch();
-        let _ = self.stop.set(started + FLUSH);
-        self.queue.take();
-        let totals = self.done.get_mut().unwrap().recv_timeout(FLUSH);
-        let pending = self
-            .outbox
-            .get()
-            .map_or(0, |queue| queue.pending.load(Ordering::Relaxed));
-        tracing::debug!(?totals, pending, elapsed = ?started.elapsed(), "storage flush");
+        let _ = self.finish(FLUSH);
     }
 }
 
@@ -1172,6 +1216,7 @@ mod tests {
         let worker =
             Persistence::spawn(store.clone(), path.clone(), Box::new(Directory::new(&path)))?;
         worker.prefetch(&store, std::iter::empty());
+        worker.finish(Duration::from_secs(5))?;
         drop(worker);
         for key in keys {
             assert!(tier.read(key)?.is_some());

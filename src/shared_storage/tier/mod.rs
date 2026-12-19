@@ -10,7 +10,7 @@ mod ipc;
 mod persistence;
 #[cfg(unix)]
 mod protocol;
-pub(crate) use config::Destination;
+pub(crate) use config::{Destination, publication_wait};
 pub(crate) use persistence::Persistence;
 #[cfg(test)]
 mod tests;
