@@ -97,6 +97,18 @@ impl Leases {
         self.waiting.first_key_value().map(|(key, _)| key.at)
     }
 
+    /// A single short deferral before ordinary admission. A retry can
+    /// still contend for a lease, with an independent deadline.
+    pub(super) fn yield_to_reader(&mut self, mut job: Pending, index: UnitIndex) {
+        tracing::trace!(?index, "yielding to an active storage lookup");
+        let wake = Wake {
+            at: Instant::now() + Duration::from_millis(5),
+            index,
+        };
+        job.probe = AdmissionProbe::Retry;
+        assert!(self.waiting.insert(wake, job).is_none());
+    }
+
     pub(super) fn park(&mut self, mut job: Pending, index: UnitIndex, hint: lease::Hint) {
         let now = Instant::now();
         let wait = job.lease_wait.get_or_insert_with(|| {

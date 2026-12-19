@@ -213,6 +213,7 @@ struct Priority {
 struct Schedule {
     pending: BTreeMap<LookupKey, Priority>,
     ranked: BTreeSet<Priority>,
+    active: BTreeSet<LookupKey>,
 }
 
 impl Schedule {
@@ -232,7 +233,11 @@ impl Schedule {
             })
             .collect();
         let ranked = pending.values().copied().collect();
-        Self { pending, ranked }
+        Self {
+            pending,
+            ranked,
+            active: BTreeSet::new(),
+        }
     }
 
     fn prioritize(&mut self, key: LookupKey, cost: usize) {
@@ -248,6 +253,7 @@ impl Schedule {
     fn claim(&mut self) -> Option<LookupKey> {
         let key = self.ranked.pop_last()?.key;
         self.pending.remove(&key);
+        self.active.insert(key);
         Some(key)
     }
 }
@@ -517,6 +523,10 @@ impl Persistence {
         })
     }
 
+    pub(crate) fn reading(&self, key: LookupKey) -> bool {
+        self.cancelled.get().is_none() && self.reads.lock().unwrap().active.contains(&key)
+    }
+
     pub(crate) fn prioritize(&self, key: LookupKey, cost: usize) {
         self.reads.lock().unwrap().prioritize(key, cost);
     }
@@ -671,6 +681,14 @@ impl Lookups<'_> {
             }
             schedule.lock().unwrap().claim()
         };
+        let run = |reader: &mut dyn Tier, totals: &mut Totals| {
+            while !self.expired()
+                && let Some(key) = claim()
+            {
+                self.read(reader, std::iter::once(key), None, totals);
+                schedule.lock().unwrap().active.remove(&key);
+            }
+        };
         std::thread::scope(|scope| {
             let mut helpers = Vec::new();
             for _ in 1..readers.min(count) {
@@ -680,14 +698,14 @@ impl Lookups<'_> {
                 let worker = std::thread::Builder::new().name("cargo-storage-read".into());
                 let Ok(handle) = worker.spawn_scoped(scope, move || {
                     let mut stats = Totals::default();
-                    self.read(reader.as_mut(), std::iter::from_fn(claim), None, &mut stats);
+                    run(reader.as_mut(), &mut stats);
                     stats
                 }) else {
                     break;
                 };
                 helpers.push(handle);
             }
-            self.read(tier, std::iter::from_fn(claim), None, totals);
+            run(tier, totals);
             for helper in helpers {
                 match helper.join() {
                     Ok(stats) => totals.add_reads(stats),
@@ -1013,6 +1031,8 @@ mod tests {
             true
         });
         waiting.recv_timeout(Duration::from_secs(5))?;
+        assert!(worker.reading(last));
+        assert!(!worker.reading(LookupKey::from_hash(ContentHash::of_bytes(b"other"))));
         // A blocked read must not delay an unrelated, complete publication.
         let upload = LookupKey::from_hash(ContentHash::of_bytes(b"publish"));
         let item = candidate(&store, b"new contents");
@@ -1027,6 +1047,7 @@ mod tests {
         // The final transfer is still in progress. Recovery cancels
         // publication even if that transfer subsequently succeeds.
         worker.cancel_prefetch();
+        assert!(!worker.reading(last));
         resume.send(())?;
         drop(worker);
         assert!(store.current_index(last)?.candidates.is_empty());

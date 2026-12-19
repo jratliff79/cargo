@@ -110,6 +110,15 @@ impl UnitCache {
         self.persistence.is_some()
     }
 
+    pub(crate) fn reading(&self, index: UnitIndex) -> bool {
+        self.persistence.as_ref().is_some_and(|tier| {
+            self.lookups
+                .get()
+                .and_then(|keys| keys.get(&index))
+                .is_some_and(|&key| tier.reading(key))
+        })
+    }
+
     pub(crate) fn runnable(&self, index: UnitIndex, priority: usize, mode: CompileMode) {
         if let Some(tier) = &self.persistence
             && let Some(key) = self.lookups.get().and_then(|keys| keys.get(&index))

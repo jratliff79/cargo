@@ -816,6 +816,22 @@ impl<'gctx> DrainState<'gctx> {
                     Ok(SharedProbe::Ready(None) | SharedProbe::Unavailable)
                         if self.capacity(runner) =>
                     {
+                        // Give another ready command the slot while an actual transfer
+                        // is in progress. Never hold a reservation or park a retried job.
+                        if pending.probe == AdmissionProbe::Initial
+                            && pending.wait_role == WaitRole::Independent
+                            && !self.pending_queue.is_empty()
+                            && !runner.locks.holds_guard(index)
+                            && !runner.locks.must_rebuild(index)
+                            && runner
+                                .unit_cache
+                                .as_ref()
+                                .is_some_and(|cache| cache.reading(index))
+                        {
+                            self.leases.yield_to_reader(pending, index);
+                            misses += 1;
+                            continue;
+                        }
                         match self
                             .leases
                             .probe(runner, &pending, index, self.workers.len())
