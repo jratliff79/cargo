@@ -760,3 +760,36 @@ fn object_trimming_with_debug_info_is_location_and_profile_specific() {
         }
     }
 }
+
+fn check_target_linker(target: &str) {
+    for (root, linker) in [
+        ("producer", "first"),
+        ("consumer", "first"),
+        ("changed", "second"),
+    ] {
+        let p = fixture(root, SOURCE);
+        let mut cmd = check(&p);
+        cmd.arg("--target")
+            .arg(target)
+            .arg("--config")
+            .arg(format!(r#"target.{target}.linker="{linker}""#));
+        if root == "consumer" {
+            cmd.with_stderr_does_not_contain(LEAF);
+        } else {
+            cmd.with_stderr_contains(LEAF);
+        }
+        cmd.run();
+    }
+}
+
+#[cargo_test]
+fn metadata_only_with_target_linker() {
+    check_target_linker(cargo_test_support::rustc_host());
+}
+
+#[cargo_test]
+fn metadata_only_with_cross_linker() {
+    if !crate::utils::cross_compile::disabled() {
+        check_target_linker(cargo_test_support::cross_compile::alternate());
+    }
+}

@@ -454,6 +454,7 @@ impl Product {
 }
 
 pub(crate) struct Recipe {
+    mode: CompileMode,
     excluded: Vec<PathBuf>,
     product: Product,
     cache: Arc<UnitCache>,
@@ -502,6 +503,7 @@ impl Recipe {
         Some(Self {
             product,
             excluded,
+            mode: unit.mode,
             dependencies: dependencies::Inputs::prepare(runner, unit)?,
             cwd,
             cache,
@@ -677,7 +679,9 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
                 hash.str_field("arg", value);
             }
         } else if value.starts_with('@')
-            || value.starts_with("linker=")
+            // A configured cross linker is never invoked when emitting
+            // metadata alone. Still key its full argument below.
+            || (value.starts_with("linker=") && !recipe.mode.is_check())
             || value == "-l"
             || value.ends_with(".json")
         {
