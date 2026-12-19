@@ -7,9 +7,8 @@
 //! Older collectors ignore this version directory. Keep the old data separate
 //! since those collectors do not honor the lock.
 
-#[allow(dead_code, reason = "lookup keys are constructed by cache clients")]
+pub(crate) mod build_cache;
 pub(crate) mod keys;
-#[allow(dead_code, reason = "index paths are used by cache clients")]
 pub(crate) mod layout;
 pub(crate) mod locking;
 #[allow(

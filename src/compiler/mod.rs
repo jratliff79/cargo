@@ -638,6 +638,7 @@ fn rustc(
     if hide_diagnostics_for_scrape_unit {
         output_options.show_diagnostics = false;
     }
+    let cache_recipe = crate::shared_storage::build_cache::Recipe::prepare(build_runner, unit);
     let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
     return Ok(Work::new(move |state| {
         // Remove all files from the out dir to avoid overwriting a file that is hardlinked
@@ -671,6 +672,10 @@ fn rustc(
             add_custom_flags(&mut rustc, &script_outputs, script_metadatas)?;
         }
 
+        let request = cache_recipe.and_then(|recipe| recipe.request(&rustc));
+        if let Some(request) = &request {
+            request.observe(&rustc);
+        }
         state.running(&rustc);
         let timestamp = paths::set_invocation_time(&timestamp_file)?;
         if let Some(sbom) = sbom {
@@ -771,6 +776,11 @@ fn rustc(
             // This mtime shift allows Cargo to detect if a source file was
             // modified in the middle of the build.
             paths::set_file_time_no_err(dep_info_loc, timestamp);
+            if let Some(request) = request
+                && let Err(error) = request.record(&rustc, &rustc_dep_info_loc)
+            {
+                tracing::debug!(%error, "failed to record compilation inputs");
+            }
         }
 
         Ok(())

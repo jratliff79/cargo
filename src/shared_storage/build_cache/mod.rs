@@ -1,0 +1,501 @@
+//! Input identities for rustc invocations. The index key is deliberately
+//! computable without constructing a command. Only the full request and the
+//! predicates from the compiler's dep-info can authorize reuse.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use cargo_util::{ProcessBuilder, paths};
+use cargo_util_schemas::core::CrateType;
+use cargo_util_schemas::manifest::TomlTrimPaths;
+use serde::{Deserialize, Serialize};
+
+use super::keys::{ContentHash, InputDigest, LookupKey, RootedPath};
+use super::store::{Candidate, CandidateEnv, CandidateFile, LoadedManifest, Store, StoredFile};
+use crate::CargoResult;
+use crate::compiler::{BuildRunner, CompileMode, Unit, fingerprint};
+
+pub(crate) struct UnitCache {
+    store: Arc<Store>,
+    // One compiler and sysroot per build. Avoid reading the driver for every unit.
+    compiler: OnceLock<Option<ContentHash>>,
+}
+
+impl UnitCache {
+    pub(crate) fn new(store: Arc<Store>) -> Self {
+        Self {
+            store,
+            compiler: OnceLock::new(),
+        }
+    }
+}
+
+/// Only leaf libraries have no unfinished dependencies, native search paths,
+/// procedural macros, or build-script state to account for.
+pub(crate) fn lookup_key(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<LookupKey> {
+    let bcx = runner.bcx;
+    let compiler = bcx.rustc();
+    let id = unit.pkg.package_id();
+    if !id.source_id().is_registry()
+        || !matches!(
+            unit.mode,
+            CompileMode::Build | CompileMode::Check { test: false }
+        )
+        || !matches!(
+            &*unit.target.rustc_crate_types(),
+            [CrateType::Lib | CrateType::Rlib]
+        )
+        || !unit.target.is_lib()
+        || unit.artifact.is_true()
+        || unit.is_std
+        || !runner.unit_deps(unit).is_empty()
+        || unit.pkg.manifest().links().is_some()
+        || runner.is_primary_package(unit)
+        || bcx.roots.contains(unit)
+        || compiler.wrapper.is_some()
+        || compiler.workspace_wrapper.is_some()
+        || !unit.rustflags.is_empty()
+        || !unit.profile.rustflags.is_empty()
+        || unit.profile.incremental
+        || unit.profile.codegen_backend.is_some()
+        || bcx.extra_args_for(unit).is_some()
+        || bcx.gctx.cli_unstable().binary_dep_depinfo
+        || bcx.gctx.cli_unstable().checksum_freshness
+    {
+        return None;
+    }
+    let mut key = KeyHasher::new("cargo-registry-library-v1");
+    key.str_field("package", &id.to_string());
+    key.str_field("source", id.source_id().url().as_str());
+    key.str_field("checksum", unit.pkg.summary().checksum()?);
+    key.str_field("version", &compiler.verbose_version);
+    key.str_field("unit", &runner.files().metadata(unit).unit_id().to_string());
+    Some(key.finish_key())
+}
+
+pub(crate) struct Recipe {
+    cache: Arc<UnitCache>,
+    key: LookupKey,
+    package: PathBuf,
+    source: PathBuf,
+    build: PathBuf,
+    output: PathBuf,
+    sysroot: PathBuf,
+    trim: TomlTrimPaths,
+    messages: PathBuf,
+}
+
+impl Recipe {
+    pub(crate) fn prepare(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
+        let cache = runner.unit_cache.clone()?;
+        let Some(key) = lookup_key(runner, unit) else {
+            tracing::trace!(?unit, "build cache bypass: unsupported unit");
+            return None;
+        };
+        Some(Self {
+            cache,
+            key,
+            package: unit.pkg.root().to_owned(),
+            source: unit.target.src_path().path()?.to_owned(),
+            build: runner.bcx.ws.build_dir().into_path_unlocked(),
+            output: runner.files().output_dir(unit),
+            sysroot: runner.bcx.target_data.info(unit.kind).sysroot.clone(),
+            trim: unit.profile.trim_paths.clone(),
+            messages: runner.files().message_cache_path(unit),
+        })
+    }
+
+    pub(crate) fn request(self, cmd: &ProcessBuilder) -> Option<Request> {
+        if cmd.get_cwd()? != self.package || self.package.to_str()?.contains(['\n', '\r', '=']) {
+            return None;
+        }
+        let compiler = (*self
+            .cache
+            .compiler
+            .get_or_init(|| compiler_digest(cmd, &self.sysroot)))?;
+        let mut hash = KeyHasher::new("rustc-request-v1");
+        hash.hash_field("index", b"", self.key.as_hash());
+        hash.hash_field("compiler", b"", compiler);
+        hash_arguments(&mut hash, cmd, &self)?;
+        // Other environment reads are reported in dep-info by env!/option_env!.
+        for key in [
+            "RUSTC_BOOTSTRAP",
+            "SOURCE_DATE_EPOCH",
+            "MACOSX_DEPLOYMENT_TARGET",
+            "IPHONEOS_DEPLOYMENT_TARGET",
+            "TVOS_DEPLOYMENT_TARGET",
+            "WATCHOS_DEPLOYMENT_TARGET",
+            "XROS_DEPLOYMENT_TARGET",
+            "SDKROOT",
+            "DEVELOPER_DIR",
+            "RUSTC_FORCE_UNSTABLE",
+        ] {
+            let value = cmd.get_env(key);
+            hash.opt_str_field(
+                "env",
+                key,
+                match &value {
+                    Some(v) => Some(v.to_str()?),
+                    None => None,
+                },
+            );
+        }
+        let sources = snapshot(&self.package)?;
+        for (path, digest) in &sources {
+            hash.hash_field("source", path.as_os_str().as_encoded_bytes(), *digest);
+        }
+        Some(Request {
+            recipe: self,
+            digest: hash.finish_hash(),
+            sources,
+        })
+    }
+}
+
+// Normalize only complete arguments in positions controlled by Cargo. Literal
+// user strings cannot collide with a path by spelling a replacement token.
+fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -> Option<()> {
+    let mut args = cmd.get_args();
+    let mut portable = false;
+    while let Some(arg) = args.next() {
+        let value = arg.to_str()?;
+        if value == "--out-dir" {
+            if Path::new(args.next()?) != recipe.output {
+                return None;
+            }
+            hash.field("out-dir", b"");
+        } else if value == "-L" {
+            let path = Path::new(args.next()?.to_str()?.strip_prefix("dependency=")?);
+            hash.field(
+                "dependency",
+                path.strip_prefix(&recipe.build)
+                    .ok()?
+                    .as_os_str()
+                    .as_encoded_bytes(),
+            );
+        } else if Path::new(arg) == recipe.source {
+            hash.field(
+                "input",
+                recipe
+                    .source
+                    .strip_prefix(&recipe.package)
+                    .ok()?
+                    .as_os_str()
+                    .as_encoded_bytes(),
+            );
+        } else if let Some(rule) = value.strip_prefix("--remap-path-prefix=") {
+            let (from, to) = rule.rsplit_once('=')?;
+            let from = Path::new(from);
+            if let Ok(suffix) = recipe.package.strip_prefix(from)
+                && to.starts_with("/cargo/registry/")
+                && matches!(recipe.trim, TomlTrimPaths::All)
+            {
+                hash.field("registry", suffix.as_os_str().as_encoded_bytes());
+                hash.str_field("mapped", to);
+                portable = true;
+            } else if from == recipe.build {
+                hash.str_field("mapped-build", to);
+            } else {
+                hash.str_field("arg", value);
+            }
+        } else if value.starts_with('@')
+            || value.starts_with("linker=")
+            || value == "--extern"
+            || value == "-l"
+            || value.ends_with(".json")
+        {
+            return None;
+        } else {
+            hash.str_field("arg", value);
+        }
+    }
+    // Even an empty rlib can embed absolute source paths in metadata.
+    if !portable {
+        hash.field("cwd", recipe.package.as_os_str().as_encoded_bytes());
+    }
+    Some(())
+}
+
+fn file_digest(path: &Path) -> Option<ContentHash> {
+    let file = fs::File::open(path).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(file).ok()?;
+    tracing::trace!(bytes = hasher.count(), "build cache input hashed");
+    Some(hasher.finalize().into())
+}
+
+fn compiler_digest(cmd: &ProcessBuilder, sysroot: &Path) -> Option<ContentHash> {
+    let mut hash = KeyHasher::new("rustc-tools-v1");
+    let exe = paths::resolve_executable(Path::new(cmd.get_program())).ok()?;
+    hash.hash_field("rustc", b"", file_digest(&exe)?);
+    hash.field("sysroot", sysroot.as_os_str().as_encoded_bytes());
+    let mut drivers = Vec::new();
+    for subdir in ["lib", "bin"] {
+        for entry in fs::read_dir(sysroot.join(subdir)).ok()? {
+            let path = entry.ok()?.path();
+            if path.file_name()?.to_str()?.contains("rustc_driver") {
+                drivers.push(path);
+            }
+        }
+    }
+    drivers.sort();
+    for driver in drivers {
+        hash.hash_field(
+            "driver",
+            driver.file_name()?.as_encoded_bytes(),
+            file_digest(&driver)?,
+        );
+    }
+    Some(hash.finish_hash())
+}
+
+/// Capture the entire unpacked package before invoking rustc. This covers
+/// newly discovered reads, deletions and changes to shadowing module paths.
+fn snapshot(root: &Path) -> Option<BTreeMap<PathBuf, ContentHash>> {
+    let mut sources = BTreeMap::new();
+    for entry in walkdir::WalkDir::new(root).follow_root_links(false) {
+        let entry = entry.ok()?;
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        if !entry.file_type().is_file() || sources.len() >= 4096 {
+            return None;
+        }
+        let relative = entry.path().strip_prefix(root).ok()?;
+        if relative.to_str()?.contains(['\n', '\r']) {
+            return None;
+        }
+        sources.insert(relative.to_owned(), file_digest(entry.path())?);
+    }
+    Some(sources)
+}
+
+pub(crate) struct Request {
+    recipe: Recipe,
+    digest: ContentHash,
+    sources: BTreeMap<PathBuf, ContentHash>,
+}
+
+/// Only a known path-free report may be replayed across worktrees.
+#[derive(Serialize, Deserialize)]
+enum Diagnostics {
+    Silent,
+    EmptyUnusedExterns,
+}
+
+impl Diagnostics {
+    const EMPTY_UNUSED_EXTERNS: &str =
+        r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":[]}"#;
+
+    fn read(path: &Path) -> Option<Self> {
+        match fs::metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(Self::Silent),
+            Ok(meta)
+                if meta.len() <= 256
+                    && fs::read_to_string(path).ok()?.trim_end() == Self::EMPTY_UNUSED_EXTERNS =>
+            {
+                Some(Self::EmptyUnusedExterns)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    diagnostics: Diagnostics,
+    files: BTreeMap<PathBuf, StoredFile>,
+    request: ContentHash,
+    inputs: Vec<CandidateFile>,
+    env: Vec<CandidateEnv>,
+}
+
+fn valid_env_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn env_digest(cmd: &ProcessBuilder, name: &str) -> Option<ContentHash> {
+    cmd.get_env(name)
+        .map(|v| ContentHash::of_bytes(v.as_encoded_bytes()))
+}
+
+impl Request {
+    pub(crate) fn observe(&self, cmd: &ProcessBuilder) {
+        let store = &self.recipe.cache.store;
+        for candidate in store.read_index(self.recipe.key).candidates {
+            if candidate.request != Some(self.digest)
+                || candidate.env.iter().any(|env| {
+                    !valid_env_name(&env.name) || env.value_hash != env_digest(cmd, &env.name)
+                })
+            {
+                continue;
+            }
+            if let LoadedManifest::Found(_pin, manifest) =
+                store.load_manifest::<Manifest>(candidate.entry)
+                && manifest.request == self.digest
+                && manifest.inputs == candidate.files
+                && manifest.env == candidate.env
+                && snapshot(&self.recipe.package).as_ref() == Some(&self.sources)
+            {
+                tracing::trace!(key = %self.recipe.key, "build cache predicted hit");
+                return;
+            }
+        }
+        tracing::trace!(key = %self.recipe.key, "build cache miss");
+    }
+
+    pub(crate) fn record(self, cmd: &ProcessBuilder, dep_info: &Path) -> CargoResult<()> {
+        let recipe = &self.recipe;
+        let Some(diagnostics) = Diagnostics::read(&recipe.messages) else {
+            return Ok(());
+        };
+        if snapshot(&recipe.package).as_ref() != Some(&self.sources) {
+            return Ok(());
+        }
+        let dep = fingerprint::parse_rustc_dep_info(dep_info)?;
+        let mut inputs = Vec::new();
+        for path in dep.files.keys() {
+            let path = recipe.package.join(path);
+            let Ok(relative) = path.strip_prefix(&recipe.package) else {
+                return Ok(());
+            };
+            let Some(digest) = self.sources.get(relative) else {
+                return Ok(());
+            };
+            inputs.push(CandidateFile {
+                path: RootedPath::Pkg(paths::path2bytes(relative)?.to_vec()),
+                digest: InputDigest::Blake3(*digest),
+            });
+        }
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        inputs.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut env = Vec::new();
+        for (name, value) in dep.env {
+            if !valid_env_name(&name)
+                || cmd.get_env(&name).as_deref() != value.as_deref().map(std::ffi::OsStr::new)
+            {
+                return Ok(());
+            }
+            env.push(CandidateEnv {
+                value_hash: env_digest(cmd, &name),
+                name,
+            });
+        }
+        env.sort_by(|a, b| a.name.cmp(&b.name));
+        let manifest = Manifest {
+            diagnostics,
+            files: BTreeMap::new(),
+            request: self.digest,
+            inputs,
+            env,
+        };
+        let store = &recipe.cache.store;
+        let (entry, _pin) = store.write_manifest(&manifest)?;
+        store.update_index(
+            recipe.key,
+            Candidate {
+                request: Some(self.digest),
+                entry,
+                files: manifest.inputs,
+                env: manifest.env,
+            },
+        )?;
+        Ok(())
+    }
+}
+
+/// Each field is a sequence of length-delimited bytes. Field names define
+/// arity and separate normalized paths from literal command arguments.
+struct KeyHasher(blake3::Hasher);
+
+impl KeyHasher {
+    fn new(domain: &str) -> Self {
+        let mut hash = Self(blake3::Hasher::new());
+        hash.bytes(domain.as_bytes());
+        hash
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.0.update(&(bytes.len() as u64).to_le_bytes());
+        self.0.update(bytes);
+    }
+
+    fn field(&mut self, tag: &str, value: &[u8]) {
+        self.bytes(tag.as_bytes());
+        self.bytes(value);
+    }
+
+    fn str_field(&mut self, tag: &str, value: &str) {
+        self.field(tag, value.as_bytes());
+    }
+
+    fn opt_str_field(&mut self, tag: &str, key: &str, value: Option<&str>) {
+        self.str_field(tag, key);
+        match value {
+            Some(value) => self.str_field("present", value),
+            None => self.field("absent", b""),
+        }
+    }
+
+    fn hash_field(&mut self, tag: &str, name: &[u8], digest: ContentHash) {
+        self.field(tag, name);
+        self.bytes(digest.to_hex().as_str().as_bytes());
+    }
+
+    fn finish_hash(self) -> ContentHash {
+        self.0.finalize().into()
+    }
+
+    fn finish_key(self) -> LookupKey {
+        LookupKey::from_hash(self.finish_hash())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_fields_are_ordered_and_unambiguous() {
+        let digest = |args: &[&str]| {
+            let mut hash = KeyHasher::new("test");
+            for arg in args {
+                hash.str_field("arg", arg);
+            }
+            hash.finish_hash()
+        };
+        assert_ne!(digest(&["a", "bc"]), digest(&["ab", "c"]));
+        assert_ne!(digest(&["a", "b"]), digest(&["b", "a"]));
+        let mut output = KeyHasher::new("test");
+        output.field("out-dir", b"");
+        assert_ne!(output.finish_hash(), digest(&["out-dir"]));
+    }
+
+    #[test]
+    fn changed_package_and_driver_bytes_change_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let package = tmp.path().join("pkg");
+        fs::create_dir(&package).unwrap();
+        fs::write(package.join("input"), "one").unwrap();
+        let before = snapshot(&package).unwrap();
+        fs::write(package.join("input"), "two").unwrap();
+        assert_ne!(before, snapshot(&package).unwrap());
+
+        let sysroot = tmp.path();
+        fs::create_dir(sysroot.join("lib")).unwrap();
+        fs::create_dir(sysroot.join("bin")).unwrap();
+        let rustc = sysroot.join("bin/rustc");
+        fs::write(&rustc, "rustc").unwrap();
+        let cmd = ProcessBuilder::new(rustc);
+        let driver = sysroot.join("lib/librustc_driver.so");
+        fs::write(&driver, "before").unwrap();
+        let before = compiler_digest(&cmd, sysroot).unwrap();
+        fs::write(&driver, "after").unwrap();
+        assert_ne!(before, compiler_digest(&cmd, sysroot).unwrap());
+    }
+}

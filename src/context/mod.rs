@@ -233,6 +233,7 @@ pub struct GlobalContext {
     pub nightly_features_allowed: bool,
     /// `WorkspaceRootConfigs` that have been found
     ws_roots: Mutex<HashMap<PathBuf, WorkspaceRootConfig>>,
+    shared_store: OnceLock<Option<Arc<crate::shared_storage::store::Store>>>,
     /// The global cache tracker is a database used to track disk cache usage.
     global_cache_tracker: OnceLock<Mutex<GlobalCacheTracker>>,
     /// A cache of modifications to make to [`GlobalContext::global_cache_tracker`],
@@ -345,6 +346,7 @@ impl GlobalContext {
             env_config: Default::default(),
             nightly_features_allowed: matches!(&*features::channel(), "nightly" | "dev"),
             ws_roots: Default::default(),
+            shared_store: Default::default(),
             global_cache_tracker: Default::default(),
             deferred_global_last_use: Default::default(),
         }
@@ -807,6 +809,33 @@ impl GlobalContext {
             .config(self.config()?)
             .env(&self.env)
             .unstable_advanced_env(self.cli_unstable().advanced_env))
+    }
+
+    /// Open the store at most once across build attempts.
+    pub(crate) fn shared_store(&self) -> Option<&Arc<crate::shared_storage::store::Store>> {
+        self.shared_store
+            .get_or_init(|| {
+                if !self.cli_unstable().build_cache {
+                    return None;
+                }
+                let root = self
+                    .cargo_home
+                    .as_path_unlocked()
+                    .join("storage")
+                    .join(shared_storage::VERSION);
+                match crate::shared_storage::store::Store::open(&root) {
+                    Ok(store) => Some(Arc::new(store)),
+                    Err(err) => {
+                        crate::display_warning_with_error(
+                            "disabling build cache",
+                            &err,
+                            &mut self.shell(),
+                        );
+                        None
+                    }
+                }
+            })
+            .as_ref()
     }
 
     pub fn shared_storage_dir(&self) -> Option<PathBuf> {

@@ -77,6 +77,8 @@ pub struct BuildRunner<'a, 'gctx> {
     /// Only the built-in executor can postpone command construction without
     /// changing when clients see their initialization callbacks.
     command_preparation: CommandPreparation,
+    /// Only the built-in executor may substitute a cached compilation.
+    pub(crate) unit_cache: Option<Arc<crate::shared_storage::build_cache::UnitCache>>,
     /// A large collection of information about the result of the entire compilation.
     pub compilation: Compilation<'gctx>,
     /// Output from build scripts, updated after each build script runs.
@@ -220,6 +222,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             bcx,
             build_dir_use,
             command_preparation: CommandPreparation::Eager,
+            unit_cache: None,
             compilation: Compilation::new(bcx)?,
             build_script_outputs: Arc::new(Mutex::new(BuildScriptOutputs::default())),
             build_explicit_deps: HashMap::default(),
@@ -279,6 +282,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         // Both attempts use the same resolved packages. Keep their sources
         // protected even while replacing the runner and its directory locks.
         let _cache_lock = bcx.gctx.acquire_package_cache_lock(CacheLockMode::Shared)?;
+        let unit_cache = self.unit_cache.clone();
         match self.compile_attempt(exec, None)? {
             BuildAttemptOutcome::Complete { compilation } => Ok(compilation),
             BuildAttemptOutcome::RetryExclusively {
@@ -300,6 +304,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                 })?;
                 // Keep the caller's jobserver pool and implicit slot.
                 let mut runner = Self::with_jobserver(bcx, BuildDirUse::Exclusive, jobserver)?;
+                runner.unit_cache = unit_cache;
                 runner.collisions = collisions;
                 runner.fingerprint_log = fingerprint_log;
                 match runner.compile_attempt(exec, Some(recovery))? {
@@ -382,6 +387,11 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         let exec: Arc<dyn Executor> = Arc::new(super::DefaultExecutor);
         if self.build_dir_use == BuildDirUse::FineGrained {
             self.command_preparation = CommandPreparation::Deferred;
+        }
+        if let Some(store) = self.bcx.gctx.shared_store() {
+            self.unit_cache = Some(Arc::new(
+                crate::shared_storage::build_cache::UnitCache::new(Arc::clone(store)),
+            ));
         }
         self.compile(&exec)
     }
