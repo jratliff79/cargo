@@ -37,7 +37,6 @@ const MAX_PENDING: usize = 4096;
 // same unary protocol, so the service never needs to interpret a batch.
 const MAX_KEYS: usize = 4096;
 const LOOKUP_BATCH: usize = 128;
-const BACKGROUND: Duration = Duration::from_secs(2);
 /// Hand the first few results back before starting the scheduler. Later
 /// results are useful only if they arrive before their command starts.
 const INITIAL_LOOKUPS: usize = 4;
@@ -288,6 +287,29 @@ impl Totals {
     }
 }
 
+/// The foreground wait is bounded independently of the lifetime of a build.
+/// Speculative reads stop on cancellation, including between blob requests.
+/// Publication can continue for a bounded time after the last command exits.
+#[derive(Clone, Copy)]
+enum Budget<'a> {
+    Fetch {
+        until: Option<Instant>,
+        cancelled: &'a OnceLock<()>,
+    },
+    Publish(&'a OnceLock<Instant>),
+}
+
+impl Budget<'_> {
+    fn expired(self, now: Instant) -> bool {
+        match self {
+            Self::Fetch { until, cancelled } => {
+                cancelled.get().is_some() || until.is_some_and(|end| now >= end)
+            }
+            Self::Publish(stop) => stop.get().is_some_and(|end| now >= *end),
+        }
+    }
+}
+
 /// Check the caller's deadline between members and retries, including when
 /// one index references many manifests. Each operation opens at most one
 /// staged payload. The connection also enforces its own I/O timeout.
@@ -295,8 +317,7 @@ struct Transfer<'a> {
     tier: &'a mut dyn Tier,
     totals: &'a mut Totals,
     uploaded: &'a mut BTreeSet<Blob>,
-    stop: &'a OnceLock<Instant>,
-    deadline: Option<Instant>,
+    budget: Budget<'a>,
     operations: usize,
 }
 
@@ -306,9 +327,7 @@ impl Transfer<'_> {
         operation: impl FnOnce(&mut dyn Tier) -> CargoResult<T>,
     ) -> CargoResult<T> {
         let now = Instant::now();
-        if self.deadline.is_some_and(|end| now >= end)
-            || self.stop.get().is_some_and(|end| now >= *end)
-        {
+        if self.budget.expired(now) {
             return Err(io::Error::from(io::ErrorKind::TimedOut).into());
         }
         self.operations += 1;
@@ -514,19 +533,17 @@ impl Drop for Persistence {
     }
 }
 
-/// One invocation supplies a fixed deadline and predicate to every
-/// connection. Readers share neither file handles nor transport state.
+/// Readers share the admission predicate and cancellation signal. Each
+/// connection keeps its own file handles and per-operation timeouts.
 struct Lookups<'a> {
     store: &'a Store,
     interested: &'a (dyn Fn(&Candidate) -> bool + Sync),
-    deadline: Instant,
-    cancelled: &'a OnceLock<()>,
-    stop: &'a OnceLock<Instant>,
+    budget: Budget<'a>,
 }
 
 impl Lookups<'_> {
     fn expired(&self) -> bool {
-        self.cancelled.get().is_some() || Instant::now() >= self.deadline
+        self.budget.expired(Instant::now())
     }
 
     fn read(
@@ -545,8 +562,7 @@ impl Lookups<'_> {
                 tier,
                 totals,
                 uploaded: &mut uploaded,
-                stop: self.stop,
-                deadline: Some(self.deadline),
+                budget: self.budget,
                 operations: 0,
             };
             tracing::trace!(%key, "storage lookup started");
@@ -655,10 +671,11 @@ impl Worker {
                     self.totals.offered += keys.len();
                     let batch = Lookups {
                         store: &self.store,
-                        deadline,
+                        budget: Budget::Fetch {
+                            until: Some(deadline),
+                            cancelled: &self.cancelled,
+                        },
                         interested: &interested,
-                        cancelled: &self.cancelled,
-                        stop: &self.stop,
                     };
                     let (first, remaining) = keys.split_at(keys.len().min(INITIAL_LOOKUPS));
                     batch.read(tier, first.iter().copied(), Some(&reply), &mut self.totals);
@@ -671,7 +688,6 @@ impl Worker {
                         && let Some(mut reader) = tier.reader()
                     {
                         let store = self.store.clone();
-                        let stop = self.stop.clone();
                         let cancelled = self.cancelled.clone();
                         let skip = first.len();
                         let handle = std::thread::Builder::new()
@@ -679,10 +695,11 @@ impl Worker {
                             .spawn(move || {
                                 let batch = Lookups {
                                     store: &store,
-                                    deadline: Instant::now() + BACKGROUND,
+                                    budget: Budget::Fetch {
+                                        until: None,
+                                        cancelled: &cancelled,
+                                    },
                                     interested: &interested,
-                                    cancelled: &cancelled,
-                                    stop: &stop,
                                 };
                                 let mut totals = Totals::default();
                                 for group in keys[skip..].chunks(LOOKUP_BATCH) {
@@ -720,8 +737,7 @@ impl Worker {
             tier,
             totals: &mut self.totals,
             uploaded: &mut self.uploaded,
-            stop: &self.stop,
-            deadline: None,
+            budget: Budget::Publish(&self.stop),
             operations: 0,
         };
         match outbox.replay(&mut transfer, &self.store, path) {
@@ -741,6 +757,30 @@ impl Worker {
 mod tests {
     use super::super::tests::candidate;
     use super::*;
+
+    #[test]
+    fn foreground_expiry_does_not_cancel_an_active_build() {
+        let now = Instant::now();
+        let cancelled = OnceLock::new();
+        let foreground = Budget::Fetch {
+            until: Some(now + PREFETCH),
+            cancelled: &cancelled,
+        };
+        let background = Budget::Fetch {
+            until: None,
+            cancelled: &cancelled,
+        };
+        let later = now + Duration::from_secs(30);
+        assert!(foreground.expired(later));
+        assert!(!background.expired(later));
+        cancelled.set(()).unwrap();
+        assert!(background.expired(later));
+        let stop = OnceLock::new();
+        let writer = Budget::Publish(&stop);
+        assert!(!writer.expired(later));
+        stop.set(now + FLUSH).unwrap();
+        assert!(writer.expired(later));
+    }
 
     #[test]
     fn cancelled_prefetch_installs_only_immutable_data() -> CargoResult<()> {
@@ -831,9 +871,10 @@ mod tests {
         let batch = Lookups {
             store: &store,
             interested: &|_| true,
-            deadline: Instant::now() + Duration::from_secs(30),
-            cancelled: &OnceLock::new(),
-            stop: &OnceLock::new(),
+            budget: Budget::Fetch {
+                until: None,
+                cancelled: &OnceLock::new(),
+            },
         };
         for readers in [1, MAX_READERS] {
             let mut totals = Totals::default();
@@ -953,8 +994,7 @@ mod tests {
         let mut transfer = Transfer {
             tier: &mut remote,
             totals: &mut totals,
-            stop: &OnceLock::new(),
-            deadline: None,
+            budget: Budget::Publish(&OnceLock::new()),
             uploaded: &mut BTreeSet::new(),
             operations: 0,
         };
