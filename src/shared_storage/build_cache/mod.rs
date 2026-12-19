@@ -415,8 +415,7 @@ impl Product {
         }
         if unit.target.is_custom_build() {
             Some(Self::BuildScript)
-        } else if runner.unit_deps(unit).is_empty()
-            && unit.target.proc_macro()
+        } else if unit.target.proc_macro()
             && matches!(
                 unit.target.rustc_crate_types().as_slice(),
                 [CrateType::ProcMacro]

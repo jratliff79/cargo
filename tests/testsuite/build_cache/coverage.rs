@@ -9,7 +9,7 @@
 //! | Transitive dependencies | Finished leaf outputs | Changed bytes or metadata only so far |
 //! | Build script | Same stdout and generated files | Changed directives, files or missing evidence |
 //! | Build script executable | Completed Rust libraries | Changed source, artifact or toolchain |
-//! | Procedural macro | Standalone host compilation | Expansion in consumers |
+//! | Procedural macro | Completed Rust libraries | Expansion in consumers |
 //! | Other targets | Never | Binaries, docs and script runs |
 
 use cargo_test_support::{Execs, Project, git, project};
@@ -599,6 +599,42 @@ fn build_script_tracks_transitive_build_dependencies() {
         }
         cmd.with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]")
             .run();
+        p.process(p.bin("app"))
+            .with_stdout_data(&format!("{value} [ROOT]/{root}\n"))
+            .run();
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn proc_macro_tracks_transitive_dependencies() {
+    for (root, value) in [("producer", 42), ("consumer", 42), ("changed", 17)] {
+        let p = fixture(
+            root,
+            r#"
+            #[proc_macro]
+            pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+                helper::value().to_string().parse().unwrap()
+            }
+        "#,
+        );
+        add_helpers(&p, "dependencies", value);
+        p.change_file(
+            "leaf/Cargo.toml",
+            &(p.read_file("leaf/Cargo.toml") + "\n[lib]\nproc-macro = true\n"),
+        );
+        p.change_file("mid/src/lib.rs", "pub fn value()->u32 { leaf::value!() }");
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .arg("--config")
+            .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
+            .arg("profile.dev.debug=false");
+        if root == "consumer" {
+            cmd.with_stderr_does_not_contain(LEAF);
+        } else {
+            cmd.with_stderr_contains(LEAF);
+        }
+        cmd.with_stderr_contains(MID).run();
         p.process(p.bin("app"))
             .with_stdout_data(&format!("{value} [ROOT]/{root}\n"))
             .run();
