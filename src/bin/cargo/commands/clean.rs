@@ -141,6 +141,14 @@ pub fn cli() -> Command {
                     )
                     .value_name("DURATION")
                     .value_parser(parse_time_span),
+                )
+                .arg(
+                    opt(
+                        "max-shared-storage-size",
+                        "Limit retained shared object data to SIZE (unstable)",
+                    )
+                    .value_name("SIZE")
+                    .value_parser(parse_human_size),
                 ),
         )
         .after_help(color_print::cstr!(
@@ -211,6 +219,7 @@ fn gc(gctx: &GlobalContext, args: &ArgMatches) -> CliResult {
         max_git_size: size_opt("max-git-size"),
         max_download_size: size_opt("max-download-size"),
         max_shared_storage_age: duration_opt("max-shared-storage-age"),
+        max_shared_storage_size: size_opt("max-shared-storage-size"),
     };
     if let Some(age) = duration_opt("max-download-age") {
         gc_opts.set_max_download_age(age);
@@ -221,12 +230,18 @@ fn gc(gctx: &GlobalContext, args: &ArgMatches) -> CliResult {
         gc_opts.update_for_auto_gc(gctx)?;
     }
 
-    let _lock = gctx.acquire_package_cache_lock(CacheLockMode::MutateExclusive)?;
-    let mut cache_track = GlobalCacheTracker::new(&gctx)?;
-    let mut gc = Gc::new(gctx, &mut cache_track)?;
     let mut clean_ctx = CleanContext::new(gctx);
     clean_ctx.dry_run = args.dry_run();
-    gc.gc(&mut clean_ctx, &gc_opts)?;
+    if gc_opts.is_download_cache_opt_set() {
+        let _lock = gctx.acquire_package_cache_lock(CacheLockMode::MutateExclusive)?;
+        let mut cache_track = GlobalCacheTracker::new(&gctx)?;
+        Gc::new(gctx, &mut cache_track)?.gc(&mut clean_ctx, &gc_opts)?;
+    }
+    if gc_opts.is_shared_storage_opt_set()
+        && let Some(root) = gctx.shared_storage_dir()
+    {
+        cargo::shared_storage::collect(&root, &gc_opts, &mut clean_ctx)?;
+    }
     clean_ctx.display_summary()?;
     Ok(())
 }

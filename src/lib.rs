@@ -167,6 +167,7 @@ pub mod context;
 pub mod diagnostics;
 pub mod ops;
 pub mod resolver;
+pub mod shared_storage;
 pub mod sources;
 pub mod util;
 mod version;

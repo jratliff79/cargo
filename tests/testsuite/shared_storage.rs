@@ -164,12 +164,13 @@ fn should_save_build_manifest() {
 
     shared_storage().assert_dir_layout(
         str![[r#"
-[ROOT]/home/.cargo/storage/v1/build-index/[HASH]
-[ROOT]/home/.cargo/storage/v1/objects/[HASH]
-[ROOT]/home/.cargo/storage/v1/objects/[HASH]
-[ROOT]/home/.cargo/storage/v1/objects/[HASH]
-[ROOT]/home/.cargo/storage/v1/objects/[HASH]
-[ROOT]/home/.cargo/storage/v1/objects/[HASH]
+[ROOT]/home/.cargo/storage/v2/.gc.lock
+[ROOT]/home/.cargo/storage/v2/build-index/[HASH]
+[ROOT]/home/.cargo/storage/v2/objects/[HASH]
+[ROOT]/home/.cargo/storage/v2/objects/[HASH]
+[ROOT]/home/.cargo/storage/v2/objects/[HASH]
+[ROOT]/home/.cargo/storage/v2/objects/[HASH]
+[ROOT]/home/.cargo/storage/v2/objects/[HASH]
 
 "#]],
         &[],
@@ -309,18 +310,19 @@ fn gc_preserves_artifacts_shared_with_live_manifest() {
 
     shared_storage().assert_dir_layout(
         str![[r#"
-[ROOT]/home/.cargo/storage/v1/build-index/[HASH]
-[ROOT]/home/.cargo/storage/v1/build-index/[HASH]
-[ROOT]/home/.cargo/storage/v1/objects/[HASH]
-[ROOT]/home/.cargo/storage/v1/objects/[HASH]
-[ROOT]/home/.cargo/storage/v1/objects/[HASH]
-[ROOT]/home/.cargo/storage/v1/objects/[HASH]
-[ROOT]/home/.cargo/storage/v1/objects/[HASH]
-[ROOT]/home/.cargo/storage/v1/objects/[HASH]
-[ROOT]/home/.cargo/storage/v1/objects/[HASH]
-[ROOT]/home/.cargo/storage/v1/objects/[HASH]
-[ROOT]/home/.cargo/storage/v1/objects/[HASH]
-[ROOT]/home/.cargo/storage/v1/objects/[HASH]
+[ROOT]/home/.cargo/storage/v2/.gc.lock
+[ROOT]/home/.cargo/storage/v2/build-index/[HASH]
+[ROOT]/home/.cargo/storage/v2/build-index/[HASH]
+[ROOT]/home/.cargo/storage/v2/objects/[HASH]
+[ROOT]/home/.cargo/storage/v2/objects/[HASH]
+[ROOT]/home/.cargo/storage/v2/objects/[HASH]
+[ROOT]/home/.cargo/storage/v2/objects/[HASH]
+[ROOT]/home/.cargo/storage/v2/objects/[HASH]
+[ROOT]/home/.cargo/storage/v2/objects/[HASH]
+[ROOT]/home/.cargo/storage/v2/objects/[HASH]
+[ROOT]/home/.cargo/storage/v2/objects/[HASH]
+[ROOT]/home/.cargo/storage/v2/objects/[HASH]
+[ROOT]/home/.cargo/storage/v2/objects/[HASH]
 
 "#]],
         &[],
@@ -340,12 +342,13 @@ fn gc_preserves_artifacts_shared_with_live_manifest() {
 
     shared_storage().assert_dir_layout(
         str![[r#"
-[ROOT]/home/.cargo/storage/v1/build-index/[HASH]
-[ROOT]/home/.cargo/storage/v1/objects/[HASH]
-[ROOT]/home/.cargo/storage/v1/objects/[HASH]
-[ROOT]/home/.cargo/storage/v1/objects/[HASH]
-[ROOT]/home/.cargo/storage/v1/objects/[HASH]
-[ROOT]/home/.cargo/storage/v1/objects/[HASH]
+[ROOT]/home/.cargo/storage/v2/.gc.lock
+[ROOT]/home/.cargo/storage/v2/build-index/[HASH]
+[ROOT]/home/.cargo/storage/v2/objects/[HASH]
+[ROOT]/home/.cargo/storage/v2/objects/[HASH]
+[ROOT]/home/.cargo/storage/v2/objects/[HASH]
+[ROOT]/home/.cargo/storage/v2/objects/[HASH]
+[ROOT]/home/.cargo/storage/v2/objects/[HASH]
 
 "#]],
         &[],
@@ -534,7 +537,7 @@ fn should_not_deduplicate_build_script_outputs() {
 }
 
 fn shared_storage() -> PathBuf {
-    paths::home().join(".cargo/storage/v1")
+    paths::home().join(".cargo/storage/v2")
 }
 
 fn object(hash: &str) -> PathBuf {

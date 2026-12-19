@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use tracing::{instrument, trace};
 
 use crate::CargoResult;
-use crate::compiler::layout::SharedStorageLayout;
+use crate::shared_storage::{layout::SharedStorageLayout, locking};
 
-pub const VERSION: &str = "v1";
+pub const VERSION: &str = "v2";
 
 // Bound metadata independently of the size of the artifacts themselves.
 const MAX_METADATA: u64 = 64 << 20;
@@ -33,6 +33,8 @@ enum Installation {
 
 pub struct SharedStorage {
     layout: SharedStorageLayout,
+    // Hold through build manifest publication, including intermediate staging.
+    _pin: File,
     /// Forces hardlinks instead of reflinks to make testing easier.
     /// Enabled when __CARGO_TEST_SHARED_STORAGE_FORCE_HARDLINK=1
     force_hardlink: bool,
@@ -63,8 +65,10 @@ impl SharedStorage {
         let force_hardlink =
             std::env::var_os("__CARGO_TEST_SHARED_STORAGE_FORCE_HARDLINK").is_some();
 
+        let layout = SharedStorageLayout::new(&root);
         Ok(Self {
-            layout: SharedStorageLayout::new(&root),
+            _pin: locking::lock(&layout.gc_lock, crate::util::flock::lock_shared)?,
+            layout,
             force_hardlink,
         })
     }

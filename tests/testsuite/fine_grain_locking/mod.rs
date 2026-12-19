@@ -861,7 +861,7 @@ fn registry_project() -> Project {
 }
 
 fn storage_dir() -> PathBuf {
-    paths::home().join(".cargo/storage/v1")
+    paths::home().join(".cargo/storage/v2")
 }
 
 fn storage_object(hash: &str) -> PathBuf {
