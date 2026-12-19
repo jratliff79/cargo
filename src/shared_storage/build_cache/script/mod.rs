@@ -190,9 +190,15 @@ fn empty_directory(path: &Path) -> bool {
 
 fn relative(path: &Path) -> bool {
     !path.as_os_str().is_empty()
-        && path
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
+        && path.components().all(|part| match part {
+            Component::Normal(name) => {
+                !cfg!(windows)
+                    || name
+                        .to_str()
+                        .is_some_and(crate::shared_storage::valid_windows_component)
+            }
+            _ => false,
+        })
         && path
             .to_str()
             .is_some_and(|s| !s.contains(['\n', '\r', '\0']))

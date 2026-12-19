@@ -287,6 +287,22 @@ fn entries_with_suffix(dir: &Path, extension: &str) -> CargoResult<BTreeMap<Cont
     Ok(entries)
 }
 
+/// Windows resolves device names even with an extension. Trailing dots,
+/// spaces and alternate data streams can also alias a different output.
+pub(crate) fn valid_windows_component(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap().trim_end_matches(' ');
+    !name.is_empty()
+        && !name.ends_with(['.', ' '])
+        && !name.contains([':', '/', '\\', '"', '<', '>', '|', '?', '*'])
+        && !name.bytes().any(|b| b < 32)
+        && !crate::util::restricted_names::is_windows_reserved(stem)
+        && !stem.eq_ignore_ascii_case("conin$")
+        && !stem.eq_ignore_ascii_case("conout$")
+        && !stem.strip_suffix(['¹', '²', '³']).is_some_and(|prefix| {
+            prefix.eq_ignore_ascii_case("com") || prefix.eq_ignore_ascii_case("lpt")
+        })
+}
+
 /// Storage directories are owned by Cargo. Never follow a link in place
 /// of an object partition or index directory.
 fn check_directory(path: &Path) -> io::Result<()> {
@@ -373,6 +389,26 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
         hash
+    }
+
+    #[test]
+    fn windows_output_names_reject_aliases() {
+        for name in [
+            "Nul.rs",
+            "LPT1",
+            "com³.txt",
+            "con .txt",
+            "CONOUT$",
+            "file:stream",
+            "a.",
+            "b ",
+            "a?b",
+        ] {
+            assert!(!valid_windows_component(name), "{name}");
+        }
+        for name in ["console", "a.b.c", ".metadata", "auxiliary", "lpt10"] {
+            assert!(valid_windows_component(name), "{name}");
+        }
     }
 
     #[test]

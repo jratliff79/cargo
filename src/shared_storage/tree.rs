@@ -58,7 +58,7 @@ fn decode(name: &str) -> CargoResult<PathBuf> {
         };
         #[cfg(windows)]
         ensure!(
-            !part.to_string_lossy().contains(':') && !part.to_string_lossy().ends_with([' ', '.']),
+            part.to_str().is_some_and(super::valid_windows_component),
             "invalid Windows path"
         );
         normalized.push(part);

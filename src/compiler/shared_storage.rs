@@ -502,7 +502,8 @@ fn valid_relative_path(path: &Path) -> bool {
         return false;
     };
     name.split(std::path::MAIN_SEPARATOR).all(|part| {
-        !matches!(part, "" | "." | "..")
+        (!cfg!(windows) || crate::shared_storage::valid_windows_component(part))
+            && !matches!(part, "" | "." | "..")
             && !part.contains(['\0', ':'])
             && !part.contains(['/', '\\'])
     })
