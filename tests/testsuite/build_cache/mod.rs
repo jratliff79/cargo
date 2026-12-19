@@ -83,7 +83,7 @@ fn compare_registry_inputs() {
         .with_stderr_contains("[..]build cache summary compiler_hits=0 compiler_misses=1[..]")
         .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
         .with_stderr_contains("[..]build cache miss[..]")
-        .with_stderr_contains("[..]build cache bypass[..]reason=TargetKind[..]")
+        .with_stderr_contains("[..]build cache bypass[..]reason=ExecutableLinkInputs[..]")
         .run();
     build("some space")
         .with_stderr_contains("[..]build cache summary compiler_hits=1 compiler_misses=0[..]")

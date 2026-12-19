@@ -793,3 +793,42 @@ fn metadata_only_with_cross_linker() {
         check_target_linker(cargo_test_support::cross_compile::alternate());
     }
 }
+
+#[cargo_test]
+fn application_and_harness_links_require_complete_link_inputs() {
+    for root in ["producer", "consumer"] {
+        let p = project()
+            .at(root)
+            .file(
+                "Cargo.toml",
+                r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2021"
+                [profile.dev]
+                trim-paths = "all"
+                incremental = false
+                debug = false
+            "#,
+            )
+            .file(
+                "src/main.rs",
+                r#"
+                fn main() { println!("local"); }
+                #[test]
+                fn runs() { assert!(cfg!(test)); }
+            "#,
+            )
+            .build();
+        for command in ["build", "test --bin app"] {
+            p.cargo(&format!("{command} -v -Zbuild-cache"))
+                .masquerade_as_nightly_cargo(&["build-cache"])
+                .env("CARGO_LOG", "cargo::shared_storage::build_cache=trace")
+                .with_stderr_contains("[..]build cache bypass[..]reason=ExecutableLinkInputs[..]")
+                .with_stderr_contains("[RUNNING] [..]rustc --crate-name app [..]")
+                .run();
+        }
+        p.process(p.bin("app")).with_stdout_data("local\n").run();
+    }
+}

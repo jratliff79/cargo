@@ -228,6 +228,7 @@ impl UnitCache {
 #[derive(Debug)]
 enum Bypass {
     ExcludedPackage,
+    ExecutableLinkInputs,
     TargetKind,
     Primary,
     Dependencies,
@@ -261,6 +262,13 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     let bcx = runner.bcx;
     let compiler = bcx.rustc();
     let id = unit.pkg.package_id();
+    // Neither the rustc command nor dep-info describes the full link.
+    // A tool digest cannot identify startup objects, linker scripts or
+    // archives selected by native search paths, including those supplied
+    // by dependencies. Keep application and test links on the normal path.
+    if unit.mode == CompileMode::Test || (unit.mode == CompileMode::Build && unit.target.is_bin()) {
+        return Err(Bypass::ExecutableLinkInputs);
+    }
     let product = Product::classify(runner, unit).ok_or(Bypass::TargetKind)?;
     if unit.pkg.manifest().metabuild().is_some() || unit.artifact.is_true() || unit.is_std {
         return Err(Bypass::TargetKind);
