@@ -2151,8 +2151,35 @@ store, preview the effects before removing `--dry-run` from this command.
 $ cargo +nightly clean gc -Zgc -Zshared-object-storage --max-shared-storage-size=0 --dry-run
 ```
 
-Collection can evict entries used by other workspaces. It leaves the
-configured provider alone. A later build can fetch those entries again.
+Use `--max-shared-storage-age=30days` to expire old entries, or
+`--max-shared-storage-size=2GiB` to retain at most 2 GiB of content.
+Cargo considers the most recently used roots first and charges each
+shared file once. A root that will not fit can be evicted in its entirety.
+Collection can evict entries used by other workspaces and discard pending
+uploads for evicted indexes. It leaves the configured provider alone.
+A later build can fetch those entries again. Collection skips a busy store.
+
+To inspect usage without collecting anything, run the following command
+when no builds are using this store.
+
+```console
+$ cargo +nightly clean gc -Zgc -Zshared-object-storage --storage-report
+```
+
+The JSON object counts `build_roots`, `named_roots`, `objects` and `manifests`.
+`content_bytes` is the sum of logical object and manifest lengths, including
+unreferenced files awaiting collection. Indexes, locks, pending uploads,
+staging space and provider data are excluded. Disk usage can differ due to
+compression, hard links and copy-on-write. The report does not verify file
+contents and cannot be combined with collection limits.
+
+After an interrupted build, retry with the same Cargo home. Cargo verifies
+restored files and can replace damaged objects and manifests on republication.
+If repeated failures point to this cache, compare a clean uncached build
+and try a new Cargo home. Keep the same toolchain and dependency sources.
+Changing Cargo homes can also change configuration and credentials.
+Do not copy indexes between storage versions. Each version repopulates
+independently.
 
 ## source-cache
 
@@ -2222,8 +2249,20 @@ and inputs outside the package can also prevent reuse. Cargo checks the
 compiler, command, package contents, and environment variables reported
 by rustc before accepting a match.
 
-On `x86_64-unknown-linux-gnu`, Cargo can reuse a build script executable
-or procedural macro compiled without debug information with `trim-paths = "all"`.
+By default, Cargo links host executables and procedural macros normally.
+On `x86_64-unknown-linux-gnu`, users with a reproducible native toolchain
+can opt into reusing build script executables and procedural macros
+compiled without debug information with `trim-paths = "all"`. Set
+`storage.build-cache-host-link-id` in Cargo home configuration, via
+`CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID` or on the command line. A project
+cannot set this value.
+
+The nonempty string identifies **all native link inputs**. Use a digest of
+an immutable environment that covers the linker, system libraries, native
+objects and linker configuration, including inputs referenced by Rust
+dependencies. Change it whenever any input changes. Omit this setting when
+inputs can change independently. Reusing an identifier for different
+native inputs can cause a stale executable to be restored.
 The compilation can depend on completed Rust libraries, including transitive
 dependencies. Dependencies with build scripts, native links declared in the
 manifest or custom compiler options prevent reuse.
@@ -2269,7 +2308,9 @@ time spent on each operation, including failures. At most four concurrent
 readers prefetch later results, bounded by the build's job count. Bytes count payloads, excluding transport framing.
 Cargo waits up to 250 ms for the first four lookups. It can continue
 prefetching in groups of 128 while compilation runs, up to 4,096 keys in
-total and two seconds of background work. Each request is independent.
+total. Later reads can continue during compilation. Newly runnable units
+can move ahead of speculative work. A waiting lookup yields its compiler
+slot so that unrelated work can run. Each request is independent.
 A prefetch only makes a candidate available for checking.
 The `build cache summary` reports compiler and script hits after installation
 and misses when an eligible request falls back to execution. Locally fresh
@@ -2290,8 +2331,8 @@ and a primed cache before choosing exclusions.
 `-Zbuild-cache-script=NAME` with `-Zbuild-cache` authorizes Cargo to reuse
 the output of **one trusted workspace member** named `NAME`. The option
 is command-line only. On a match, Cargo restores private writable files
-and replays the script directives and diagnostics. Cargo still compiles
-the script executable to verify its identity. A missing or corrupt cache
+and replays the script directives and diagnostics. Cargo checks the script executable's contents even when its compilation
+is itself a cache hit. A missing or corrupt cache
 entry, or an existing output tree, causes Cargo to run the script.
 
 This option is an assertion by the user. Cargo cannot sandbox a script or
