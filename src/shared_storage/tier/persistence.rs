@@ -339,6 +339,10 @@ struct Totals {
     misses: usize,
     unavailable: usize,
     invalid: usize,
+    rejected: usize,
+    exhausted: usize,
+    deadlines: usize,
+    transient: usize,
     cancelled: usize,
     conflicts: usize,
     index_reads: usize,
@@ -369,6 +373,10 @@ impl Totals {
         self.misses += other.misses;
         self.unavailable += other.unavailable;
         self.invalid += other.invalid;
+        self.rejected += other.rejected;
+        self.exhausted += other.exhausted;
+        self.deadlines += other.deadlines;
+        self.transient += other.transient;
         self.cancelled += other.cancelled;
         self.index_reads += other.index_reads;
         self.blob_reads += other.blob_reads;
@@ -377,11 +385,22 @@ impl Totals {
     }
 
     fn failure(&mut self, error: &anyhow::Error) {
-        let kind = error.downcast_ref::<io::Error>().map(io::Error::kind);
-        match kind {
-            Some(
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted,
-            ) => self.cancelled += 1,
+        if let Some(failure) = error.downcast_ref::<super::ServiceError>() {
+            match failure {
+                super::ServiceError::Exhausted => self.exhausted += 1,
+                super::ServiceError::Rejected => self.rejected += 1,
+            }
+            return;
+        }
+        use io::ErrorKind::{
+            BrokenPipe, ConnectionAborted, ConnectionReset, Interrupted, TimedOut, WouldBlock,
+        };
+        match error.downcast_ref::<io::Error>().map(io::Error::kind) {
+            Some(TimedOut) => self.deadlines += 1,
+            Some(Interrupted) => self.cancelled += 1,
+            Some(BrokenPipe | ConnectionAborted | ConnectionReset | WouldBlock) => {
+                self.transient += 1
+            }
             Some(io::ErrorKind::InvalidData) | None => self.invalid += 1,
             Some(_) => self.unavailable += 1,
         }
@@ -963,6 +982,24 @@ mod tests {
         assert!(!writer.expired(later));
         stop.set(now + FLUSH).unwrap();
         assert!(writer.expired(later));
+    }
+
+    #[test]
+    fn service_outages_do_not_count_as_corrupt_data() {
+        let mut part = Totals::default();
+        part.failure(&super::super::ServiceError::Exhausted.into());
+        part.failure(&super::super::ServiceError::Rejected.into());
+        part.failure(&io::Error::from(io::ErrorKind::TimedOut).into());
+        part.failure(&io::Error::from(io::ErrorKind::ConnectionReset).into());
+        part.failure(&io::Error::from(io::ErrorKind::ConnectionRefused).into());
+        let mut totals = Totals::default();
+        totals.add_reads(part);
+        assert_eq!(totals.invalid, 0);
+        assert_eq!(totals.exhausted, 1);
+        assert_eq!(totals.rejected, 1);
+        assert_eq!(totals.deadlines, 1);
+        assert_eq!(totals.unavailable, 1);
+        assert_eq!(totals.transient, 1);
     }
 
     #[test]

@@ -83,6 +83,16 @@ enum Fetch {
     Missing,
 }
 
+/// A worker which has stopped attempting connections is different from a
+/// provider that returned a malformed frame or denied one request.
+#[derive(Debug, thiserror::Error)]
+enum ServiceError {
+    #[error("storage connection retry budget exhausted")]
+    Exhausted,
+    #[error("storage request rejected")]
+    Rejected,
+}
+
 /// A single worker owns the connection. Fetches write only to private files.
 trait Tier: Send {
     /// Open an independent reader in the same trust domain. Only the

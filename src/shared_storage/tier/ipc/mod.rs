@@ -16,7 +16,7 @@ use curl::easy::{Easy, HttpVersion, List};
 use tempfile::TempDir;
 
 use super::protocol::{self, FILE, Key, Operation, Reply, Session};
-use super::{Blob, ContentHash, Fetch, LookupKey, Publication, Root, Tier};
+use super::{Blob, ContentHash, Fetch, LookupKey, Publication, Root, ServiceError, Tier};
 use crate::CargoResult;
 use crate::shared_storage::read_limited;
 use crate::shared_storage::store::MAX_INDEX;
@@ -79,16 +79,24 @@ fn exchange(
             if err.is_got_nothing() || err.is_recv_error() || err.is_send_error() {
                 return Err(io::Error::from(io::ErrorKind::ConnectionReset).into());
             }
+            if err.is_couldnt_connect() {
+                return Err(io::Error::from(io::ErrorKind::ConnectionRefused).into());
+            }
             return Err(err.into());
         }
     }
     remaining(deadline)?;
     // Connect errors may include private paths. Discard their bodies.
+    match http.response_code()? {
+        200 => {}
+        408 | 504 => return Err(io::Error::from(io::ErrorKind::TimedOut).into()),
+        429 | 502 | 503 => return Err(io::Error::from(io::ErrorKind::WouldBlock).into()),
+        400..=499 => return Err(ServiceError::Rejected.into()),
+        _ => return Err(io::Error::other("storage service unavailable").into()),
+    }
     ensure!(
-        http.response_code()? == 200
-            && http
-                .content_type()?
-                .is_some_and(|ty| ty.eq_ignore_ascii_case("application/proto")),
+        http.content_type()?
+            .is_some_and(|ty| ty.eq_ignore_ascii_case("application/proto")),
         "unsuccessful storage RPC"
     );
     Ok(bytes)
@@ -145,7 +153,7 @@ impl Client {
     }
 
     fn connect(&mut self, deadline: Instant) -> CargoResult<&mut Connection> {
-        ensure!(self.failures < MAX_FAILURES, "storage service unavailable");
+        ensure!(self.failures < MAX_FAILURES, ServiceError::Exhausted);
         if self.connection.is_none() {
             self.failures += 1;
             let conn = match self.command.take() {
