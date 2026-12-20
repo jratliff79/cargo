@@ -87,9 +87,15 @@ impl Generated {
     // necessarily appear in the compiler's dep-info.
     fn directives(&self) -> Option<ContentHash> {
         let stdout = std::fs::read_to_string(&self.stdout).ok()?;
-        for line in stdout.lines() {
+        let mut hash = blake3::Hasher::new();
+        for line in stdout.split_inclusive('\n') {
             if let Some(key) = line.trim_start().strip_prefix("cargo:") {
                 let key = key.strip_prefix(':').unwrap_or(key);
+                // Watch paths often contain absolute package paths. They
+                // govern script freshness, not the inputs passed to rustc.
+                if key.starts_with("rerun-if-changed=") {
+                    continue;
+                }
                 if key.starts_with("rustc-link")
                     || key.starts_with("rustc-flags")
                     || key.starts_with("rustc-cdylib-link-arg")
@@ -97,8 +103,9 @@ impl Generated {
                     return None;
                 }
             }
+            hash.update(line.as_bytes());
         }
-        Some(ContentHash::of_bytes(stdout.as_bytes()))
+        Some(hash.finalize().into())
     }
 }
 

@@ -9,7 +9,7 @@ use super::*;
 pub(crate) struct Staged {
     dir: TempDir,
     raw: PathBuf,
-    diagnostics: Diagnostics,
+    message: Option<String>,
 }
 
 impl Staged {
@@ -18,7 +18,7 @@ impl Staged {
         output: &Path,
         dep_info: &Path,
         translate: impl FnOnce(&Path, &Path) -> CargoResult<()>,
-    ) -> CargoResult<Option<&'static str>> {
+    ) -> CargoResult<Option<String>> {
         match dep_info.symlink_metadata() {
             Ok(meta) => anyhow::ensure!(
                 meta.is_file(),
@@ -36,10 +36,7 @@ impl Staged {
         fs::remove_dir(output)?;
         fs::rename(self.dir.path(), output)?;
         translated.persist(dep_info)?;
-        Ok(match self.diagnostics {
-            Diagnostics::Silent => None,
-            Diagnostics::EmptyUnusedExterns => Some(Diagnostics::EMPTY_UNUSED_EXTERNS),
-        })
+        Ok(self.message)
     }
 }
 
@@ -86,7 +83,7 @@ impl Request {
         Ok(Restore::Staged(Staged {
             dir,
             raw,
-            diagnostics: manifest.diagnostics,
+            message: manifest.diagnostics.message()?,
         }))
     }
 

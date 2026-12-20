@@ -736,7 +736,7 @@ fn rustc(
                     if let Some(line) = message {
                         on_stderr_line(
                             state,
-                            line,
+                            &line,
                             package_id,
                             &manifest,
                             &target,

@@ -2268,8 +2268,20 @@ including flags supplied by a profile. Other rustflags prevent reuse.
 Cargo can reuse libraries whose dependencies include Rust libraries and
 build scripts. It compares the finished dependencies' artifacts,
 script directives and generated files by content. Generated sources listed
-in compiler dep-info must belong to a verified script output tree. An
-`env!("OUT_DIR")` read still binds the result to that exact location.
+in compiler dep-info must belong to a verified script output tree. By
+default, a generated read binds the result to the exact build directory.
+
+To reuse code generated in a different worktree, set
+`storage.build-cache-generated` to a comma-separated string of audited
+workspace package names. Supply it on the command line, in Cargo home,
+or via `CARGO_STORAGE_BUILD_CACHE_GENERATED`. This asserts that the library
+uses `OUT_DIR` only to locate its own generated files. It must never
+compute a value from the absolute directory name or use literal paths
+to read generated inputs. Breaking this promise can silently reuse stale
+code. Full path trimming is required. Cargo checks the current script
+output and reconstructs local dep-info. This setting does not enable
+replay of the build script itself.
+
 When only metadata is available, Cargo can start the compiler immediately to preserve pipelining.
 If the dependencies finish before that compilation ends, Cargo can record
 the result after verifying the original metadata against the finished files.

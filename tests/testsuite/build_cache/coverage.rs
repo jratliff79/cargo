@@ -151,6 +151,31 @@ fn moved_application_keeps_its_own_paths() {
 }
 
 #[cargo_test]
+fn unused_dependency_lint_survives_relocation() {
+    for root in ["producer", "consumer"] {
+        let p = fixture(root, SOURCE);
+        p.change_file(
+            "Cargo.toml",
+            &(p.read_file("Cargo.toml") + "\n[workspace]\nmembers = ['mid', 'leaf']\n"),
+        );
+        p.change_file("mid/src/lib.rs", SOURCE);
+        p.change_file(
+            "mid/Cargo.toml",
+            &(p.read_file("mid/Cargo.toml") + "\n[lints.cargo]\nunused_dependencies = 'warn'\n"),
+        );
+        let mut cmd = check(&p);
+        cmd.arg("--all-targets").arg("-p").arg("mid");
+        if root == "consumer" {
+            cmd.with_stderr_does_not_contain(
+                "[RUNNING] [..]rustc --crate-name mid [..]--crate-type lib [..]",
+            );
+        }
+        cmd.with_stderr_contains("[WARNING] unused dependency `leaf`")
+            .run();
+    }
+}
+
+#[cargo_test]
 fn executed_script_contributes_files_and_directives() {
     let run = |root, input, directive| {
         let p = fixture(root, SOURCE);
@@ -1161,6 +1186,65 @@ fn literal_generated_input_keeps_its_original_location() {
     p.process(target.join("debug").join(p.bin("app").file_name().unwrap()))
         .with_stdout_data("17 [ROOT]/project\n")
         .run();
+}
+
+#[cargo_test]
+fn declared_generated_inputs_follow_the_receiving_worktree() {
+    for (root, value) in [
+        ("producer", 42),
+        ("consumer", 42),
+        ("changed", 17),
+        ("untrusted", 42),
+    ] {
+        let p = fixture(
+            root,
+            r#"pub fn value()->u32 { include!(concat!(env!("OUT_DIR"), "/value.rs")) }"#,
+        );
+        p.change_file(
+            "Cargo.toml",
+            &(p.read_file("Cargo.toml") + "\n[workspace]\nmembers = ['mid', 'leaf']\n"),
+        );
+        p.change_file("leaf/build.rs", r#"
+            fn main() {
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::write(out.join("value.rs"), std::env::var("VALUE").unwrap()).unwrap();
+                println!("cargo::rerun-if-env-changed=VALUE");
+                println!("cargo::rerun-if-changed={}/src", std::env::var("CARGO_MANIFEST_DIR").unwrap());
+            }
+        "#);
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .env("VALUE", value.to_string());
+        if root != "untrusted" {
+            cmd.env("CARGO_STORAGE_BUILD_CACHE_GENERATED", "other,leaf");
+        }
+        if root == "consumer" {
+            cmd.with_stderr_does_not_contain(LEAF);
+        } else {
+            cmd.with_stderr_contains(LEAF);
+        }
+        cmd.run();
+        p.process(p.bin("app"))
+            .with_stdout_data(&format!("{value} [ROOT]/{root}\n"))
+            .run();
+        if root == "consumer" {
+            let generated = p
+                .glob("target/debug/build/leaf/*/out/value.rs")
+                .next()
+                .unwrap()
+                .unwrap();
+            p.change_file(&generated, "9");
+            p.cargo("build -v -Zbuild-cache")
+                .masquerade_as_nightly_cargo(&["build-cache"])
+                .env("VALUE", "42")
+                .env("CARGO_STORAGE_BUILD_CACHE_GENERATED", "leaf")
+                .with_stderr_contains(LEAF)
+                .run();
+            p.process(p.bin("app"))
+                .with_stdout_data("9 [ROOT]/consumer\n")
+                .run();
+        }
+    }
 }
 
 #[cargo_test]

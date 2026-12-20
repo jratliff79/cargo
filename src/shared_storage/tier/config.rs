@@ -57,6 +57,25 @@ pub(crate) fn macro_id(gctx: &GlobalContext) -> CargoResult<Option<String>> {
     identity(gctx, "build-cache-macro-id")
 }
 
+pub(crate) fn generated_packages(
+    gctx: &GlobalContext,
+) -> CargoResult<std::collections::BTreeSet<String>> {
+    let Some(names) = setting(gctx, &["storage", "build-cache-generated"])? else {
+        return Ok(Default::default());
+    };
+    names
+        .split(',')
+        .map(|name| {
+            let name = name.trim();
+            ensure!(
+                !name.is_empty(),
+                "storage.build-cache-generated requires package names"
+            );
+            Ok(name.to_owned())
+        })
+        .collect()
+}
+
 fn identity(gctx: &GlobalContext, key: &str) -> CargoResult<Option<String>> {
     let id = setting(gctx, &["storage", key])?;
     ensure!(
