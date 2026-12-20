@@ -225,6 +225,14 @@ pub(crate) fn history_settings(
         );
         Ok(value.val)
     }
+    Ok(Some(super::super::analysis::Settings {
+        project: history_project(gctx)?,
+        days: limit(gctx, "history-max-days", 30)?,
+        mib: limit(gctx, "history-max-mib", 128)?,
+    }))
+}
+
+pub(crate) fn history_project(gctx: &GlobalContext) -> CargoResult<Option<String>> {
     let project = setting(gctx, &["storage", "history-project"])?;
     if let Some(name) = &project {
         ensure!(
@@ -236,9 +244,5 @@ pub(crate) fn history_settings(
             "storage.history-project must be a short project name"
         );
     }
-    Ok(Some(super::super::analysis::Settings {
-        project,
-        days: limit(gctx, "history-max-days", 30)?,
-        mib: limit(gctx, "history-max-mib", 128)?,
-    }))
+    Ok(project)
 }

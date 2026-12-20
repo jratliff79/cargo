@@ -30,6 +30,7 @@ pub fn cli() -> Command {
                     "Run `<bright-cyan,bold>cargo help report future-incompatibilities</>` for more detailed information.\n"
                 )),
         )
+        .subcommand(cache_cli())
         .subcommand(
             subcommand("timings")
                 .about("Reports the build timings of previous sessions (unstable)")
@@ -59,6 +60,24 @@ pub fn cli() -> Command {
 pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
     match args.subcommand() {
         Some(("future-incompatibilities", args)) => report_future_incompatibilities(gctx, args),
+        Some(("cache", args)) => {
+            gctx.cli_unstable().fail_if_stable_command(
+                gctx,
+                "report cache",
+                15844,
+                "build-analysis",
+                gctx.cli_unstable().build_analysis,
+            )?;
+            let opts = cache_opts(args)?;
+            let ws = if matches!(opts.scope, ops::CacheScope::Current) {
+                args.workspace(gctx).ok()
+            } else {
+                None
+            };
+            let report = ops::report_cache(gctx, ws.as_ref(), opts)?;
+            drop_println!(gctx, "{}", report.trim_end());
+            Ok(())
+        }
         Some(("timings", args)) => {
             gctx.cli_unstable().fail_if_stable_command(
                 gctx,
@@ -155,4 +174,85 @@ fn rebuilds_opts(args: &ArgMatches) -> CargoResult<ops::ReportRebuildsOptions> {
         .transpose()?;
 
     Ok(ops::ReportRebuildsOptions { id })
+}
+
+fn cache_opts(args: &ArgMatches) -> CargoResult<ops::ReportCacheOptions> {
+    use ops::{CacheFormat, CacheGrouping, CacheLabels, CacheScope};
+    let days = args
+        .get_one::<String>("since")
+        .and_then(|s| s.strip_suffix('d'))
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|n| *n > 0)
+        .ok_or_else(|| {
+            anyhow::anyhow!("--since requires a positive number of days such as `7d`")
+        })?;
+    let scope = if args.get_flag("all-projects") {
+        CacheScope::All
+    } else if let Some(name) = args.get_one::<String>("project") {
+        CacheScope::Project(name.clone())
+    } else {
+        CacheScope::Current
+    };
+    let group_by = match args.get_one::<String>("group-by").unwrap().as_str() {
+        "package" => CacheGrouping::Package,
+        "worktree" => CacheGrouping::Worktree,
+        "project" => CacheGrouping::Project,
+        "day" => CacheGrouping::Day,
+        "mode" => CacheGrouping::Mode,
+        "command" => CacheGrouping::Command,
+        _ => unreachable!(),
+    };
+    let format = match args.get_one::<String>("format").unwrap().as_str() {
+        "json" => CacheFormat::Json,
+        "text" if args.get_flag("misses") => CacheFormat::Misses,
+        "text" => CacheFormat::Summary,
+        _ => unreachable!(),
+    };
+    let labels = if args.get_flag("redact") {
+        CacheLabels::Redacted
+    } else {
+        CacheLabels::Original
+    };
+    Ok(ops::ReportCacheOptions {
+        days,
+        scope,
+        labels,
+        format,
+        group_by,
+    })
+}
+
+fn cache_cli() -> Command {
+    subcommand("cache")
+        .about("Summarize local cache history (unstable)")
+        .arg_manifest_path()
+        .arg(
+            opt("since", "Look back a number of days")
+                .value_name("DAYS")
+                .default_value("30d"),
+        )
+        .arg(
+            opt("project", "Include all worktrees with this label")
+                .value_name("NAME")
+                .conflicts_with("all-projects"),
+        )
+        .arg(flag("all-projects", "Include all local cache history"))
+        .arg(
+            opt("group-by", "Group observations by this dimension")
+                .value_parser(["package", "worktree", "project", "day", "mode", "command"])
+                .default_value("package"),
+        )
+        .arg(
+            opt("format", "Select report format")
+                .value_parser(["text", "json"])
+                .default_value("text"),
+        )
+        .arg(flag(
+            "redact",
+            "Replace package, project and worktree labels with aliases",
+        ))
+        .arg(flag(
+            "misses",
+            "Show miss and bypass reasons in the text report",
+        ))
 }

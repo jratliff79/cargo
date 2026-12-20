@@ -2458,6 +2458,37 @@ an unpublished temporary file. For `cargo run` recording ends before
 launching the application. For one-off diagnostics, use the tracing target
 below independently of history.
 
+Query the last 30 days for the current workspace or configured project.
+Pass `--since 7d` for a rolling seven-day window. Day groups use UTC.
+Use `--project NAME` to combine labeled worktrees or `--all-projects` to
+include every invocation in this Cargo home, including commands without
+a workspace. Labels are assigned at collection time.
+
+```console
+$ cargo +nightly report cache -Zbuild-analysis --since 7d --group-by worktree
+$ cargo +nightly report cache -Zbuild-analysis --project editor --misses
+$ cargo +nightly report cache -Zbuild-analysis --all-projects --format json --redact
+```
+
+Group by `package` (name and version), `mode`, `project`, `worktree`, `day` or
+`command`. Package and mode rows contain job measurements only. A run,
+source lookup or transfer cannot be charged to a single package. Summed
+job durations and run times can overlap. CPU samples count measured children,
+including failures. Peak RSS reports the largest observed child.
+
+The eligible hit rate divides installs by installs plus misses. The broader
+reuse rate includes bypassed and undecided jobs in the denominator. Neither
+rate includes locally fresh outputs. Use `--misses` to rank reasons by time
+spent in commands. The JSON report includes this breakdown, daily totals,
+publication outcomes and a worktree reuse table. An install can match
+both an import and an earlier publication in another checkout. These
+associations use the same manifest digest and do not identify the writer
+that supplied the bytes. A prefetch alone never counts as an install.
+
+For sharing, `--redact` assigns report-local aliases to project, workspace
+and package labels. Counts, dates, command names and timings remain visible.
+Review the report before sharing it. The report reads completed histories
+locally. Unsupported or incomplete files are skipped and counted.
 
 Run a producer, a build in another checkout and a warm repeat with the
 same flags. Capture stderr separately for each invocation. For example:

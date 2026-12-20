@@ -20,6 +20,9 @@ pub use self::cargo_package::check_yanked;
 pub use self::cargo_package::package;
 pub use self::cargo_pkgid::pkgid;
 pub use self::cargo_read_manifest::read_package;
+pub use self::cargo_report::cache::{
+    CacheFormat, CacheGrouping, CacheLabels, CacheScope, ReportCacheOptions, report_cache,
+};
 pub use self::cargo_report::rebuilds::ReportRebuildsOptions;
 pub use self::cargo_report::rebuilds::report_rebuilds;
 pub use self::cargo_report::sessions::ReportSessionsOptions;

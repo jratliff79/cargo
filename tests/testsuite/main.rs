@@ -176,6 +176,7 @@ mod registry_auth;
 mod registry_overlay;
 mod rename_deps;
 mod replace;
+mod report_cache;
 mod required_features;
 mod run;
 mod rust_version;
