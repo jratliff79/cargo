@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{ErrorKind, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::ensure;
 use git2::{ObjectType, Oid, Repository};
@@ -174,7 +174,9 @@ fn walk(
     object(root, ObjectType::Commit)?;
     let tree = repo.find_commit(root)?.tree_id();
     let mut modules = BTreeSet::new();
-    let mut links = BTreeSet::new();
+    let mut gitlinks = BTreeSet::new();
+    let mut targets = BTreeSet::new();
+    let mut ascii = true;
     let mut remaining = 100_000usize;
     let mut path_budget = MAX_SNAPSHOT as usize;
     let mut stack = vec![(tree, String::new())];
@@ -187,13 +189,23 @@ fn walk(
         for entry in tree.iter() {
             let name = entry.name()?;
             ensure!(safe_component(name) && names.insert(name.to_lowercase()));
+            ascii &= name.is_ascii();
             let path = format!("{prefix}{name}");
             ensure!(path.len() <= 4096 && path.len() <= path_budget);
             path_budget -= path.len();
             match entry.filemode_raw() {
                 0o040000 => stack.push((entry.id(), format!("{path}/"))),
                 0o160000 => {
-                    links.insert(path);
+                    gitlinks.insert(path);
+                }
+                0o120000 => {
+                    object(entry.id(), ObjectType::Blob)?;
+                    let blob = repo.find_blob(entry.id())?;
+                    ensure!(blob.size() <= 4096);
+                    let target = symlink_target(&path, std::str::from_utf8(blob.content())?)?;
+                    ensure!(target.len() <= path_budget);
+                    path_budget -= target.len();
+                    targets.insert(target);
                 }
                 0o100644 | 0o100755 => {
                     object(entry.id(), ObjectType::Blob)?;
@@ -204,13 +216,110 @@ fn walk(
                         modules = module_paths(blob.content())?;
                     }
                 }
-                // In particular, do not materialize symlinks from a snapshot.
                 _ => anyhow::bail!("unsupported Git tree mode"),
             }
         }
     }
-    ensure!(links == modules);
+    ensure!(gitlinks == modules);
+    // Exact membership in the complete tree proves that every ancestor is
+    // a directory and the leaf is a regular file. Never follow chains, enter
+    // submodules or rely on filesystem case folding or Unicode normalization.
+    if cfg!(target_vendor = "apple") && !targets.is_empty() {
+        ensure!(ascii);
+    }
+    if !targets.is_empty() {
+        let root = repo.find_tree(tree)?;
+        for target in targets {
+            check_link_target(&root, &target)?;
+        }
+    }
     Ok(())
+}
+
+fn link_component(name: &str) -> bool {
+    name.is_ascii()
+        && safe_component(name)
+        && ![".gitmodules", ".gitattributes", ".gitignore", ".mailmap"]
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+/// Resolve a relative link in a Git tree. The caller must check that the
+/// result names a tracked regular file in this same tree.
+fn symlink_target(link: &str, mut target: &str) -> CargoResult<String> {
+    ensure!(cfg!(unix) && link.len() <= 4096 && target.len() <= 4096);
+    ensure!(link.split('/').all(link_component));
+    let mut location = link;
+    // Collapsing an internal `dir/..` could skip a symlink or submodule.
+    while let Some((head, tail)) = target.split_once('/') {
+        match head {
+            "." => {}
+            ".." => {
+                location = location
+                    .rsplit_once('/')
+                    .ok_or_else(|| anyhow::format_err!("link outside Git tree"))?
+                    .0;
+            }
+            _ => break,
+        }
+        target = tail;
+    }
+    ensure!(target.split('/').all(link_component));
+    let prefix = &location[..location.rfind('/').map_or(0, |i| i + 1)];
+    ensure!(prefix.len() + target.len() <= 4096);
+    Ok(format!("{prefix}{target}"))
+}
+
+fn check_link_target(tree: &git2::Tree<'_>, target: &str) -> CargoResult<()> {
+    let entry = tree.get_path(Path::new(target))?;
+    ensure!(matches!(entry.filemode_raw(), 0o100644 | 0o100755));
+    Ok(())
+}
+
+/// Check a compiler input against the checked-out tree too. Compilation
+/// can use a pre-existing checkout without ever requesting a snapshot.
+pub(crate) struct CheckoutLinks<'a> {
+    root: &'a Path,
+    repo: Repository,
+    tree: Oid,
+}
+
+impl<'a> CheckoutLinks<'a> {
+    pub(crate) fn new(root: &'a Path) -> Option<Self> {
+        let repo = Repository::open(root).ok()?;
+        let tree = repo.head().ok()?.peel_to_tree().ok()?.id();
+        Some(Self { root, repo, tree })
+    }
+
+    pub(crate) fn open(&self, link: &Path, payload: &Path) -> Option<fs::File> {
+        let relative = link.strip_prefix(self.root).ok()?;
+        let target = symlink_target(relative.to_str()?, payload.to_str()?).ok()?;
+        let tree = self.repo.find_tree(self.tree).ok()?;
+        if tree.get_path(relative).ok()?.filemode_raw() != 0o120000 {
+            return None;
+        }
+        check_link_target(&tree, &target).ok()?;
+
+        // A local edit may have redirected either side of the link.
+        // Check from the checkout root, including ancestors of the package.
+        self.checked_path(relative)?;
+        let path = self.checked_path(Path::new(&target))?;
+        if !path.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        fs::File::open(path).ok()
+    }
+
+    fn checked_path(&self, relative: &Path) -> Option<PathBuf> {
+        let mut path = self.root.to_owned();
+        for component in relative {
+            if !path.symlink_metadata().ok()?.is_dir() {
+                return None;
+            }
+            path.push(component);
+        }
+        Some(path)
+    }
 }
 
 fn safe_component(name: &str) -> bool {
@@ -308,6 +417,117 @@ mod tests {
             "c:ads",
         ] {
             assert!(!safe_component(name), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_cache_rejects_redirected_checkout_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repo = init(root, false).unwrap();
+        let sig = git2::Signature::now("author", "author@example.org").unwrap();
+        fs::create_dir_all(root.join("a/pkg")).unwrap();
+        fs::write(root.join("answer"), b"42").unwrap();
+        let link = root.join("a/pkg/value");
+        let target = Path::new("../../answer");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a/pkg/value")).unwrap();
+        index.add_path(Path::new("answer")).unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "message", &tree, &[])
+            .unwrap();
+        let links = CheckoutLinks::new(root).unwrap();
+        assert!(links.open(&link, target).is_some());
+        fs::rename(root.join("a"), root.join("moved")).unwrap();
+        std::os::unix::fs::symlink("moved", root.join("a")).unwrap();
+        assert!(links.open(&link, target).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_cache_resolves_relative_file_links() {
+        let link = "a/b/file";
+        assert_eq!(symlink_target(link, "./other").unwrap(), "a/b/other");
+        assert_eq!(
+            symlink_target(link, "../sibling/file").unwrap(),
+            "a/sibling/file"
+        );
+        assert_eq!(symlink_target(link, "../../file").unwrap(), "file");
+        for target in [
+            "",
+            "../../../escape",
+            "/file",
+            "C:/file",
+            r"..\file",
+            "a/../file",
+            "a//file",
+            "a/",
+            "a/./file",
+            "../.git/config",
+            ".cargo-ok",
+            "git~1/config",
+            ".GitModules",
+            "../.gitmodules/file",
+            "file\0",
+            "file\n",
+            "FILE.",
+            "café",
+        ] {
+            assert!(symlink_target(link, target).is_err(), "{target:?}");
+        }
+        for link in [
+            ".gitmodules",
+            "a/.gitmodules/b",
+            ".gitattributes",
+            ".git/file",
+            ".cargo-ok",
+        ] {
+            assert!(symlink_target(link, "file").is_err(), "{link:?}");
+        }
+    }
+
+    #[test]
+    fn source_cache_rejects_indirect_links_on_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init(dir.path(), true).unwrap();
+        let sig = git2::Signature::now("author", "author@example.org").unwrap();
+        let odb = repo.odb().unwrap();
+        for target in ["file", "first", "second", "missing", "../file", "FILE"] {
+            let mut builder = repo.treebuilder(None).unwrap();
+            builder
+                .insert("file", repo.blob(b"payload").unwrap(), 0o100644)
+                .unwrap();
+            builder
+                .insert("first", repo.blob(target.as_bytes()).unwrap(), 0o120000)
+                .unwrap();
+            if matches!(target, "file" | "second") {
+                builder
+                    .insert("second", repo.blob(b"first").unwrap(), 0o120000)
+                    .unwrap();
+            }
+            let tree = repo.find_tree(builder.write().unwrap()).unwrap();
+            let rev = repo
+                .commit(None, &sig, &sig, "message", &tree, &[])
+                .unwrap();
+            assert!(encode(&repo, rev).is_err(), "{target}");
+
+            // Simulate a producer that omits link validation. Even a complete
+            // stream with the expected digest must fail before publishing HEAD.
+            let mut bytes = Vec::new();
+            for id in [rev, tree.id()]
+                .into_iter()
+                .chain(tree.iter().map(|e| e.id()))
+            {
+                let object = odb.read(id).unwrap();
+                bytes.extend_from_slice(&(object.data().len() as u32).to_le_bytes());
+                bytes.extend_from_slice(object.data());
+            }
+            let dst = tempfile::tempdir().unwrap();
+            let restored = init(dst.path(), true).unwrap();
+            assert!(decode(&restored, rev, &bytes).is_err(), "{target}");
+            assert!(restored.head().is_err());
         }
     }
 

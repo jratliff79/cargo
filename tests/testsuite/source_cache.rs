@@ -441,3 +441,46 @@ fn git_ignores_checkout_metadata_and_rejects_an_unexpected_origin() {
         }
     }
 }
+
+#[cfg(unix)]
+#[cargo_test]
+fn git_restores_relative_file_symlinks_offline() {
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    let (dep, repo) = git::new_repo("dep", |p| {
+        p.file("Cargo.toml", &basic_lib_manifest("dep"))
+            .file("src/lib.rs", r#"include!("answer.rs");"#)
+            .file("answer.rs", "pub fn answer() -> u8 { 42 }")
+            .file("README", "tracked")
+    });
+    symlink("../answer.rs", dep.root().join("src/answer.rs")).unwrap();
+    symlink("README", dep.root().join("COPY")).unwrap();
+    git::add(&repo);
+    git::commit(&repo);
+    drop(repo);
+    let p = git_app(&dep);
+    p.cargo("fetch -Zsource-cache")
+        .masquerade_as_nightly_cargo(&["source-cache"])
+        .run();
+    assert_eq!(stored_roots(), 1);
+
+    fs::remove_dir_all(dep.root()).unwrap();
+    let git = paths::cargo_home().join("git");
+    fs::remove_dir_all(&git).unwrap();
+    p.cargo("run --locked --offline -Zsource-cache")
+        .masquerade_as_nightly_cargo(&["source-cache"])
+        .with_stdout_data("42\n")
+        .run();
+
+    let copy = walkdir::WalkDir::new(git.join("checkouts"))
+        .into_iter()
+        .flatten()
+        .find(|entry| entry.file_name() == "COPY")
+        .unwrap();
+    assert_eq!(fs::read_link(copy.path()).unwrap(), Path::new("README"));
+    assert_eq!(
+        fs::read_link(copy.path().with_file_name("src").join("answer.rs")).unwrap(),
+        Path::new("../answer.rs")
+    );
+}

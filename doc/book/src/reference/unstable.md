@@ -2211,8 +2211,12 @@ Git snapshots contain the pinned commit, trees and blobs. Cargo checks the
 full object IDs, constructs a local repository and checks out the requested
 revision. Each submodule needs its own matching revision. Snapshots do not
 supply repository history, hooks or configuration. Cargo skips unsupported
-sources, including URLs containing credentials, repositories with symbolic
-links and checkouts using the Git CLI. Keep a normal source of dependencies
+sources, including URLs containing credentials and checkouts using `-Zgit=checkout`.
+On Unix a symbolic link may point directly to a tracked regular file in
+the same repository. Link paths and targets must use ASCII. Absolute links,
+chains, directory links and links through submodules prevent reuse. The
+build cache checks both the link text and file contents for Git packages.
+Keep a normal source of dependencies
 available when resolving new revisions.
 
 ## build-cache

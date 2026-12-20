@@ -314,6 +314,72 @@ fn git_library_revision() {
     run("changed", git::commit(&repo), 17);
 }
 
+#[cfg(unix)]
+#[cargo_test]
+fn git_library_with_a_relative_link() {
+    use cargo_test_support::paths;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let (dep, repo) = git::new_repo("repository", |p| {
+        p.file(
+            "leaf/Cargo.toml",
+            &cargo_test_support::basic_lib_manifest("leaf"),
+        )
+        .file("leaf/src/lib.rs", r#"include!("value.rs");"#)
+        .file("answer.rs", SOURCE)
+        .file("same.rs", SOURCE)
+    });
+    symlink("../../answer.rs", dep.root().join("leaf/src/value.rs")).unwrap();
+    git::add(&repo);
+    let rev = git::commit(&repo);
+    let run = |root: &str, expected| {
+        let p = fixture(root, SOURCE);
+        p.change_file(
+            "mid/Cargo.toml",
+            &format!(
+                r#"
+                [package]
+                name = "mid"
+                version = "0.1.0"
+                edition = "2021"
+                [dependencies]
+                leaf = {{ git = "{}", rev = "{rev}" }}
+                "#,
+                dep.url()
+            ),
+        );
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"]);
+        if root == "consumer" {
+            cmd.with_stderr_does_not_contain(LEAF);
+        } else {
+            cmd.with_stderr_contains(LEAF);
+        }
+        cmd.run();
+        p.process(p.bin("app"))
+            .with_stdout_data(&format!("{expected} [ROOT]/{root}\n"))
+            .run();
+    };
+    run("producer", 42);
+    run("consumer", 42);
+    let link = walkdir::WalkDir::new(paths::cargo_home().join("git/checkouts"))
+        .into_iter()
+        .flatten()
+        .find(|e| e.file_name() == "value.rs")
+        .unwrap()
+        .into_path();
+    fs::remove_file(&link).unwrap();
+    symlink("../../same.rs", &link).unwrap();
+    run("retargeted", 42);
+    fs::write(
+        link.parent().unwrap().join("../../same.rs"),
+        "pub const fn value()->u32 {17}",
+    )
+    .unwrap();
+    run("changed", 17);
+}
+
 #[cargo_test]
 fn primary_compiler_override_runs_even_with_a_cached_library() {
     let p = project()

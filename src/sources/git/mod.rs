@@ -7,6 +7,7 @@
 //!
 //! [CVE-2022-46176]: https://blog.rust-lang.org/2023/01/10/cve-2022-46176.html
 
+pub(crate) use self::cache::CheckoutLinks;
 pub use self::source::GitSource;
 pub use self::utils::{GitCheckout, GitDatabase, GitRemote, fetch, resolve_ref};
 mod cache;
