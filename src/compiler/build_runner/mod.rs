@@ -396,23 +396,18 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         if self.build_dir_use == BuildDirUse::FineGrained {
             self.command_preparation = CommandPreparation::Deferred;
         }
-        if self.bcx.gctx.cli_unstable().build_cache
-            && let Some(store) = self.bcx.gctx.shared_store()
-        {
-            self.unit_cache = Some(Arc::new(
-                crate::shared_storage::build_cache::UnitCache::new(
-                    Arc::clone(store),
-                    self.bcx.gctx,
-                )?,
-            ));
+        if self.bcx.gctx.cli_unstable().build_cache {
+            self.unit_cache =
+                crate::shared_storage::build_cache::UnitCache::new(self.bcx.gctx)?.map(Arc::new);
         }
         // Keep the persistence worker alive across both attempts. Flush
         // after the runners and their unit guards are gone, including on
         // errors and before a caller can replace the process with a binary.
         let cache = self.unit_cache.clone();
+        let gctx = self.bcx.gctx;
         let result = self.compile(&exec)?;
         if let Some(cache) = cache {
-            cache.finish()?;
+            cache.finish(gctx)?;
         }
         Ok(result)
     }

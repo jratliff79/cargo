@@ -104,6 +104,12 @@ fn reuse_after_provider_restart() {
         .run();
     build(&app("writer"), &socket)
         .env("LIB_INPUT", "gamma")
+        .env(
+            "CARGO_LOG",
+            "cargo::build_cache_report=debug,cargo::storage_summary=debug",
+        )
+        .with_stderr_contains(r#"[..]"publication":"queue-error"[..]"#)
+        .with_stderr_contains(r#"[..]"unqueued":1[..]"#)
         .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
         .run();
     assert_eq!(server.count("PutIf"), writes);
@@ -559,4 +565,78 @@ fn prefetch_skips_other_environment_variants() {
     if !cfg!(windows) {
         assert_eq!(server.count("Get") - before, 4);
     }
+}
+
+#[cargo_test]
+fn source_publication_verifies_existing_snapshots_and_repairs_eviction() {
+    library();
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("socket");
+    let repo = paths::root().join("shared");
+    let server = Server::start(&socket, &repo);
+    let p = app("producer");
+    let fetch = || {
+        let mut cmd = p.cargo("fetch -Zsource-cache --config storage.build-cache-wait=10");
+        cmd.masquerade_as_nightly_cargo(&["source-cache"])
+            .env("CARGO_STORAGE_ENDPOINT", &socket)
+            .env("CARGO_LOG", "cargo::shared_storage=trace");
+        cmd
+    };
+    fetch().run();
+    let puts = server.count("Put");
+    assert_eq!(server.count("PutIf"), 2);
+    fetch()
+        .with_stderr_contains("[..]verified published source snapshot[..]")
+        .run();
+    assert_eq!(server.count("Put"), puts);
+    // Preserve the repository identity and the indexes while losing payloads.
+    repo.join("object").rm_rf();
+    fetch().run();
+    assert!(server.count("Put") > puts);
+    repo.join("index").rm_rf();
+    fetch().run();
+    assert!(server.count("PutIf") > 2);
+}
+
+#[cargo_test]
+fn combined_wait_reports_source_failure_even_with_fresh_compiler_outputs() {
+    library();
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("socket");
+    let repo = paths::root().join("shared");
+    let server = Server::start(&socket, &repo);
+    let p = app("producer");
+    build(&p, &socket)
+        .arg("--config")
+        .arg("storage.build-cache-wait=10")
+        .run();
+    server.fault(Fault::RejectWrites);
+    p.cargo("build -v -Zbuild-cache -Zsource-cache --config storage.build-cache-wait=10")
+        .masquerade_as_nightly_cargo(&["build-cache", "source-cache"])
+        .env("CARGO_STORAGE_ENDPOINT", &socket)
+        .env("LIB_INPUT", "alpha")
+        .arg("--config")
+        .arg(r#"profile.dev.trim-paths="all""#)
+        .with_status(101)
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name [..]")
+        .with_stderr_contains("[ERROR] storage publication incomplete [..]")
+        .run();
+    let status = || {
+        let mut cmd = p.cargo("clean gc -Zgc -Zshared-object-storage --storage-report");
+        cmd.masquerade_as_nightly_cargo(&["gc", "shared-object-storage"]);
+        cmd
+    };
+    status()
+        .with_stdout_contains(r#"[..]"pending_uploads":2[..]"#)
+        .run();
+    drop(server);
+    let server = Server::start(&socket, &repo);
+    p.cargo("clean gc -Zgc -Zshared-object-storage --storage-flush")
+        .masquerade_as_nightly_cargo(&["gc", "shared-object-storage"])
+        .env("CARGO_STORAGE_ENDPOINT", &socket)
+        .run();
+    assert_eq!(server.count("PutIf"), 2);
+    status()
+        .with_stdout_contains(r#"[..]"pending_uploads":0[..]"#)
+        .run();
 }

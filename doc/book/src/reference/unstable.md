@@ -2167,6 +2167,10 @@ $ cargo +nightly clean gc -Zgc -Zshared-object-storage --storage-report
 ```
 
 The JSON object counts `build_roots`, `named_roots`, `objects` and `manifests`.
+`pending_uploads` counts valid pending records across all destinations,
+including obsolete requests awaiting cleanup. The report never contacts
+a destination. Use [publication and recovery](#waiting-for-build-cache-publication)
+to drain the queue for one destination before collecting local entries.
 `content_bytes` is the sum of logical object and manifest lengths, including
 unreferenced files awaiting collection. Indexes, locks, pending uploads,
 staging space and provider data are excluded. Disk usage can differ due to
@@ -2551,17 +2555,46 @@ command line.
 By default Cargo makes a best effort to publish reusable results and leaves
 pending uploads in the local store for a later invocation. Before discarding
 a private Cargo home, use `--config storage.build-cache-wait=30` with
-`-Zbuild-cache` and a writable storage destination to wait up to 30 seconds
-at the end of a successful build. The setting accepts an integer from 1 to
+`-Zbuild-cache`, `-Zsource-cache` or both and a writable storage destination.
+All builds in the command and the source worker share a 30-second
+completion budget. Compilation time does not consume that budget.
+A source-only command such as `cargo fetch -Zsource-cache` also honors
+the setting. Cargo checks source publication before executing `cargo run`
+programs. The setting accepts an integer from 1 to
 300 seconds in user configuration, the environment or on the command line.
 A project cannot request this wait.
 
-Cargo reports an error if the destination is unavailable or read-only, if
-uploads could not be queued, or if delivery still has pending work at the
-deadline. Failed transfers can leave work for another invocation. This
-check covers queued build results for this destination. It neither makes
-every unit eligible nor guarantees retention or a future hit. Source
-snapshots are published independently.
+Cargo reports an error if the local cache cannot be opened, the destination
+is unavailable or read-only, uploads could not be queued, or delivery
+still has pending work at the deadline. Failed transfers can leave work for another invocation. This
+check covers queued build results and captured source snapshots for this
+destination. Only eligible results are captured. A publication does not
+guarantee retention or a future hit. When a source snapshot already exists,
+Cargo checks the current index and reads and verifies its manifest and object
+before skipping duplicate writes. Missing data can be uploaded again.
+
+For daily use in a trusted environment, put both switches in a dedicated
+Cargo home's `config.toml` and enable strict completion only for producers
+that need it. For example, on nightly:
+
+```toml
+[unstable]
+build-cache = true
+source-cache = true
+
+[storage]
+dir = "/absolute/path/to/trusted/cache"
+```
+
+```console
+$ cargo +nightly build --config storage.build-cache-wait=30
+$ cargo +nightly clean gc -Zgc -Zshared-object-storage --storage-report
+$ cargo +nightly clean gc -Zgc -Zshared-object-storage --max-shared-storage-size=2GiB --dry-run
+```
+
+Inspect `pending_uploads` and the collection preview before removing
+`--dry-run`. A [build cache report](#measuring-build-cache-effectiveness)
+shows which work the consumer reused.
 
 To retry queued uploads without building or collecting anything, select the
 same destination and use the same Cargo home. This also works outside a

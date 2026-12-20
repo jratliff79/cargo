@@ -746,7 +746,7 @@ fn storage_report_counts_only_managed_content() {
         .masquerade_as_nightly_cargo(&["gc", "shared-object-storage"])
         .with_stdout_data(
             str![[r#"
-{"build_roots":0,"named_roots":0,"objects":1,"manifests":0,"content_bytes":8}
+{"build_roots":0,"named_roots":0,"objects":1,"manifests":0,"content_bytes":8,"pending_uploads":0}
 "#]]
             .is_json(),
         )

@@ -98,8 +98,16 @@ impl Drop for UnitCache {
 }
 
 impl UnitCache {
-    pub(crate) fn new(store: Arc<Store>, gctx: &GlobalContext) -> CargoResult<Self> {
-        Ok(Self {
+    pub(crate) fn new(gctx: &GlobalContext) -> CargoResult<Option<Self>> {
+        let publication_wait = super::tier::publication_wait(gctx)?;
+        let Some(store) = gctx.shared_store().cloned() else {
+            anyhow::ensure!(
+                publication_wait.is_none(),
+                "build cache unavailable for publication"
+            );
+            return Ok(None);
+        };
+        Ok(Some(Self {
             report: report::Report::enabled(),
             host_link_id: super::tier::host_link_id(gctx)?,
             excluded: gctx
@@ -110,21 +118,27 @@ impl UnitCache {
             compilations: Outcomes::default(),
             scripts: Outcomes::default(),
             lookups: OnceLock::new(),
-            publication_wait: super::tier::publication_wait(gctx)?,
+            publication_wait,
             persistence: Persistence::start(gctx, store.clone())?,
             store,
             toolchains: toolchain::Toolchains::default(),
             completed: Mutex::default(),
             artifacts: dependencies::Artifacts::default(),
-        })
+        }))
     }
 
-    pub(crate) fn finish(&self) -> CargoResult<()> {
+    pub(crate) fn finish(&self, gctx: &GlobalContext) -> CargoResult<()> {
         if let Some(wait) = self.publication_wait {
             let tier = self.persistence.as_ref().ok_or_else(|| {
                 anyhow::anyhow!("storage.build-cache-wait requires an enabled storage destination")
             })?;
-            tier.finish(wait)?;
+            gctx.with_publication_budget(wait, |remaining| {
+                let started = std::time::Instant::now();
+                if let Some(source) = gctx.active_source_cache() {
+                    source.schedule(remaining);
+                }
+                tier.finish(remaining.saturating_sub(started.elapsed()))
+            })?;
         }
         Ok(())
     }

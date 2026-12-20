@@ -74,6 +74,20 @@ pub(in crate::shared_storage) fn collect_obsolete_intents(
     retained: &BTreeSet<(ContentHash, ContentHash)>,
     remove: &mut Vec<PathBuf>,
 ) -> CargoResult<()> {
+    visit_intents(root, |intent, path| {
+        if !retained.contains(&(intent.key.as_hash(), intent.entry)) {
+            remove.push(path);
+        }
+    })
+}
+
+pub(in crate::shared_storage) fn pending_uploads(root: &Path) -> CargoResult<usize> {
+    let mut count = 0;
+    visit_intents(root, |_, _| count += 1)?;
+    Ok(count)
+}
+
+fn visit_intents(root: &Path, mut visit: impl FnMut(Intent, PathBuf)) -> CargoResult<()> {
     let dir = root.join(".outbox");
     if !dir.try_exists()? {
         return Ok(());
@@ -101,9 +115,8 @@ pub(in crate::shared_storage) fn collect_obsolete_intents(
         };
         if let Ok(intent) = serde_json::from_slice::<Intent>(&bytes)
             && path.file_stem() == Some(ContentHash::of_bytes(&bytes).to_hex().as_str().as_ref())
-            && !retained.contains(&(intent.key.as_hash(), intent.entry))
         {
-            remove.push(entry.into_path());
+            visit(intent, entry.into_path());
         }
     }
     Ok(())
@@ -428,6 +441,7 @@ impl Consumers {
 }
 
 enum Work {
+    Discover(SyncSender<()>),
     Fetch {
         consumers: Arc<Consumers>,
         keys: Vec<LookupKey>,
@@ -865,6 +879,20 @@ impl Persistence {
         }
     }
 
+    /// A write-only invocation may have no preceding fetch to establish
+    /// the destination. Respect the remaining publication budget.
+    pub(crate) fn discover(&self, wait: Option<Duration>) {
+        if self.outbox.get().is_some() {
+            return;
+        }
+        let (reply, ready) = mpsc::sync_channel(1);
+        if let Some(tx) = self.queue.lock().unwrap().as_ref()
+            && tx.try_send(Work::Discover(reply)).is_ok()
+        {
+            let _ = ready.recv_timeout(wait.unwrap_or(self.prefetch_timeout));
+        }
+    }
+
     pub(crate) fn schedule(&self, key: LookupKey, candidate: &Candidate) -> CargoResult<()> {
         self.enqueue(key, candidate).inspect_err(|_| {
             self.unqueued.fetch_add(1, Ordering::Relaxed);
@@ -872,10 +900,10 @@ impl Persistence {
     }
 
     fn enqueue(&self, key: LookupKey, candidate: &Candidate) -> CargoResult<()> {
-        let Some(outbox) = self.outbox.get() else {
-            self.unqueued.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
-        };
+        let outbox = self
+            .outbox
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("storage destination unavailable or read-only"))?;
         if let Some(path) = outbox.record(&Intent::new(key, candidate)?)? {
             tracing::trace!(%key, "storage publication queued");
             // Wake the worker only on the transition to nonempty. A full
@@ -890,6 +918,10 @@ impl Persistence {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn finish_best_effort(&self) {
+        let _ = self.finish(FLUSH);
     }
 
     /// Close after all producers have finished. The explicit completion
@@ -947,7 +979,7 @@ impl Persistence {
 
 impl Drop for Persistence {
     fn drop(&mut self) {
-        let _ = self.finish(FLUSH);
+        self.finish_best_effort();
     }
 }
 
@@ -1291,6 +1323,9 @@ impl Worker {
                             Err(_) => self.totals.unavailable += 1,
                         }
                     }
+                }
+                Work::Discover(reply) => {
+                    let _ = reply.try_send(());
                 }
                 Work::Publish => {}
             }

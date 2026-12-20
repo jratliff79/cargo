@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -55,11 +56,12 @@ struct Snapshot {
 struct Invocation {
     looked_up: BTreeSet<LookupKey>,
     pending: BTreeMap<LookupKey, Candidate>,
+    failures: usize,
 }
 
 pub(crate) struct SourceCache {
     store: Arc<Store>,
-    tier: Mutex<Option<Persistence>>,
+    tier: Option<Persistence>,
     state: Mutex<Invocation>,
 }
 
@@ -68,7 +70,7 @@ impl SourceCache {
         let tier = Persistence::start(gctx, store.clone())?;
         Ok(Self {
             store,
-            tier: Mutex::new(tier),
+            tier,
             state: Mutex::default(),
         })
     }
@@ -83,8 +85,6 @@ impl SourceCache {
             return None;
         }
         self.tier
-            .lock()
-            .unwrap()
             .as_ref()?
             .prefetch(&self.store, std::iter::once(key));
         self.read_local(key, limit)
@@ -122,6 +122,7 @@ impl SourceCache {
 
     pub(crate) fn record(&self, key: LookupKey, data: &[u8]) {
         if let Err(error) = self.capture(key, data) {
+            self.state.lock().unwrap().failures += 1;
             tracing::debug!(%error, "could not capture source snapshot");
         }
     }
@@ -156,27 +157,52 @@ impl SourceCache {
         Ok(())
     }
 
-    pub(crate) fn finish(&self) {
-        let tier = self.tier.lock().unwrap().take();
+    /// Let the source worker overlap the compiler worker as it drains its
+    /// outbox. Resolution can run again, so keep the worker open until exit.
+    pub(crate) fn schedule(&self, wait: Duration) {
+        self.publish(Some(wait));
+    }
+
+    pub(crate) fn finish(&self, wait: Option<Duration>) -> CargoResult<()> {
+        let started = Instant::now();
+        self.publish(wait);
+        if let Some(wait) = wait {
+            let tier = self.tier.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("storage.build-cache-wait requires an enabled storage destination")
+            })?;
+            tier.finish(wait.saturating_sub(started.elapsed()))?;
+            let state = self.state.lock().unwrap();
+            anyhow::ensure!(
+                state.failures == 0,
+                "failed to publish {} source snapshots locally",
+                state.failures
+            );
+        } else if let Some(tier) = &self.tier {
+            tier.finish_best_effort();
+        }
+        Ok(())
+    }
+
+    fn publish(&self, wait: Option<Duration>) {
+        let tier = self.tier.as_ref();
         let pending = std::mem::take(&mut self.state.lock().unwrap().pending);
         if pending.is_empty() {
             return;
         }
-        if let Some(tier) = &tier {
-            // Wait within the normal prefetch budget for repository discovery
-            // before recording the first upload on a write-only invocation.
-            tier.prefetch(&self.store, std::iter::empty());
+        if let Some(tier) = tier {
+            tier.discover(wait);
         }
         for (key, candidate) in pending {
             if let Err(error) = self
                 .store
                 .update_index_with_limit(key, candidate.clone(), 4)
             {
+                self.state.lock().unwrap().failures += 1;
                 tracing::debug!(%error, "could not publish source snapshot");
                 continue;
             }
             tracing::debug!(%key, "published source snapshot");
-            if let Some(tier) = &tier
+            if let Some(tier) = tier
                 && let Err(error) = tier.schedule(key, &candidate)
             {
                 tracing::debug!(%error, "could not schedule source upload");
@@ -188,7 +214,7 @@ impl SourceCache {
 impl Drop for SourceCache {
     fn drop(&mut self) {
         if !std::thread::panicking() {
-            self.finish();
+            let _ = self.finish(None);
         }
     }
 }

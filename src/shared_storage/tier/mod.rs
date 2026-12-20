@@ -8,7 +8,7 @@ mod directory;
 #[cfg(unix)]
 mod ipc;
 mod persistence;
-pub(super) use persistence::collect_obsolete_intents;
+pub(super) use persistence::{collect_obsolete_intents, pending_uploads};
 #[cfg(unix)]
 mod protocol;
 pub(crate) use config::{Destination, host_link_id, publication_wait};
@@ -197,6 +197,15 @@ fn members(
     Ok(manifest.files.into_values().map(|file| file.hash).collect())
 }
 
+fn present(tier: &mut dyn Tier, local: &SharedStorageLayout, blob: Blob) -> CargoResult<bool> {
+    let mut file = NamedTempFile::new_in(&local.staging)?;
+    if tier.get(blob, file.as_file_mut())? == Fetch::Missing {
+        return Ok(false);
+    }
+    verify(blob, file.path())?;
+    Ok(true)
+}
+
 /// Transfer the exact closure for one candidate, never the entire local
 /// index. A later update may have added candidates we did not upload.
 fn publish(
@@ -209,7 +218,25 @@ fn publish(
         !candidate.is_unconditional(),
         "cannot export a mutable snapshot"
     );
-    for hash in members(local, candidate.entry)? {
+    let objects = members(local, candidate.entry)?;
+    // A source snapshot has one object, keyed by the digest of the
+    // captured bytes. A prior acknowledgement alone cannot survive root
+    // eviction or loss of an immutable member. Check the live destination
+    // before suppressing either write, even on a replay after restart.
+    if let Some(hash) = candidate.request
+        && objects.len() == 1
+        && objects.contains(&hash)
+        && candidate.env.is_empty()
+        && candidate.files.is_empty()
+        && let Some(root) = tier.read(key)?
+        && decode_index(&root.bytes)?.candidates.contains(&candidate)
+        && present(tier, local, Blob::Manifest(candidate.entry))?
+        && present(tier, local, Blob::Object(hash))?
+    {
+        tracing::trace!(%key, "verified published source snapshot");
+        return Ok(());
+    }
+    for hash in objects {
         let blob = Blob::Object(hash);
         let source = blob.path(local);
         verify(blob, &source)?;

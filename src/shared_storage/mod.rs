@@ -45,6 +45,7 @@ pub struct StorageReport {
     objects: usize,
     manifests: usize,
     content_bytes: u64,
+    pending_uploads: usize,
 }
 
 /// Publish durable requests for the selected destination without resolving
@@ -81,6 +82,7 @@ pub fn report(root: &Path) -> CargoResult<StorageReport> {
         objects: objects.len(),
         manifests: manifests.len(),
         content_bytes,
+        pending_uploads: tier::pending_uploads(root)?,
     })
 }
 
