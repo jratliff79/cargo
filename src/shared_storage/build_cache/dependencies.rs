@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use cargo_util_schemas::core::CrateType;
 
 use super::{
-    BuildRunner, ContentHash, KeyHasher, Unit, UnitCache, UnitIndex, file_digest, snapshot,
+    BuildRunner, CompileMode, ContentHash, KeyHasher, Unit, UnitCache, UnitIndex, file_digest,
+    snapshot,
 };
 
 pub(super) fn producers<'a>(runner: &'a BuildRunner<'_, '_>, unit: &Unit) -> Option<Vec<&'a Unit>> {
@@ -31,14 +32,26 @@ pub(super) fn producers<'a>(runner: &'a BuildRunner<'_, '_>, unit: &Unit) -> Opt
                 producers.push(dep);
                 continue;
             }
-            if dep.artifact.is_true()
-                || !dep.target.is_lib()
-                || dep.is_std
-                || !matches!(
-                    dep.target.rustc_crate_types().as_slice(),
-                    [CrateType::Lib | CrateType::Rlib]
-                )
-            {
+            if dep.artifact.is_true() || dep.is_std || !dep.target.is_lib() {
+                return None;
+            }
+            if dep.target.proc_macro() {
+                // Expansion loads the finished host library. Its link inputs
+                // aren't read by rustc, but its runtime inputs may be opaque.
+                if dep.mode != CompileMode::Build
+                    || !dep.kind.is_host()
+                    || runner.bcx.rustc().host.as_str() != "x86_64-unknown-linux-gnu"
+                    || runner.unit_cache.as_ref()?.macro_id.is_none()
+                {
+                    return None;
+                }
+                producers.push(dep);
+                continue;
+            }
+            if !matches!(
+                dep.target.rustc_crate_types().as_slice(),
+                [CrateType::Lib | CrateType::Rlib]
+            ) {
                 return None;
             }
             pending.push(dep);
@@ -51,6 +64,7 @@ pub(super) fn producers<'a>(runner: &'a BuildRunner<'_, '_>, unit: &Unit) -> Opt
 #[derive(Default)]
 pub(super) struct Inputs {
     producers: BTreeSet<UnitIndex>,
+    macro_identity: Option<ContentHash>,
     artifacts: BTreeMap<PathBuf, PathBuf>,
     generated: BTreeMap<PathBuf, Generated>,
 }
@@ -106,6 +120,21 @@ impl Inputs {
                 if inputs.generated.insert(relative, generated).is_some() {
                     return None;
                 }
+            } else if dep.target.proc_macro() {
+                let id = runner.unit_cache.as_ref()?.macro_id.as_deref()?;
+                inputs.macro_identity = Some(ContentHash::of_bytes(id.as_bytes()));
+                let outputs = runner.outputs(dep).ok()?;
+                let mut libraries = outputs
+                    .iter()
+                    .filter(|output| output.flavor != crate::compiler::FileFlavor::DebugInfo);
+                let path = &libraries.next()?.path;
+                if path.extension()? != "so" || libraries.next().is_some() {
+                    return None;
+                }
+                let relative = path
+                    .strip_prefix(runner.bcx.ws.build_dir().as_path_unlocked())
+                    .ok()?;
+                inputs.artifacts.insert(path.clone(), relative.to_owned());
             } else {
                 for output in &*runner.outputs(dep).ok()? {
                     let path = &output.path;
@@ -143,7 +172,7 @@ impl Inputs {
         let mut hash = KeyHasher::new("rustc-metadata-v1");
         let mut count = 0;
         for (path, relative) in &self.artifacts {
-            if path.extension()? == "rmeta" {
+            if matches!(path.extension()?.to_str()?, "rmeta" | "so") {
                 hash.hash_field(
                     "metadata",
                     relative.as_os_str().as_encoded_bytes(),
@@ -160,6 +189,9 @@ impl Inputs {
             return None;
         }
         let mut hash = KeyHasher::new("library-dependencies-v1");
+        if let Some(identity) = self.macro_identity {
+            hash.hash_field("macro-environment", b"", identity);
+        }
         for (path, relative) in &self.artifacts {
             hash.hash_field(
                 "artifact",

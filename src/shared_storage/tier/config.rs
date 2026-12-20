@@ -49,10 +49,19 @@ fn setting(gctx: &GlobalContext, key: &[&str]) -> CargoResult<Option<String>> {
 /// A script or macro may link native inputs that rustc does not list in
 /// dep-info. Only the user can vouch for their immutable environment.
 pub(crate) fn host_link_id(gctx: &GlobalContext) -> CargoResult<Option<String>> {
-    let id = setting(gctx, &["storage", "build-cache-host-link-id"])?;
+    identity(gctx, "build-cache-host-link-id")
+}
+
+/// A macro can read inputs that never appear in compiler dep-info.
+pub(crate) fn macro_id(gctx: &GlobalContext) -> CargoResult<Option<String>> {
+    identity(gctx, "build-cache-macro-id")
+}
+
+fn identity(gctx: &GlobalContext, key: &str) -> CargoResult<Option<String>> {
+    let id = setting(gctx, &["storage", key])?;
     ensure!(
         id.as_ref().is_none_or(|value| !value.trim().is_empty()),
-        "storage.build-cache-host-link-id cannot be empty"
+        "storage.{key} cannot be empty"
     );
     Ok(id)
 }

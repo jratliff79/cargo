@@ -11,7 +11,7 @@ mod persistence;
 pub(super) use persistence::{collect_obsolete_intents, pending_uploads};
 #[cfg(unix)]
 mod protocol;
-pub(crate) use config::{Destination, host_link_id, publication_wait};
+pub(crate) use config::{Destination, host_link_id, macro_id, publication_wait};
 pub(crate) use persistence::Persistence;
 #[cfg(test)]
 mod tests;

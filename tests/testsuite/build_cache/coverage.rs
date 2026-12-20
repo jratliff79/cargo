@@ -9,7 +9,7 @@
 //! | Transitive dependencies | Finished leaf outputs | Changed bytes or metadata only so far |
 //! | Build script | Same stdout and generated files | Changed directives, files or missing evidence |
 //! | Build script executable | Completed Rust libraries | Changed source, artifact or toolchain |
-//! | Procedural macro | Completed Rust libraries | Expansion in consumers |
+//! | Procedural macro | Declared expansion environment | Unknown runtime inputs |
 //! | Other targets | Never | Binaries, docs and script runs |
 
 use cargo_test_support::{Execs, Project, git, project};
@@ -621,6 +621,37 @@ fn proc_macro_compilation_preserves_expansion() {
             .with_stdout_data(&format!("{expected} [ROOT]/{root}\n"))
             .run();
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn macro_consumers_require_matching_binary_and_runtime_inputs() {
+    let run = |root: &str, value: u32, id: Option<&str>| {
+        let p = macro_project(root, value);
+        p.change_file("mid/src/lib.rs", "pub fn value()->u32 { leaf::value!() }");
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .arg("--config")
+            .arg("profile.dev.debug=false")
+            .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture");
+        if let Some(id) = id {
+            cmd.env("CARGO_STORAGE_BUILD_CACHE_MACRO_ID", id);
+        }
+        if root == "consumer" {
+            cmd.with_stderr_does_not_contain(MID);
+        } else {
+            cmd.with_stderr_contains(MID);
+        }
+        cmd.run();
+        p.process(p.bin("app"))
+            .with_stdout_data(&format!("{value} [ROOT]/{root}\n"))
+            .run();
+    };
+    run("producer", 42, Some("first"));
+    run("consumer", 42, Some("first"));
+    run("different-runtime", 42, Some("second"));
+    run("changed", 17, Some("first"));
+    run("untrusted", 42, None);
 }
 
 #[cargo_test]

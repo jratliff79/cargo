@@ -2297,9 +2297,7 @@ The compilation can depend on completed Rust libraries, including transitive
 dependencies with build scripts. Native links declared in a manifest,
 script directives such as `rustc-link-lib` and custom compiler options
 prevent reuse.
-Scripts still run under the usual freshness rules. Cargo compiles consumers
-of procedural macros normally so macro expansion can observe the current
-build environment. Only share linked outputs between
+Scripts still run under the usual freshness rules. Only share linked outputs between
 hosts with the same system libraries and default linker installation.
 An explicit selection of `cc` or its absolute path is supported when
 it matches the default driver. A `-C link-arg=-fuse-ld=` selection of
@@ -2312,6 +2310,22 @@ search paths in the native link identity.
 Cargo checks the compiler driver, linker binaries, and search paths, but
 does not track every native library or linker configuration file. Application
 binaries and test harnesses still require ordinary linking.
+
+By default Cargo compiles procedural macro consumers normally. On
+`x86_64-unknown-linux-gnu`, setting `storage.build-cache-macro-id` allows
+reuse of their compilations. Cargo compares the bytes of each finished
+macro library and the supplied identifier. This setting is independent of
+the host link identity. Specify it in Cargo home configuration, on the
+command line or via `CARGO_STORAGE_BUILD_CACHE_MACRO_ID`.
+
+Only opt in for builds where **all** macros expand deterministically,
+have no required side effects, and produce the same results across
+worktrees. The nonempty identifier must cover all other inputs, including
+dynamic libraries, environment, and files read by macros outside compiler
+dep-info. Change it whenever these inputs change. Macros that inspect
+absolute paths, the clock or the network can invalidate this promise.
+Cargo does not sandbox expansion. An incomplete identity can cause stale
+code to be reused. Prefer a per-command setting for audited builds.
 
 The registry source path normally affects the result. To make results portable
 across registry directories, consider setting
