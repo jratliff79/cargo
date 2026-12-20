@@ -1086,3 +1086,53 @@ fn embedded_host_debug_info_is_profile_specific() {
         }
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn macro_rechecks_indirect_outputs_and_rejects_native_directives() {
+    // Rust library sources and their return value stay constant. Only
+    // the script's generated tree and native link instructions vary.
+    for (root, data) in [
+        ("producer", "first"),
+        ("consumer", "first"),
+        ("edited", "second"),
+        ("native", "first"),
+        ("native_again", "first"),
+        ("original", "first"),
+    ] {
+        let p = macro_project(root, 42);
+        p.change_file("mid/src/lib.rs", "pub fn value()->u32 { leaf::value!() }");
+        p.change_file(
+            "base/build.rs",
+            r#"
+            fn main() {
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::write(out.join("data"), std::env::var("DATA").unwrap()).unwrap();
+                if std::env::var_os("USE_NATIVE").is_some() {
+                    println!("cargo::rustc-link-lib=m");
+                }
+            }
+        "#,
+        );
+        let mut cmd = p.cargo("build -v -Zbuild-cache --config profile.dev.debug=false");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
+            .env("DATA", data);
+        if root.starts_with("native") {
+            cmd.env("USE_NATIVE", "1");
+        } else {
+            cmd.env_remove("USE_NATIVE");
+        }
+        if matches!(root, "consumer" | "original") {
+            cmd.with_stderr_does_not_contain(LEAF);
+        } else {
+            cmd.with_stderr_contains(LEAF);
+        }
+        cmd.with_stderr_contains(MID)
+            .with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]")
+            .run();
+        p.process(p.bin("app"))
+            .with_stdout_data(&format!("42 [ROOT]/{root}\n"))
+            .run();
+    }
+}

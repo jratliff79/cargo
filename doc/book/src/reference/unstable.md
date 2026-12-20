@@ -2227,7 +2227,8 @@ Git libraries resolved to a full commit and workspace libraries with
 `trim-paths = "all"`. A workspace library can be a primary target, including
 at the workspace root. Target and build directories can be outside the
 package or direct children of its root. Cargo omits these output directories
-from the package snapshot. Reading source inputs there prevents publication.
+from the package snapshot. Reading untracked source inputs there prevents
+publication.
 Compilations with companion path mapping files still run normally. Explicit
 reads of `CARGO_MANIFEST_DIR` remain sensitive to relocation.
 With `trim-paths = "object"`, Cargo can reuse workspace
@@ -2238,10 +2239,12 @@ This also applies to builds with debug information. A configured target
 linker can be used with library checks that emit metadata alone. Changing
 its argument invalidates a match, including when checking another target.
 
-Cargo can also reuse a library that depends on a tree of Rust libraries or
-its own build script. It compares the finished dependencies' artifacts,
-script directives and generated files by content. When only metadata is
-available, Cargo can start the compiler immediately to preserve pipelining.
+Cargo can reuse libraries whose dependencies include Rust libraries and
+build scripts. It compares the finished dependencies' artifacts,
+script directives and generated files by content. Generated sources listed
+in compiler dep-info must belong to a verified script output tree. An
+`env!("OUT_DIR")` read still binds the result to that exact location.
+When only metadata is available, Cargo can start the compiler immediately to preserve pipelining.
 If the dependencies finish before that compilation ends, Cargo can record
 the result after verifying the original metadata against the finished files.
 Cargo compiles other units normally. Compiler wrappers, custom rustflags,
@@ -2252,7 +2255,8 @@ by rustc before accepting a match.
 By default, Cargo links host executables and procedural macros normally.
 On `x86_64-unknown-linux-gnu`, users with a reproducible native toolchain
 can opt into reusing build script executables and procedural macros
-compiled without debug information with `trim-paths = "all"`. Set
+compiled with `trim-paths = "all"`. Embedded debug information is supported.
+Split debug information and runtime library paths prevent reuse. Set
 `storage.build-cache-host-link-id` in Cargo home configuration, via
 `CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID` or on the command line. A project
 cannot set this value.
@@ -2264,13 +2268,16 @@ dependencies. Change it whenever any input changes. Omit this setting when
 inputs can change independently. Reusing an identifier for different
 native inputs can cause a stale executable to be restored.
 The compilation can depend on completed Rust libraries, including transitive
-dependencies. Dependencies with build scripts, native links declared in the
-manifest or custom compiler options prevent reuse.
+dependencies with build scripts. Native links declared in a manifest,
+script directives such as `rustc-link-lib` and custom compiler options
+prevent reuse.
 Scripts still run under the usual freshness rules. Cargo compiles consumers
 of procedural macros normally so macro expansion can observe the current
 build environment. Only share linked outputs between
 hosts with the same system libraries and default linker installation.
-Relative `PATH` entries and custom library search paths prevent reuse.
+An explicit selection of `cc` or its absolute path is supported when
+it matches the default driver. Relative `PATH` entries and custom library
+search paths prevent reuse.
 Cargo checks the compiler driver, linker binaries, and search paths, but
 does not track every native library or linker configuration file. Application
 binaries and test harnesses still require ordinary linking.
@@ -2300,7 +2307,11 @@ provider alone does not coordinate builds with separate Cargo homes.
 
 Use `-v` to see which commands actually run. With
 `CARGO_LOG=cargo::shared_storage=trace`, Cargo also reports skipped
-lookups, hashing and storage transfers. At shutdown the storage worker
+lookups, hashing and storage transfers. The `build cache bypass` event
+identifies the package, target, mode, kind and first exclusion. An eligible
+unit can still report `build cache request rejected` under its lookup key
+when Cargo cannot verify the final command or its inputs. Lease probes do
+not emit a second eligibility decision. At shutdown the storage worker
 reports bytes read and written, uploads, misses, conflicts, cancellations
 and pending work. Read and write counts include completed index and blob
 operations, including absent keys and conflicting writes. I/O time sums the

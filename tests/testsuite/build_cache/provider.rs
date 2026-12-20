@@ -39,6 +39,8 @@ pub(super) enum Fault {
     /// Allow only downloads.
     ReadOnly,
     Corrupt,
+    /// Damage one specific object, regardless of prefetch order.
+    CorruptObject(blake3::Hash),
     Missing,
 }
 
@@ -60,6 +62,13 @@ impl State {
             Fault::RejectIndexes if method == "PutIf" => Some(Fault::Unavailable),
             Fault::RejectWrites if method == "Put" || method == "PutIf" => Some(Fault::Unavailable),
             Fault::Conflict | Fault::LostReply if method == "PutIf" => self.fault.take(),
+            Fault::CorruptObject(hash)
+                if method == "Get"
+                    && key.strip_prefix("object/") == Some(hash.to_hex().as_str()) =>
+            {
+                self.fault = None;
+                Some(Fault::Corrupt)
+            }
             Fault::Corrupt | Fault::Missing if method == "Get" && key.starts_with("object/") => {
                 self.fault.take()
             }

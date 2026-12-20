@@ -317,7 +317,11 @@ fn verify_objects_from_provider() {
     local.rm_rf();
     run("restored").with_stderr_does_not_contain(RUN).run();
     local.rm_rf();
-    server.fault(Fault::Corrupt);
+    // The library using the generated file can also be prefetched.
+    // Damage the script's generated text specifically.
+    let text = blake3::hash(b"one");
+    assert_eq!(server.read(&format!("object/{text}")), b"one");
+    server.fault(Fault::CorruptObject(text));
     run("corrupt").with_stderr_contains(RUN).run();
 }
 
