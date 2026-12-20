@@ -111,9 +111,9 @@ fn retryable(error: &anyhow::Error) -> bool {
 
 /// A single worker owns the connection. Fetches write only to private files.
 trait Tier: Send {
-    /// Open an independent reader in the same trust domain. Only the
-    /// original worker negotiates startup or publishes data.
-    fn reader(&self) -> Option<Box<dyn Tier>> {
+    /// Open an independent connection in the same trust domain. Only
+    /// the original worker can start a service.
+    fn fork(&self) -> Option<Box<dyn Tier>> {
         None
     }
 

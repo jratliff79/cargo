@@ -1,6 +1,6 @@
 //! Best-effort persistence for a single build, including any exclusive retry.
 //!
-//! One writer owns the tier and gives speculative lookups independent readers.
+//! One coordinator establishes the tier and forks connections on demand.
 //! Local publication records a small intent
 //! before notifying it. The manifest digest commits to the complete set of
 //! members, so neither the channel nor the outbox needs to hold open files.
@@ -42,6 +42,7 @@ const LOOKUP_BATCH: usize = 128;
 /// results are useful only if they arrive before their command starts.
 const INITIAL_LOOKUPS: usize = 4;
 const MAX_READERS: usize = 4;
+const MAX_WRITERS: usize = 4;
 const MAX_UPLOADED: usize = 4096;
 const CHANNEL: usize = 32;
 
@@ -362,13 +363,22 @@ impl Totals {
     fn finish_reads(&mut self, worker: Option<std::thread::JoinHandle<Self>>) {
         if let Some(worker) = worker {
             match worker.join() {
-                Ok(reads) => self.add_reads(reads),
+                Ok(reads) => self.combine(reads),
                 Err(_) => self.unavailable += 1,
             }
         }
     }
 
-    fn add_reads(&mut self, other: Self) {
+    fn combine(&mut self, other: Self) {
+        self.offered += other.offered;
+        self.conflicts += other.conflicts;
+        self.index_writes += other.index_writes;
+        self.blob_writes += other.blob_writes;
+        self.bytes_written += other.bytes_written;
+        self.uploads += other.uploads;
+        self.retries += other.retries;
+        self.reused_uploads += other.reused_uploads;
+        self.obsolete += other.obsolete;
         self.batches += other.batches;
         self.prefetched += other.prefetched;
         self.misses += other.misses;
@@ -799,7 +809,7 @@ impl Lookups<'_> {
         std::thread::scope(|scope| {
             let mut helpers = Vec::new();
             for _ in 1..readers.min(count) {
-                let Some(mut reader) = tier.reader() else {
+                let Some(mut reader) = tier.fork() else {
                     break;
                 };
                 let worker = std::thread::Builder::new().name("cargo-storage-read".into());
@@ -815,12 +825,17 @@ impl Lookups<'_> {
             run(tier, totals);
             for helper in helpers {
                 match helper.join() {
-                    Ok(stats) => totals.add_reads(stats),
+                    Ok(stats) => totals.combine(stats),
                     Err(_) => totals.unavailable += 1,
                 }
             }
         });
     }
+}
+
+struct Publisher {
+    wake: SyncSender<()>,
+    handle: std::thread::JoinHandle<Totals>,
 }
 
 struct Worker {
@@ -846,6 +861,7 @@ impl Worker {
         {
             let _ = self.outbox.set(outbox);
         }
+        let mut publishers = Vec::new();
         let mut background = None;
         // Admission has priority over retries from an earlier process.
         for message in rx {
@@ -881,7 +897,7 @@ impl Worker {
                     // key and stay on the established connection. The reader
                     // inherits the repository identity but cannot start a service.
                     if !remaining.is_empty()
-                        && let Some(mut reader) = tier.reader()
+                        && let Some(mut reader) = tier.fork()
                     {
                         let store = self.store.clone();
                         let cancelled = self.cancelled.clone();
@@ -922,14 +938,66 @@ impl Worker {
                 }
                 Work::Publish => {}
             }
+            // More work may have arrived during the last upload. Recheck
+            // demand after every delivery, even if the wakeup was coalesced.
             while !self.expired()
-                && let Some(path) = self.outbox.get().and_then(Outbox::next)
+                && let Some(queue) = self.outbox.get()
+                && let Some(path) = queue.next()
             {
+                let count = queue.ready.lock().unwrap().len().min(MAX_WRITERS - 1);
+                for slot in 0..count {
+                    if slot == publishers.len() {
+                        let Some(publisher) = self.publisher(tier) else {
+                            break;
+                        };
+                        publishers.push(publisher);
+                    }
+                    let _ = publishers[slot].wake.try_send(());
+                }
                 self.deliver(tier, &path);
+            }
+        }
+        for Publisher { wake, handle } in publishers {
+            drop(wake);
+            match handle.join() {
+                Ok(totals) => self.totals.combine(totals),
+                Err(_) => self.totals.unavailable += 1,
             }
         }
         self.totals.finish_reads(background);
         self.totals
+    }
+
+    fn publisher(&self, tier: &dyn Tier) -> Option<Publisher> {
+        let mut connection = tier.fork()?;
+        let (wake, rx) = mpsc::sync_channel(1);
+        let mut worker = Worker {
+            store: self.store.clone(),
+            reads: self.reads.clone(),
+            outbox: self.outbox.clone(),
+            stop: self.stop.clone(),
+            cancelled: self.cancelled.clone(),
+            totals: Totals::default(),
+            uploaded: BTreeSet::new(),
+        };
+        let handle = std::thread::Builder::new()
+            .name("cargo-storage-publish".into())
+            .spawn(move || {
+                for () in rx {
+                    worker.drain(connection.as_mut());
+                }
+                worker.totals
+            })
+            .ok()?;
+        Some(Publisher { wake, handle })
+    }
+
+    fn drain(&mut self, tier: &mut dyn Tier) {
+        while !self.expired()
+            && let Some(path) = self.outbox.get().and_then(Outbox::next)
+        {
+            self.deliver(tier, &path);
+        }
     }
 
     fn deliver(&mut self, tier: &mut dyn Tier, path: &Path) {
@@ -1013,7 +1081,7 @@ mod tests {
         part.failure(&io::Error::from(io::ErrorKind::ConnectionReset).into());
         part.failure(&io::Error::from(io::ErrorKind::ConnectionRefused).into());
         let mut totals = Totals::default();
-        totals.add_reads(part);
+        totals.combine(part);
         assert_eq!(totals.invalid, 0);
         assert_eq!(totals.exhausted, 1);
         assert_eq!(totals.rejected, 1);
@@ -1311,6 +1379,24 @@ mod tests {
         assert_eq!(reopened.pending.load(Ordering::Relaxed), 272);
         assert_eq!(std::iter::from_fn(|| reopened.next()).unique().count(), 272);
         Ok(())
+    }
+
+    #[test]
+    fn publisher_totals_include_completed_and_deferred_work() {
+        let mut totals = Totals::default();
+        for _ in 0..MAX_WRITERS {
+            totals.combine(Totals {
+                uploads: 1,
+                index_writes: 2,
+                blob_writes: 3,
+                retries: 4,
+                ..Totals::default()
+            });
+        }
+        assert_eq!(totals.uploads, MAX_WRITERS);
+        assert_eq!(totals.index_writes, MAX_WRITERS * 2);
+        assert_eq!(totals.blob_writes, MAX_WRITERS * 3);
+        assert_eq!(totals.retries, MAX_WRITERS * 4);
     }
 
     #[test]

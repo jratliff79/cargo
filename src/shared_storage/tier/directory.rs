@@ -32,7 +32,7 @@ fn copy(blob: Blob, path: &Path, dest: &mut File) -> CargoResult<Fetch> {
 }
 
 impl Tier for Directory {
-    fn reader(&self) -> Option<Box<dyn Tier>> {
+    fn fork(&self) -> Option<Box<dyn Tier>> {
         Some(Box::new(Self::new(&self.layout.root)))
     }
 

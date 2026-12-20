@@ -266,7 +266,7 @@ impl From<Blob> for Key {
 }
 
 impl Tier for Client {
-    fn reader(&self) -> Option<Box<dyn Tier>> {
+    fn fork(&self) -> Option<Box<dyn Tier>> {
         let mut client = Self::new(self.endpoint.clone(), self.staging.clone(), None);
         client.repository = Some(self.repository.clone()?);
         Some(Box::new(client))
