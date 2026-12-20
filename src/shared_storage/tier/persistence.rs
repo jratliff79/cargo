@@ -343,6 +343,7 @@ struct Totals {
     exhausted: usize,
     deadlines: usize,
     transient: usize,
+    retries: usize,
     cancelled: usize,
     conflicts: usize,
     index_reads: usize,
@@ -942,7 +943,26 @@ impl Worker {
             budget: Budget::Publish(&self.stop),
             operations: 0,
         };
-        match outbox.replay(&mut transfer, &self.store, path) {
+        // Replay from the intent, never from a stale conditional write.
+        // A lost response requires a fresh membership and root check.
+        let mut delays = [5, 20].into_iter().map(Duration::from_millis);
+        let result = loop {
+            match outbox.replay(&mut transfer, &self.store, path) {
+                Err(error) if super::retryable(&error) => {
+                    let Some(delay) = delays.next() else {
+                        break Err(error);
+                    };
+                    if transfer.budget.expired(Instant::now() + delay) {
+                        break Err(error);
+                    }
+                    transfer.totals.failure(&error);
+                    transfer.totals.retries += 1;
+                    std::thread::sleep(delay);
+                }
+                result => break result,
+            }
+        };
+        match result {
             Ok(Delivery::Published) => self.totals.uploads += 1,
             Ok(Delivery::Obsolete) => self.totals.obsolete += 1,
             Err(error) => {

@@ -195,6 +195,10 @@ impl Client {
         if result.is_err() {
             self.connection = None;
             self.failures += 1;
+        } else {
+            // Count consecutive failures, including failed handshakes. A
+            // successful handshake alone does not demonstrate recovery.
+            self.failures = 0;
         }
         result
     }
@@ -340,9 +344,8 @@ impl Tier for Client {
             Ok(Reply::Stored) => Ok(Publication::Committed),
             Ok(Reply::Conflict) => Ok(Publication::Conflict),
             Ok(_) => bail!("unexpected conditional storage response"),
-            // An interrupted write may have succeeded. Force a new handshake
-            // and reread before making another conditional attempt.
-            Err(_) if self.failures < MAX_FAILURES => Ok(Publication::Conflict),
+            // A transport error is not an index conflict. The publisher
+            // restarts the intent and rereads the root after a lost reply.
             Err(error) => Err(error),
         }
     }

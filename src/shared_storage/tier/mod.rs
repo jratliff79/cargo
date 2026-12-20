@@ -93,6 +93,22 @@ enum ServiceError {
     Rejected,
 }
 
+fn retryable(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::*;
+    error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+        matches!(
+            e.kind(),
+            ConnectionAborted
+                | ConnectionRefused
+                | ConnectionReset
+                | BrokenPipe
+                | UnexpectedEof
+                | TimedOut
+                | WouldBlock
+        )
+    })
+}
+
 /// A single worker owns the connection. Fetches write only to private files.
 trait Tier: Send {
     /// Open an independent reader in the same trust domain. Only the

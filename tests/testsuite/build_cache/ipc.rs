@@ -111,6 +111,41 @@ fn reuse_after_provider_restart() {
 }
 
 #[cargo_test]
+fn transient_upload_failure_recovers_in_one_command() {
+    library();
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("socket");
+    let server = Server::start(&socket, &paths::root().join("shared"));
+    server.fault(Fault::BusyOnce);
+    build(&app("producer"), &socket)
+        .arg("--config")
+        .arg("storage.build-cache-wait=10")
+        .run();
+    assert!(server.count("Put") >= 2);
+    assert_eq!(server.count("PutIf"), 1);
+    evict();
+    build(&app("fresh"), &socket)
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .run();
+}
+
+#[cargo_test]
+fn unavailable_conditional_writes_preserve_the_transport_retry_limit() {
+    library();
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("socket");
+    let server = Server::start(&socket, &paths::root().join("shared"));
+    server.fault(Fault::RejectIndexes);
+    build(&app("producer"), &socket)
+        .arg("--config")
+        .arg("storage.build-cache-wait=10")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] storage publication incomplete [..]")
+        .run();
+    assert_eq!(server.count("PutIf"), 3);
+}
+
+#[cargo_test]
 fn requested_publication_reports_failure_and_replays_after_restart() {
     library();
     let temp = tempfile::tempdir().unwrap();

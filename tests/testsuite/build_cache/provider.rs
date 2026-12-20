@@ -30,6 +30,8 @@ pub(super) enum Fault {
     Malformed,
     WrongType,
     Unavailable,
+    BusyOnce,
+    RejectIndexes,
     RejectWrites,
     Oversized,
     Disconnect,
@@ -51,6 +53,11 @@ impl State {
         *self.requests.entry(method.to_string()).or_default() += 1;
         match self.fault? {
             Fault::WrongService | Fault::ReadOnly => self.fault,
+            Fault::BusyOnce if method == "Put" => {
+                self.fault.take();
+                Some(Fault::Unavailable)
+            }
+            Fault::RejectIndexes if method == "PutIf" => Some(Fault::Unavailable),
             Fault::RejectWrites if method == "Put" || method == "PutIf" => Some(Fault::Unavailable),
             Fault::Conflict | Fault::LostReply if method == "PutIf" => self.fault.take(),
             Fault::Corrupt | Fault::Missing if method == "Get" && key.starts_with("object/") => {
