@@ -35,9 +35,9 @@ const FLUSH: Duration = Duration::from_millis(500);
 // Only fixed-size intents are durable. Even a full outbox has at most
 // two MiB of intent data per writer, independent of payload sizes.
 const MAX_PENDING: usize = 4096;
-// Bound the key list independently of staged bytes. Each group uses the
-// same unary protocol, so the service never needs to interpret a batch.
-pub(crate) const MAX_KEYS: usize = 4096;
+// Bound the priority indexes independently of the size of the unit graph.
+// The remaining keys stay in discovery order in the planner's allocation.
+const MAX_KEYS: usize = 4096;
 const LOOKUP_BATCH: usize = 128;
 /// Hand the first few results back before starting the scheduler. Later
 /// results are useful only if they arrive before their command starts.
@@ -356,32 +356,33 @@ struct Priority {
 
 #[derive(Default)]
 struct Schedule {
+    remaining: std::vec::IntoIter<LookupKey>,
+    next_order: usize,
     pending: BTreeMap<LookupKey, Priority>,
     ranked: BTreeSet<Priority>,
     active: BTreeSet<LookupKey>,
 }
 
 impl Schedule {
-    fn new(keys: &[LookupKey]) -> Self {
-        let pending: BTreeMap<_, _> = keys
-            .iter()
-            .enumerate()
-            .map(|(i, &key)| {
-                (
-                    key,
-                    Priority {
-                        cost: 0,
-                        order: Reverse(i),
-                        key,
-                    },
-                )
-            })
-            .collect();
-        let ranked = pending.values().copied().collect();
-        Self {
-            pending,
-            ranked,
-            active: BTreeSet::new(),
+    fn new(remaining: std::vec::IntoIter<LookupKey>) -> Self {
+        let mut schedule = Self {
+            remaining,
+            ..Self::default()
+        };
+        schedule.fill();
+        schedule
+    }
+
+    fn fill(&mut self) {
+        for key in self.remaining.by_ref().take(MAX_KEYS - self.pending.len()) {
+            let rank = Priority {
+                key,
+                cost: 0,
+                order: Reverse(self.next_order),
+            };
+            self.next_order += 1;
+            self.pending.insert(key, rank);
+            self.ranked.insert(rank);
         }
     }
 
@@ -398,6 +399,7 @@ impl Schedule {
     fn claim(&mut self) -> Option<LookupKey> {
         let key = self.ranked.pop_last()?.key;
         self.pending.remove(&key);
+        self.fill();
         self.active.insert(key);
         Some(key)
     }
@@ -763,7 +765,7 @@ impl Persistence {
         interested: impl Fn(LookupKey, &Candidate) -> bool + Send + Sync + 'static,
     ) {
         let deadline = Instant::now() + PREFETCH;
-        let keys = keys.unique().take(MAX_KEYS).collect();
+        let keys = keys.unique().collect();
         let (reply, results) = mpsc::sync_channel(0);
         let task = Work::Fetch {
             keys,
@@ -881,15 +883,14 @@ impl Lookups<'_> {
     fn read(
         &self,
         tier: &mut dyn Tier,
-        keys: impl Iterator<Item = LookupKey>,
+        mut keys: impl Iterator<Item = LookupKey>,
         reply: Option<&SyncSender<Ready>>,
         totals: &mut Totals,
     ) {
         let uploaded = Uploads::default();
-        for key in keys {
-            if self.expired() {
-                break;
-            }
+        while !self.expired()
+            && let Some(key) = keys.next()
+        {
             let mut transfer = Transfer {
                 tier,
                 totals,
@@ -1043,23 +1044,26 @@ impl Worker {
                         },
                         interested: &interested,
                     };
-                    let (first, remaining) = keys.split_at(keys.len().min(INITIAL_LOOKUPS));
-                    batch.read(tier, first.iter().copied(), Some(&reply), &mut self.totals);
-                    if !remaining.is_empty() {
-                        *self.reads.lock().unwrap() = Schedule::new(remaining);
+                    let mut keys = keys.into_iter();
+                    let mut first = keys.by_ref().take(INITIAL_LOOKUPS);
+                    batch.read(tier, &mut first, Some(&reply), &mut self.totals);
+                    // Unstarted foreground lookups are still useful after
+                    // the planner has stopped waiting.
+                    let count = keys.len();
+                    if count != 0 {
+                        *self.reads.lock().unwrap() = Schedule::new(keys);
                     }
                     // Release the planner. No writer or jobserver slot waits on the tail.
                     drop(reply);
                     // Only build graphs have a tail. Source requests use one
                     // key and stay on the established connection. The reader
                     // inherits the repository identity but cannot start a service.
-                    if !remaining.is_empty()
+                    if count != 0
                         && let Some(mut reader) = tier.fork()
                     {
                         let store = self.store.clone();
                         let cancelled = self.cancelled.clone();
                         let reads = self.reads.clone();
-                        let count = remaining.len();
                         let handle = std::thread::Builder::new()
                             .name("cargo-storage-prefetch".into())
                             .spawn(move || {
@@ -1323,14 +1327,14 @@ mod tests {
         };
         let totals = worker.run(&mut tier, path, rx);
         assert_eq!(totals.batches, 3);
-        assert_eq!(totals.index_reads, count - INITIAL_LOOKUPS);
+        assert_eq!(totals.index_reads, count);
         Ok(())
     }
 
     #[test]
     fn newly_ready_keys_overtake_speculative_reads_once() {
         let keys = [0, 1, 2, 3].map(|n| LookupKey::from_hash(ContentHash::of_bytes(&[n])));
-        let mut schedule = Schedule::new(&keys);
+        let mut schedule = Schedule::new(Vec::from(keys).into_iter());
         schedule.prioritize(keys[2], 5);
         schedule.prioritize(keys[3], 9);
         schedule.prioritize(keys[3], 3);
@@ -1347,7 +1351,7 @@ mod tests {
         let keys: Vec<_> = (0..MAX_KEYS)
             .map(|n| LookupKey::from_hash(ContentHash::of_bytes(&n.to_le_bytes())))
             .collect();
-        let mut schedule = Schedule::new(&keys);
+        let mut schedule = Schedule::new(keys.clone().into_iter());
         let mut observed = BTreeSet::new();
         for &key in keys.iter().rev() {
             schedule.prioritize(key, usize::MAX);
@@ -1357,6 +1361,21 @@ mod tests {
         }
         assert_eq!(observed.len(), MAX_KEYS);
         assert!(schedule.claim().is_none());
+    }
+
+    #[test]
+    fn bounded_rankings_replenish_beyond_the_first_window() {
+        let keys: Vec<_> = (0..(2 * MAX_KEYS + 3))
+            .map(|n| LookupKey::from_hash(ContentHash::of_bytes(&n.to_le_bytes())))
+            .collect();
+        let mut schedule = Schedule::new(keys.clone().into_iter());
+        for expected in keys {
+            assert!(schedule.ranked.len() <= MAX_KEYS);
+            assert_eq!(schedule.claim(), Some(expected));
+            schedule.active.remove(&expected);
+        }
+        assert!(schedule.claim().is_none());
+        assert!(schedule.pending.is_empty());
     }
 
     #[test]
@@ -1379,7 +1398,7 @@ mod tests {
             let mut totals = Totals::default();
             batch.background(
                 &mut tier,
-                &Mutex::new(Schedule::new(&keys)),
+                &Mutex::new(Schedule::new(keys.clone().into_iter())),
                 keys.len(),
                 readers,
                 &mut totals,

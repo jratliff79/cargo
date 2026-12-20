@@ -174,7 +174,6 @@ impl UnitCache {
             let mut lookups = BTreeMap::new();
             let mut hints = BTreeMap::new();
             let mut keys = Vec::new();
-            let mut seen = BTreeSet::new();
             for unit in ready.into_iter().chain(waiting) {
                 let key = if let Ok(lookup) = lookup(runner, unit) {
                     if let Some(hint) = prefetch::Source::new(unit) {
@@ -188,12 +187,7 @@ impl UnitCache {
                 };
                 lookups.insert(runner.bcx.unit_to_index[unit], key);
                 tracing::trace!(target = %unit.target.name(), %key, "build cache lookup");
-                if seen.insert(key) {
-                    keys.push(key);
-                    if keys.len() == super::tier::MAX_KEYS {
-                        break;
-                    }
-                }
+                keys.push(key);
             }
             let jobs = runner.bcx.build_config.jobs;
             // Script directives and [env] can override the inherited

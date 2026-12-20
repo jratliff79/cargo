@@ -12,7 +12,7 @@ pub(super) use persistence::collect_obsolete_intents;
 #[cfg(unix)]
 mod protocol;
 pub(crate) use config::{Destination, host_link_id, publication_wait};
-pub(crate) use persistence::{MAX_KEYS, Persistence};
+pub(crate) use persistence::Persistence;
 #[cfg(test)]
 mod tests;
 
