@@ -408,6 +408,8 @@ fn build_script_compilation_is_separate_from_execution() {
         ("consumer", 0, 17),
         ("changed", 1, 17),
         ("unknown", 0, 17),
+        ("explicit", 0, 17),
+        ("explicit_again", 0, 17),
         ("new_link_inputs", 0, 17),
         ("custom", 0, 17),
         ("repeated", 0, 17),
@@ -443,7 +445,10 @@ fn build_script_compilation_is_separate_from_execution() {
         if matches!(root, "custom" | "repeated") {
             cmd.env("LIBRARY_PATH", p.root().with_file_name("native"));
         }
-        if root == "consumer" {
+        if root.starts_with("explicit") {
+            cmd.env("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "cc");
+        }
+        if matches!(root, "consumer" | "explicit_again") {
             cmd.with_stderr_does_not_contain(SCRIPT);
         } else {
             cmd.with_stderr_contains(SCRIPT);

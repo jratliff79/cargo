@@ -754,6 +754,17 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
             } else {
                 hash.str_field("arg", value);
             }
+        } else if let Some(driver) = value.strip_prefix("linker=")
+            && recipe.product != Product::Library
+        {
+            // Only accept an explicit selection of the same GNU driver
+            // we fingerprint below. Preserve its spelling in the request.
+            if driver != "cc"
+                && Path::new(driver) != paths::resolve_executable(Path::new("cc")).ok()?
+            {
+                return None;
+            }
+            hash.str_field("host-linker", driver);
         } else if value.starts_with('@')
             // A configured cross linker is never invoked when emitting
             // metadata alone. Still key its full argument below.
@@ -793,7 +804,7 @@ fn hash_input(file: fs::File, buffer: &mut [u8]) -> Option<blake3::Hasher> {
     Some(hasher)
 }
 
-// Cargo's explicit linker and link flags are rejected by hash_arguments.
+// Restrict host linking to the verified default driver and tool search path.
 // As for rustc itself, require a stable installation during the build.
 fn hash_linker(hash: &mut KeyHasher, cmd: &ProcessBuilder, sysroot: &Path) -> Option<()> {
     // The compiler can run in a different working directory. Only resolve
@@ -818,11 +829,23 @@ fn hash_linker(hash: &mut KeyHasher, cmd: &ProcessBuilder, sysroot: &Path) -> Op
         }
     }
     hash.field("link-path", path.as_encoded_bytes());
+    // On GNU hosts rustc can prepend its own driver shim to the
+    // linker's search path. Fingerprint both the shim and rust-lld.
+    let bin = sysroot.join("lib/rustlib/x86_64-unknown-linux-gnu/bin");
     for tool in [
         paths::resolve_executable(Path::new("cc")).ok()?,
         paths::resolve_executable(Path::new("ld")).ok()?,
-        sysroot.join("lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"),
+        bin.join("gcc-ld/ld.lld"),
+        bin.join("rust-lld"),
     ] {
+        // A non-executable file can be skipped during PATH resolution.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if tool.metadata().ok()?.permissions().mode() & 0o111 == 0 {
+                return None;
+            }
+        }
         hash.hash_field(
             "linker",
             tool.as_os_str().as_encoded_bytes(),
