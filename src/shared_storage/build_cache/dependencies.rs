@@ -28,9 +28,6 @@ pub(super) fn producers<'a>(runner: &'a BuildRunner<'_, '_>, unit: &Unit) -> Opt
             if dep.mode.is_run_custom_build() {
                 // The script has already executed. Its executable and build
                 // dependencies are not linked into the consuming product.
-                if parent != unit && !unit.target.is_custom_build() && !unit.target.proc_macro() {
-                    return None;
-                }
                 producers.push(dep);
                 continue;
             }
@@ -56,6 +53,13 @@ pub(super) struct Inputs {
     producers: BTreeSet<UnitIndex>,
     artifacts: BTreeMap<PathBuf, PathBuf>,
     generated: BTreeMap<PathBuf, Generated>,
+}
+
+pub(super) struct Snapshot {
+    pub(super) digest: ContentHash,
+    /// Only files observed in completed script output trees. Paths are
+    /// relative to the build directory, just like the artifact keys.
+    pub(super) generated: BTreeMap<PathBuf, ContentHash>,
 }
 
 struct Generated {
@@ -151,7 +155,7 @@ impl Inputs {
         (count == self.producers.len()).then(|| hash.finish_hash())
     }
 
-    pub(super) fn digest(&self, cache: &UnitCache) -> Option<ContentHash> {
+    pub(super) fn snapshot(&self, cache: &UnitCache) -> Option<Snapshot> {
         if !self.complete(cache) {
             return None;
         }
@@ -163,15 +167,20 @@ impl Inputs {
                 cache.artifacts.digest(path, &cache.store.layout.root)?,
             );
         }
+        let mut files = BTreeMap::new();
         for (relative, generated) in &self.generated {
             // Frame each output tree, including empty ones, by producer.
             hash.field("out-dir", relative.as_os_str().as_encoded_bytes());
             hash.hash_field("directives", b"", generated.directives()?);
             for (path, digest) in snapshot(&generated.out_dir, |_| true)? {
                 hash.hash_field("generated", path.as_os_str().as_encoded_bytes(), digest);
+                files.insert(relative.join(path), digest);
             }
         }
-        Some(hash.finish_hash())
+        Some(Snapshot {
+            digest: hash.finish_hash(),
+            generated: files,
+        })
     }
 }
 

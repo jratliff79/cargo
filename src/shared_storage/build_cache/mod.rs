@@ -627,7 +627,7 @@ impl Recipe {
         {
             return None;
         }
-        let Some(dependencies) = self.dependencies.digest(&self.cache) else {
+        let Some(dependencies) = self.dependencies.snapshot(&self.cache) else {
             tracing::trace!("build cache bypass: dependency inputs not ready");
             return None;
         };
@@ -641,7 +641,7 @@ impl Recipe {
         hash.hash_field("index", b"", self.key.as_hash());
         hash.hash_field("compiler", b"", compiler);
         if !self.dependencies.is_empty() {
-            hash.hash_field("dependencies", b"", dependencies);
+            hash.hash_field("dependencies", b"", dependencies.digest);
         }
         hash_arguments(&mut hash, cmd, &self)?;
         if self.product != Product::Library {
@@ -1037,7 +1037,7 @@ impl Compilation {
 
 pub(crate) struct Request {
     recipe: Recipe,
-    dependencies: ContentHash,
+    dependencies: dependencies::Snapshot,
     digest: ContentHash,
     sources: PackageSources,
 }
@@ -1108,15 +1108,35 @@ fn env_digest(cmd: &ProcessBuilder, name: &str) -> Option<ContentHash> {
 }
 
 impl Request {
+    // Dep-info cannot distinguish a literal include path from one derived
+    // from OUT_DIR. Moving a generated read to another build root could
+    // silently redirect it. Keep indirect users of generated trees portable.
+    fn input_digest(&self, inputs: &[CandidateFile]) -> ContentHash {
+        if !inputs
+            .iter()
+            .any(|input| matches!(input.path, RootedPath::Build(_)))
+        {
+            return self.digest;
+        }
+        let mut hash = KeyHasher::new("rustc-generated-inputs-v1");
+        hash.hash_field("request", b"", self.digest);
+        hash.field("build", self.recipe.build.as_os_str().as_encoded_bytes());
+        hash.finish_hash()
+    }
+
     fn unchanged(&self) -> bool {
-        self.recipe.dependencies.digest(&self.recipe.cache) == Some(self.dependencies)
+        self.recipe
+            .dependencies
+            .snapshot(&self.recipe.cache)
+            .is_some_and(|current| current.digest == self.dependencies.digest)
             && unchanged_inputs(&self.recipe.package, &self.recipe.excluded, &self.sources)
     }
 
     fn lookup(&self, cmd: &ProcessBuilder) -> Option<Manifest> {
         let store = &self.recipe.cache.store;
         for candidate in store.read_index(self.recipe.key).candidates {
-            if candidate.request != Some(self.digest)
+            let digest = self.input_digest(&candidate.files);
+            if candidate.request != Some(digest)
                 || candidate.env.iter().any(|env| {
                     !valid_env_name(&env.name) || env.value_hash != env_digest(cmd, &env.name)
                 })
@@ -1125,7 +1145,7 @@ impl Request {
             }
             if let LoadedManifest::Found(_pin, manifest) =
                 store.load_manifest::<Manifest>(candidate.entry)
-                && manifest.request == self.digest
+                && manifest.request == digest
                 && manifest.inputs == candidate.files
                 && manifest.env == candidate.env
             {
@@ -1156,14 +1176,27 @@ impl Request {
             if paths::mtime(&path)? >= started {
                 return Ok(None);
             }
-            let Ok(relative) = path.strip_prefix(&recipe.package) else {
-                return Ok(None);
-            };
-            let Some(digest) = self.sources.files.get(relative) else {
+            // OUT_DIR can be nested in the package. Prefer the verified
+            // build tree and retain the exact OUT_DIR environment read.
+            let (path, digest) = if let Ok(relative) = path.strip_prefix(&recipe.build)
+                && let Some(digest) = self.dependencies.generated.get(relative)
+            {
+                (
+                    RootedPath::Build(paths::path2bytes(relative)?.to_vec()),
+                    digest,
+                )
+            } else if let Ok(relative) = path.strip_prefix(&recipe.package)
+                && let Some(digest) = self.sources.files.get(relative)
+            {
+                (
+                    RootedPath::Pkg(paths::path2bytes(relative)?.to_vec()),
+                    digest,
+                )
+            } else {
                 return Ok(None);
             };
             inputs.push(CandidateFile {
-                path: RootedPath::Pkg(paths::path2bytes(relative)?.to_vec()),
+                path,
                 digest: InputDigest::Blake3(*digest),
             });
         }
@@ -1200,7 +1233,7 @@ impl Request {
         let manifest = Manifest {
             diagnostics,
             files,
-            request: self.digest,
+            request: self.input_digest(&inputs),
             inputs,
             env,
         };
@@ -1209,7 +1242,7 @@ impl Request {
             cache: recipe.cache.clone(),
             key: recipe.key,
             candidate: Candidate {
-                request: Some(self.digest),
+                request: Some(manifest.request),
                 entry,
                 files: manifest.inputs,
                 env: manifest.env,

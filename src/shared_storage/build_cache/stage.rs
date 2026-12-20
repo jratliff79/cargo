@@ -94,24 +94,39 @@ impl Request {
     ) -> CargoResult<String> {
         let mut inputs = Vec::new();
         for file in &manifest.inputs {
-            let RootedPath::Pkg(bytes) = &file.path else {
-                anyhow::bail!("invalid source root");
-            };
-            let relative = Path::new(std::str::from_utf8(bytes)?);
             let InputDigest::Blake3(digest) = &file.digest else {
                 anyhow::bail!("invalid source digest");
             };
-            anyhow::ensure!(
-                self.sources.files.get(relative) == Some(digest),
-                "unknown source"
-            );
-            let input = self.recipe.package.join(relative);
-            let input = if self.recipe.source.is_relative() {
-                input.strip_prefix(&self.recipe.cwd)?
-            } else {
-                &input
+            let input = match &file.path {
+                RootedPath::Pkg(bytes) => {
+                    let relative = Path::new(std::str::from_utf8(bytes)?);
+                    anyhow::ensure!(
+                        self.sources.files.get(relative) == Some(digest),
+                        "unknown source"
+                    );
+                    let path = self.recipe.package.join(relative);
+                    if self.recipe.source.is_relative() {
+                        path.strip_prefix(&self.recipe.cwd)?.to_owned()
+                    } else {
+                        path
+                    }
+                }
+                RootedPath::Build(bytes) => {
+                    let relative = Path::new(std::str::from_utf8(bytes)?);
+                    anyhow::ensure!(
+                        self.dependencies.generated.get(relative) == Some(digest),
+                        "unknown generated source"
+                    );
+                    self.recipe.build.join(relative)
+                }
+                _ => anyhow::bail!("invalid source root"),
             };
-            inputs.push(input.to_str().unwrap().replace(' ', "\\ "));
+            inputs.push(
+                input
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("invalid input path"))?
+                    .replace(' ', "\\ "),
+            );
         }
         anyhow::ensure!(!inputs.is_empty(), "missing dep-info");
         let prerequisites = inputs.join(" ");

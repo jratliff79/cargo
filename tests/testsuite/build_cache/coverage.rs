@@ -966,3 +966,87 @@ fn macro_tracks_script_outputs_below_helpers() {
             .run();
     }
 }
+
+#[cargo_test]
+fn literal_generated_input_keeps_its_original_location() {
+    let p = fixture("project", SOURCE);
+    p.change_file(
+        "leaf/build.rs",
+        r#"
+        fn main() {
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            std::fs::write(out.join("value.rs"), "42").unwrap();
+        }
+    "#,
+    );
+    let build = || {
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"]);
+        cmd
+    };
+    build().run();
+    let original = p
+        .glob("target/debug/build/leaf/*/out/value.rs")
+        .next()
+        .unwrap()
+        .unwrap();
+    p.change_file(
+        "leaf/src/lib.rs",
+        &format!("pub fn value()->u32 {{ include!({original:?}) }}"),
+    );
+    build().with_stderr_contains(LEAF).run();
+    p.cargo("clean").run();
+    build().with_stderr_does_not_contain(LEAF).run();
+
+    // The next build script writes 42 under a new target directory.
+    // The unchanged literal still refers to the file in the original tree.
+    p.change_file(&original, "17");
+    let target = p.root().join("another-target");
+    build()
+        .arg("--target-dir")
+        .arg(&target)
+        .with_stderr_contains(LEAF)
+        .run();
+    p.process(target.join("debug").join(p.bin("app").file_name().unwrap()))
+        .with_stdout_data("17 [ROOT]/project\n")
+        .run();
+}
+
+#[cargo_test]
+fn generated_source_preserves_out_dir_and_invalidation() {
+    let p = fixture(
+        "project",
+        r#"pub fn value()->u32 { include!(concat!(env!("OUT_DIR"), "/value.rs")) }"#,
+    );
+    p.change_file(
+        "leaf/build.rs",
+        r#"
+        fn main() {
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            std::fs::write(out.join("value.rs"), std::env::var("VALUE").unwrap()).unwrap();
+            println!("cargo:rerun-if-env-changed=VALUE");
+        }
+    "#,
+    );
+    let build = |value: &str| {
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .env("VALUE", value);
+        cmd
+    };
+    build("42").with_stderr_contains(LEAF).run();
+    p.cargo("clean").run();
+    build("42").with_stderr_does_not_contain(LEAF).run();
+    build("42")
+        .with_stderr_does_not_contain("[RUNNING] [..]")
+        .run();
+    build("17").with_stderr_contains(LEAF).run();
+    p.process(p.bin("app"))
+        .with_stdout_data("17 [ROOT]/project\n")
+        .run();
+    build("17")
+        .arg("--target-dir")
+        .arg("elsewhere")
+        .with_stderr_contains(LEAF)
+        .run();
+}
