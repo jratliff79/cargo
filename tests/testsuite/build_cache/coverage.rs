@@ -892,3 +892,19 @@ fn shared_host_dependency_feeds_script_and_macro_in_application() {
         build().with_stderr_does_not_contain("[RUNNING] [..]").run();
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn explain_host_link_eligibility() {
+    let p = macro_project("producer", 42);
+    p.change_file("mid/src/lib.rs", "pub fn value()->u32 { leaf::value!() }");
+    p.cargo("build -v -Zbuild-cache --config profile.dev.debug=false")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .env_remove("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID")
+        .env("CARGO_LOG", "cargo::shared_storage=trace")
+        .with_stderr_contains(
+            "[..]build cache bypass[..]reason=HostLinkIdentity[..]package=leaf[..]",
+        )
+        .with_stderr_contains("[..]build cache eligible[..]key=[..]package=base[..]")
+        .run();
+}

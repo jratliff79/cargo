@@ -260,6 +260,11 @@ enum Bypass {
     Primary,
     Dependencies,
     NativeLinks,
+    HostLinkIdentity,
+    HostPlatform,
+    HostDebugInfo,
+    HostDependency,
+    OutputLayout,
     Wrapper,
     CompilerOptions,
     Incremental,
@@ -296,7 +301,7 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     if unit.mode == CompileMode::Test || (unit.mode == CompileMode::Build && unit.target.is_bin()) {
         return Err(Bypass::ExecutableLinkInputs);
     }
-    let product = Product::classify(runner, unit).ok_or(Bypass::TargetKind)?;
+    let product = Product::classify(runner, unit)?;
     if unit.pkg.manifest().metabuild().is_some() || unit.artifact.is_true() || unit.is_std {
         return Err(Bypass::TargetKind);
     }
@@ -402,7 +407,7 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
             .unit_cache
             .as_ref()
             .and_then(|cache| cache.host_link_id.as_deref())
-            .ok_or(Bypass::NativeLinks)?;
+            .ok_or(Bypass::HostLinkIdentity)?;
         key.str_field("host-link-id", id);
     }
     match product {
@@ -427,7 +432,7 @@ enum Product {
 }
 
 impl Product {
-    fn classify(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
+    fn classify(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Self, Bypass> {
         if matches!(
             unit.mode,
             CompileMode::Build | CompileMode::Check { test: false }
@@ -437,21 +442,35 @@ impl Product {
                 [CrateType::Lib | CrateType::Rlib]
             )
         {
-            return Some(Self::Library);
+            return Ok(Self::Library);
         }
-        // Linked host products have different output and tool requirements.
-        // Only link completed Rust libraries with the default GNU toolchain.
+        let product = if unit.target.is_custom_build() {
+            Self::BuildScript
+        } else if unit.target.proc_macro()
+            && matches!(
+                unit.target.rustc_crate_types().as_slice(),
+                [CrateType::ProcMacro]
+            )
+        {
+            Self::ProcMacro
+        } else {
+            return Err(Bypass::TargetKind);
+        };
         if unit.mode != CompileMode::Build
             || !unit.kind.is_host()
-            || unit.profile.debuginfo.is_turned_on()
             || runner.bcx.rustc().host.as_str() != "x86_64-unknown-linux-gnu"
-            || !matches!(unit.profile.trim_paths, TomlTrimPaths::All)
         {
-            return None;
+            return Err(Bypass::HostPlatform);
+        }
+        if unit.profile.debuginfo.is_turned_on() {
+            return Err(Bypass::HostDebugInfo);
+        }
+        if !matches!(unit.profile.trim_paths, TomlTrimPaths::All) {
+            return Err(Bypass::UntrimmedPaths);
         }
         // Reject native links and custom code generation throughout the graph.
         // A build script below a library can also supply implicit link inputs.
-        for dep in dependencies::producers(runner, unit)? {
+        for dep in dependencies::producers(runner, unit).ok_or(Bypass::Dependencies)? {
             if dep.mode != CompileMode::Build
                 || dep.pkg.manifest().links().is_some()
                 || !dep.rustflags.is_empty()
@@ -459,21 +478,10 @@ impl Product {
                 || dep.profile.codegen_backend.is_some()
                 || runner.bcx.extra_args_for(dep).is_some()
             {
-                return None;
+                return Err(Bypass::HostDependency);
             }
         }
-        if unit.target.is_custom_build() {
-            Some(Self::BuildScript)
-        } else if unit.target.proc_macro()
-            && matches!(
-                unit.target.rustc_crate_types().as_slice(),
-                [CrateType::ProcMacro]
-            )
-        {
-            Some(Self::ProcMacro)
-        } else {
-            None
-        }
+        Ok(product)
     }
 
     fn accepts(self, unit: &Unit, name: &Path) -> bool {
@@ -510,9 +518,32 @@ pub(crate) struct Recipe {
 impl Recipe {
     pub(crate) fn prepare(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
         let cache = runner.unit_cache.clone()?;
-        let Lookup { key, product, excluded } = lookup(runner, unit)
-            .inspect_err(|reason| tracing::trace!(?reason, target = %unit.target.name(), "build cache bypass"))
-            .ok()?;
+        let lookup = lookup(runner, unit).and_then(|lookup| {
+            Self::from_lookup(runner, unit, cache, lookup).ok_or(Bypass::OutputLayout)
+        });
+        match lookup {
+            Ok(recipe) => {
+                tracing::trace!(key = %recipe.key, package = %unit.pkg.name(), target = %unit.target.name(), mode = ?unit.mode, kind = ?unit.target.kind(), "build cache eligible");
+                Some(recipe)
+            }
+            Err(reason) => {
+                tracing::trace!(?reason, package = %unit.pkg.name(), target = %unit.target.name(), mode = ?unit.mode, kind = ?unit.target.kind(), "build cache bypass");
+                None
+            }
+        }
+    }
+
+    fn from_lookup(
+        runner: &BuildRunner<'_, '_>,
+        unit: &Unit,
+        cache: Arc<UnitCache>,
+        lookup: Lookup,
+    ) -> Option<Self> {
+        let Lookup {
+            key,
+            product,
+            excluded,
+        } = lookup;
         let output = runner.files().output_dir(unit);
         let mut outputs = BTreeSet::new();
         for file in &*runner.outputs(unit).ok()? {
@@ -561,6 +592,15 @@ impl Recipe {
     }
 
     pub(crate) fn request(self, cmd: &ProcessBuilder) -> Option<Compilation> {
+        let key = self.key;
+        let request = self.prepare_request(cmd);
+        if request.is_none() {
+            tracing::trace!(%key, "build cache request rejected");
+        }
+        request
+    }
+
+    fn prepare_request(self, cmd: &ProcessBuilder) -> Option<Compilation> {
         if self.dependencies.complete(&self.cache) {
             return Some(Compilation::Ready(self.ready(cmd)?));
         }

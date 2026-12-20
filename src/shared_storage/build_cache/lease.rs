@@ -82,7 +82,9 @@ fn source_evidence(root: &Path) -> Option<BTreeMap<PathBuf, ContentHash>> {
 /// also requires the compiler, dependencies and final command. Leave those
 /// to the worker. A false positive here only permits duplicate work.
 fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> {
-    let recipe = Recipe::prepare(runner, unit)?;
+    // Coordination probes must not report another compiler eligibility decision.
+    let cache = runner.unit_cache.clone()?;
+    let recipe = Recipe::from_lookup(runner, unit, cache, super::lookup(runner, unit).ok()?)?;
     let index = recipe.cache.store.current_index(recipe.key).ok()?;
     let sources = source_evidence(&recipe.package)?;
     let mut key = KeyHasher::new("cargo-rustc-lease-v1");
