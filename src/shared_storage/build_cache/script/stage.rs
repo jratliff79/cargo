@@ -94,7 +94,7 @@ impl Request {
             // Check the actual tree as well, e.g. for aliases introduced by
             // moving a result onto a case-insensitive filesystem.
             ensure!(
-                Tree::read(&out).is_some_and(|tree| tree.dirs == manifest.dirs
+                Tree::read(&out).is_some_and(|tree| tree.dirs.iter().eq(&manifest.dirs)
                     && tree.files.iter().eq(manifest.files.keys())),
                 "incomplete cached script output"
             );

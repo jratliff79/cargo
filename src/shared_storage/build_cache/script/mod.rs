@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BuildRunner, Candidate, CandidateEnv, ContentHash, KeyHasher, LookupKey, Publication,
-    StoredFile, Unit, UnitCache, env_digest, file_digest, valid_env_name,
+    StoredFile, Unit, UnitCache, digest_with_buffer, env_digest, file_digest, valid_env_name,
 };
 use crate::CargoResult;
 use crate::compiler::BuildOutput;
@@ -141,6 +141,7 @@ impl Recipe {
     fn input_digest(&self) -> Option<ContentHash> {
         // Only finished producers and explicitly immutable external tools
         // may share artifact digests. Always reread editable workspace inputs.
+        let mut buffer = [0; 64 * 1024];
         self.input_digest_with(|path| {
             if matches!(&self.generator, Generator::Executable(exe) if path == exe)
                 || !path.starts_with(&self.workspace)
@@ -149,7 +150,7 @@ impl Recipe {
                     .artifacts
                     .digest(path, &self.cache.store.layout.root)
             } else {
-                file_digest(path)
+                digest_with_buffer(fs::File::open(path).ok()?, &mut buffer)
             }
         })
     }
@@ -271,8 +272,8 @@ const MAX_STREAM_BYTES: usize = 1024 * 1024;
 
 #[derive(Default)]
 struct Tree {
-    dirs: BTreeSet<PathBuf>,
-    files: BTreeSet<PathBuf>,
+    dirs: Vec<PathBuf>,
+    files: Vec<PathBuf>,
 }
 
 impl Tree {
@@ -288,13 +289,17 @@ impl Tree {
                 return None;
             }
             if entry.file_type().is_dir() {
-                tree.dirs.insert(path.to_owned());
+                tree.dirs.push(path.to_owned());
             } else if entry.file_type().is_file() {
-                tree.files.insert(path.to_owned());
+                tree.files.push(path.to_owned());
             } else {
                 return None;
             }
         }
+        // Sort only after enforcing the entry limit. Sorting during traversal
+        // could buffer every sibling in an arbitrarily large directory.
+        tree.dirs.sort_unstable();
+        tree.files.sort_unstable();
         Some(tree)
     }
 }
@@ -382,7 +387,7 @@ impl Request {
         let manifest = Manifest {
             request: self.digest,
             files,
-            dirs: tree.dirs,
+            dirs: tree.dirs.into_iter().collect(),
             stdout: directives.stdout,
             stderr: stderr.to_owned(),
             watched: directives.watched,
@@ -403,10 +408,28 @@ impl Request {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn script_tree_matches_manifest_order() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["a-b", "a/z", "a/b"] {
+            fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        for file in ["a.txt", "a-b/x", "a/z/x", "a/b/x"] {
+            fs::write(root.path().join(file), "data").unwrap();
+        }
+        let tree = Tree::read(root.path()).unwrap();
+        assert_eq!(tree.dirs, ["a", "a/b", "a/z", "a-b"].map(PathBuf::from));
+        assert_eq!(
+            tree.files,
+            ["a/b/x", "a/z/x", "a-b/x", "a.txt"].map(PathBuf::from)
+        );
+    }
+
+    #[cfg(windows)]
     #[test]
     fn script_outputs_reject_windows_prefixes_devices_and_streams() {
         for name in [
