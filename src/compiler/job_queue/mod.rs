@@ -589,6 +589,16 @@ impl<'gctx> JobQueue<'gctx> {
             }
         }
 
+        // Keep rustc's metadata arguments. Only the point at which the
+        // scheduler dispatches a declared generated library changes.
+        if let Some(cache) = &build_runner.unit_cache
+            && let Some(producers) = cache.generated_producers(build_runner, unit)
+        {
+            for producer in producers {
+                queue_deps.insert(producer.clone(), Artifact::All);
+            }
+        }
+
         // For now we use a fixed placeholder value for the cost of each unit, but
         // in the future this could be used to allow users to provide hints about
         // relative expected costs of units, or this could be automatically set in

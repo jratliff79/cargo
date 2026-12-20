@@ -1345,6 +1345,48 @@ fn declared_generated_inputs_follow_the_receiving_worktree() {
 }
 
 #[cargo_test]
+fn generated_library_waits_for_its_complete_dependency_tree() {
+    for root in ["producer", "consumer", "edited"] {
+        let leaf = if root == "edited" {
+            "pub const fn value()->u32 {17}"
+        } else {
+            SOURCE
+        };
+        let p = fixture(root, leaf);
+        p.change_file(
+            "Cargo.toml",
+            &(p.read_file("Cargo.toml") + "\n[workspace]\nmembers = ['mid', 'leaf']\n"),
+        );
+        p.change_file(
+            "mid/build.rs",
+            r#"
+            fn main() {
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::write(out.join("value.rs"), "leaf::value()").unwrap();
+            }
+        "#,
+        );
+        p.change_file(
+            "mid/src/lib.rs",
+            r#"pub fn value()->u32 { include!(concat!(env!("OUT_DIR"), "/value.rs")) }"#,
+        );
+        let mut cmd = p.cargo("build -v -j4 -Zbuild-cache -Zfine-grain-locking");
+        cmd.masquerade_as_nightly_cargo(&["build-cache", "fine-grain-locking"])
+            .env("CARGO_STORAGE_BUILD_CACHE_GENERATED", "mid");
+        if root == "consumer" {
+            cmd.with_stderr_does_not_contain(MID);
+        } else {
+            cmd.with_stderr_contains(MID);
+        }
+        cmd.run();
+        let value = if root == "edited" { 17 } else { 42 };
+        p.process(p.bin("app"))
+            .with_stdout_data(&format!("{value} [ROOT]/{root}\n"))
+            .run();
+    }
+}
+
+#[cargo_test]
 fn generated_source_preserves_out_dir_and_invalidation() {
     let p = fixture(
         "project",

@@ -2301,8 +2301,11 @@ uses `OUT_DIR` only to locate its own generated files. It must never
 compute a value from the absolute directory name or use literal paths
 to read generated inputs. Breaking this promise can silently reuse stale
 code. Full path trimming is required. Cargo checks the current script
-output and reconstructs local dep-info. This setting does not enable
-replay of the build script itself.
+output and reconstructs local dep-info. When building a selected library
+Cargo waits for its dependencies to finish before starting the library.
+This permits verification across generated dependency chains at the cost
+of some parallelism on a cold build. It does not enable replay of the
+build script itself.
 
 When only metadata is available, Cargo can start the compiler immediately to preserve pipelining.
 If the dependencies finish before that compilation ends, Cargo can record

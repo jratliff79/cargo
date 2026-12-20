@@ -151,6 +151,41 @@ impl UnitCache {
         self.excluded.contains(unit.pkg.name().as_str())
     }
 
+    fn generated_root(&self, runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<PathBuf> {
+        if !self.generated_packages.contains(unit.pkg.name().as_str())
+            || !unit.target.is_lib()
+            || unit.mode.is_rustc_test()
+            || !matches!(unit.profile.trim_paths, TomlTrimPaths::All)
+            || !runner.bcx.ws.is_member(&unit.pkg)
+        {
+            return None;
+        }
+        runner
+            .unit_deps(unit)
+            .iter()
+            .map(|edge| &edge.unit)
+            .find(|dep| dep.mode.is_run_custom_build() && dep.pkg == unit.pkg)
+            .map(|dep| runner.files().out_dir(dep))
+    }
+
+    /// A provisional metadata file cannot authenticate generated inputs.
+    /// For opted-in libraries, schedule the job after its exact producer
+    /// set is complete, without holding a job slot or delaying other crates.
+    pub(crate) fn generated_producers<'a>(
+        &self,
+        runner: &'a BuildRunner<'_, '_>,
+        unit: &Unit,
+    ) -> Option<Vec<&'a Unit>> {
+        if unit.mode != CompileMode::Build || self.excludes(unit) {
+            return None;
+        }
+        self.generated_root(runner, unit)?;
+        if lookup(runner, unit).ok()?.product != Product::Library {
+            return None;
+        }
+        dependencies::producers(runner, unit)
+    }
+
     pub(crate) fn completed(&self, index: UnitIndex) {
         let first = self.completed.lock().unwrap().insert(index);
         if first
@@ -655,21 +690,10 @@ impl Recipe {
         } else {
             None
         };
-        let generated_root = if !product.links_host_tool()
-            && unit.target.is_lib()
-            && !unit.mode.is_rustc_test()
-            && matches!(unit.profile.trim_paths, TomlTrimPaths::All)
-            && cache.generated_packages.contains(unit.pkg.name().as_str())
-            && runner.bcx.ws.is_member(&unit.pkg)
-        {
-            runner
-                .unit_deps(unit)
-                .iter()
-                .map(|edge| &edge.unit)
-                .find(|dep| dep.mode.is_run_custom_build() && dep.pkg == unit.pkg)
-                .map(|dep| runner.files().out_dir(dep))
-        } else {
+        let generated_root = if product.links_host_tool() {
             None
+        } else {
+            cache.generated_root(runner, unit)
         };
         Some(Self {
             checkout,
