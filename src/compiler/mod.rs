@@ -423,8 +423,9 @@ fn plan<'gctx>(
             }
         }
     }
+    let priority = jobs.finish_planning();
     if let Some(cache) = prefetch {
-        cache.prefetch(build_runner, &dirty);
+        cache.prefetch(build_runner, &dirty, priority);
     }
     Ok(PlanOutcome::Ready)
 }

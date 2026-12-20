@@ -2309,8 +2309,9 @@ readers prefetch later results, bounded by the build's job count. Bytes count pa
 Cargo waits up to 250 ms for the first four lookups. It can continue
 prefetching in groups of 128 while compilation runs. Cargo ranks up to
 4,096 pending keys at a time and admits another key as each read starts.
-Newly runnable units
-can move ahead of speculative work. A waiting lookup yields its compiler
+The first reads favor ready units with more transitive consumers,
+then code generation and linking. Newly runnable units can move ahead
+of speculative work. A waiting lookup yields its compiler
 slot so that unrelated work can run. Each request is independent.
 A prefetch only makes a candidate available for checking.
 The `build cache summary` reports compiler and script hits after installation

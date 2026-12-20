@@ -598,6 +598,13 @@ impl<'gctx> JobQueue<'gctx> {
         Ok(())
     }
 
+    /// Finalize the graph once so speculative reads can use the same
+    /// priorities as the scheduler, including transitive consumers.
+    pub(super) fn finish_planning(&mut self) -> impl Fn(&Unit) -> usize + '_ {
+        self.queue.queue_finished();
+        |unit| self.queue.priority(unit)
+    }
+
     /// Executes all jobs necessary to build the dependency graph.
     ///
     /// This function will spawn off `config.jobs()` workers to build all of the
@@ -605,11 +612,9 @@ impl<'gctx> JobQueue<'gctx> {
     /// possible along each dependency chain.
     #[tracing::instrument(skip_all)]
     pub(super) fn execute(
-        mut self,
+        self,
         build_runner: &mut BuildRunner<'_, '_>,
     ) -> CargoResult<Option<RetryReason>> {
-        self.queue.queue_finished();
-
         let progress =
             Progress::with_style("Building", ProgressStyle::Ratio, build_runner.bcx.gctx);
         let state = DrainState {

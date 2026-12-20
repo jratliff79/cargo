@@ -159,18 +159,37 @@ impl UnitCache {
         }
     }
 
-    pub(crate) fn prefetch(&self, runner: &BuildRunner<'_, '_>, units: &[Unit]) {
+    pub(crate) fn prefetch(
+        &self,
+        runner: &BuildRunner<'_, '_>,
+        units: &[Unit],
+        priority: impl Fn(&Unit) -> usize,
+    ) {
         if let Some(tier) = &self.persistence {
             // Inspection visits consumers first. A limited prefetch budget
-            // is more useful to commands that can start immediately. Keep
-            // the planner's stable order within each group.
+            // is more useful to commands that can start immediately. Use
+            // stable discovery order for equally expensive ready units.
             let dirty: HashSet<_> = units.iter().collect();
-            let (ready, waiting): (Vec<_>, Vec<_>) = units.iter().partition(|unit| {
+            let (mut ready, mut waiting): (Vec<_>, Vec<_>) = units.iter().partition(|unit| {
                 runner
                     .unit_deps(unit)
                     .iter()
                     .all(|dep| !dirty.contains(&dep.unit))
             });
+            for group in [&mut ready, &mut waiting] {
+                group.sort_by_cached_key(|unit| {
+                    // Code generation and linking are more expensive than
+                    // metadata alone. Break dependency-cost ties only.
+                    let work = if unit.mode.is_check() {
+                        0
+                    } else if unit.target.proc_macro() || unit.target.is_custom_build() {
+                        2
+                    } else {
+                        1
+                    };
+                    std::cmp::Reverse((priority(unit), work))
+                });
+            }
             let mut lookups = BTreeMap::new();
             let mut hints = BTreeMap::new();
             let mut keys = Vec::new();

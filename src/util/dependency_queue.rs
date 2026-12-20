@@ -146,6 +146,12 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
         }
     }
 
+    /// Reuse the transitive cost computed by `queue_finished` before
+    /// dequeuing any work. Querying a priority never changes readiness.
+    pub(crate) fn priority(&self, key: &N) -> usize {
+        self.priority[key]
+    }
+
     /// Dequeues a package that is ready to be built.
     ///
     /// A package is ready to be built when it has 0 un-built dependencies. If
