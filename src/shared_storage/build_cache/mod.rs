@@ -122,7 +122,13 @@ impl UnitCache {
     }
 
     pub(crate) fn completed(&self, index: UnitIndex) {
-        self.completed.lock().unwrap().insert(index);
+        let first = self.completed.lock().unwrap().insert(index);
+        if first
+            && let Some(tier) = &self.persistence
+            && let Some(&key) = self.lookups.get().and_then(|keys| keys.get(&index))
+        {
+            tier.completed(key);
+        }
     }
 
     pub(crate) fn reset_attempt(&self) {

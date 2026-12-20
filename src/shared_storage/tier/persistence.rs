@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::ensure;
 use cargo_util::paths;
+#[cfg(test)]
 use itertools::Itertools;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
@@ -405,8 +406,30 @@ impl Schedule {
     }
 }
 
+/// A lookup may serve multiple commands. Retire it only once every
+/// consumer has obtained its outputs, including from a concurrent build.
+#[derive(Default)]
+struct Consumers {
+    counts: BTreeMap<LookupKey, AtomicUsize>,
+}
+
+impl Consumers {
+    fn register(&mut self, key: LookupKey) -> bool {
+        let count = self.counts.entry(key).or_default().get_mut();
+        *count += 1;
+        *count == 1
+    }
+
+    fn finished(&self, key: LookupKey) {
+        if let Some(users) = self.counts.get(&key) {
+            let _ = users.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        }
+    }
+}
+
 enum Work {
     Fetch {
+        consumers: Arc<Consumers>,
         keys: Vec<LookupKey>,
         readers: usize,
         interested: Box<dyn Fn(LookupKey, &Candidate) -> bool + Send + Sync>,
@@ -446,6 +469,7 @@ struct Totals {
     already_local: usize,
     incomplete: usize,
     failed_reads: usize,
+    retired: usize,
     prefetched: usize,
     misses: usize,
     unavailable: usize,
@@ -495,6 +519,7 @@ impl Totals {
         self.filtered += other.filtered;
         self.already_local += other.already_local;
         self.incomplete += other.incomplete;
+        self.retired += other.retired;
         self.failed_reads += other.failed_reads;
         self.prefetched += other.prefetched;
         self.misses += other.misses;
@@ -541,17 +566,29 @@ impl Totals {
 enum Budget<'a> {
     Fetch {
         until: Option<Instant>,
+        users: Option<&'a AtomicUsize>,
         cancelled: &'a OnceLock<()>,
     },
     Publish(&'a OnceLock<Instant>),
 }
 
-impl Budget<'_> {
+impl<'a> Budget<'a> {
+    fn for_lookup(mut self, consumers: &'a Consumers, key: LookupKey) -> Self {
+        if let Self::Fetch { users, .. } = &mut self {
+            *users = consumers.counts.get(&key);
+        }
+        self
+    }
+
+    fn retired(self) -> bool {
+        matches!(self, Self::Fetch { users: Some(count), .. } if count.load(Ordering::Relaxed) == 0)
+    }
+
     fn expired(self, now: Instant) -> bool {
         match self {
-            Self::Fetch { until, cancelled } => {
-                cancelled.get().is_some() || until.is_some_and(|end| now >= end)
-            }
+            Self::Fetch {
+                until, cancelled, ..
+            } => self.retired() || cancelled.get().is_some() || until.is_some_and(|end| now >= end),
             Self::Publish(stop) => stop.get().is_some_and(|end| now >= *end),
         }
     }
@@ -613,6 +650,13 @@ impl Transfer<'_> {
 }
 
 impl Tier for Transfer<'_> {
+    fn check_read(&self) -> CargoResult<()> {
+        if self.budget.expired(Instant::now()) {
+            return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+        }
+        Ok(())
+    }
+
     fn repository(&mut self) -> CargoResult<Option<ContentHash>> {
         self.call(|tier| tier.repository())
     }
@@ -670,6 +714,7 @@ impl Tier for Transfer<'_> {
 
 pub(crate) struct Persistence {
     queue: Mutex<Option<SyncSender<Work>>>,
+    consumers: OnceLock<Arc<Consumers>>,
     unqueued: AtomicUsize,
     done: Mutex<Receiver<Totals>>,
     reads: Arc<Mutex<Schedule>>,
@@ -731,12 +776,19 @@ impl Persistence {
         Ok(Self {
             reads,
             queue: Mutex::new(Some(tx)),
+            consumers: OnceLock::new(),
             unqueued: AtomicUsize::new(0),
             done: Mutex::new(done),
             outbox,
             stop,
             cancelled,
         })
+    }
+
+    pub(crate) fn completed(&self, key: LookupKey) {
+        if let Some(consumers) = self.consumers.get() {
+            consumers.finished(key);
+        }
     }
 
     pub(crate) fn reading(&self, key: LookupKey) -> bool {
@@ -765,9 +817,14 @@ impl Persistence {
         interested: impl Fn(LookupKey, &Candidate) -> bool + Send + Sync + 'static,
     ) {
         let deadline = Instant::now() + PREFETCH;
-        let keys = keys.unique().collect();
+        let mut consumers = Consumers::default();
+        let keys: Vec<_> = keys.filter(|&key| consumers.register(key)).collect();
+        let consumers = Arc::new(consumers);
+        // Even a small graph can have a tail after a slow handshake.
+        let _ = self.consumers.set(consumers.clone());
         let (reply, results) = mpsc::sync_channel(0);
         let task = Work::Fetch {
+            consumers,
             keys,
             readers: (jobs as usize).clamp(1, MAX_READERS),
             interested: Box::new(interested),
@@ -923,6 +980,7 @@ impl ReadConcurrency {
 }
 
 struct Lookups<'a> {
+    consumers: &'a Consumers,
     store: &'a Store,
     interested: &'a (dyn Fn(LookupKey, &Candidate) -> bool + Sync),
     budget: Budget<'a>,
@@ -944,17 +1002,25 @@ impl Lookups<'_> {
         while !self.expired()
             && let Some(key) = keys.next()
         {
+            let budget = self.budget.for_lookup(self.consumers, key);
+            if budget.retired() {
+                totals.retired += 1;
+                continue;
+            }
             let mut transfer = Transfer {
                 tier,
                 totals,
                 uploaded: &uploaded,
-                budget: self.budget,
+                budget,
                 operations: 0,
             };
             transfer.totals.started += 1;
             tracing::trace!(%key, "storage lookup started");
             match fetch(&mut transfer, self.store, key, self.interested) {
-                Ok(_) if self.expired() => {
+                _ if budget.retired() => {
+                    totals.retired += 1;
+                }
+                _ if self.expired() => {
                     totals.cancelled += 1;
                     break;
                 }
@@ -1121,6 +1187,7 @@ impl Worker {
             }
             match message {
                 Work::Fetch {
+                    consumers,
                     keys,
                     interested,
                     readers,
@@ -1130,9 +1197,11 @@ impl Worker {
                     self.totals.finish_reads(background.take());
                     self.totals.offered += keys.len();
                     let batch = Lookups {
+                        consumers: &consumers,
                         store: &self.store,
                         budget: Budget::Fetch {
                             until: Some(deadline),
+                            users: None,
                             cancelled: &self.cancelled,
                         },
                         interested: &interested,
@@ -1160,9 +1229,11 @@ impl Worker {
                             .name("cargo-storage-prefetch".into())
                             .spawn(move || {
                                 let batch = Lookups {
+                                    consumers: &consumers,
                                     store: &store,
                                     budget: Budget::Fetch {
                                         until: None,
+                                        users: None,
                                         cancelled: &cancelled,
                                     },
                                     interested: &interested,
@@ -1312,10 +1383,12 @@ mod tests {
         let cancelled = OnceLock::new();
         let foreground = Budget::Fetch {
             until: Some(now + PREFETCH),
+            users: None,
             cancelled: &cancelled,
         };
         let background = Budget::Fetch {
             until: None,
+            users: None,
             cancelled: &cancelled,
         };
         let later = now + Duration::from_secs(30);
@@ -1372,6 +1445,7 @@ mod tests {
         let (reply, results) = mpsc::sync_channel(0);
         queue
             .try_send(Work::Fetch {
+                consumers: Arc::default(),
                 keys: vec![key],
                 readers: 1,
                 interested: Box::new(|_, _| true),
@@ -1404,6 +1478,7 @@ mod tests {
         let (reply, _results) = mpsc::sync_channel(0);
         queue
             .try_send(Work::Fetch {
+                consumers: Arc::default(),
                 keys,
                 readers: 1,
                 interested: Box::new(|_, _| true),
@@ -1476,6 +1551,27 @@ mod tests {
     }
 
     #[test]
+    fn last_consumer_retires_a_lookup_between_members() {
+        let mut consumers = Consumers::default();
+        let key = LookupKey::from_hash(ContentHash::of_bytes(b"shared"));
+        assert!(consumers.register(key));
+        assert!(!consumers.register(key));
+        let cancelled = OnceLock::new();
+        let budget = Budget::Fetch {
+            until: None,
+            cancelled: &cancelled,
+            users: None,
+        }
+        .for_lookup(&consumers, key);
+        consumers.finished(key);
+        assert!(!budget.expired(Instant::now()));
+        consumers.finished(key);
+        assert!(budget.retired());
+        assert!(budget.expired(Instant::now()));
+        assert!(cancelled.get().is_none());
+    }
+
+    #[test]
     fn reader_pressure_reduces_concurrency_and_recovers_gradually() {
         let mut capacity = ReadConcurrency::new(4);
         let mut stats = Totals {
@@ -1522,10 +1618,12 @@ mod tests {
             )?;
         }
         let batch = Lookups {
+            consumers: &Consumers::default(),
             store: &store,
             interested: &|_, _| true,
             budget: Budget::Fetch {
                 until: None,
+                users: None,
                 cancelled: &OnceLock::new(),
             },
         };
@@ -1549,10 +1647,12 @@ mod tests {
             .map(|n| LookupKey::from_hash(ContentHash::of_bytes(&n.to_le_bytes())))
             .collect();
         let batch = Lookups {
+            consumers: &Consumers::default(),
             store: &store,
             interested: &|_, _| true,
             budget: Budget::Fetch {
                 until: None,
+                users: None,
                 cancelled: &OnceLock::new(),
             },
         };

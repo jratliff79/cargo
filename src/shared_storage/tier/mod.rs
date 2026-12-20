@@ -117,6 +117,12 @@ trait Tier: Send {
         None
     }
 
+    /// Stop before doing local work, including checking a cached member
+    /// that may require no request to the provider.
+    fn check_read(&self) -> CargoResult<()> {
+        Ok(())
+    }
+
     /// Stable repository identity. Read-only tiers have no upload destination.
     fn repository(&mut self) -> CargoResult<Option<ContentHash>>;
     fn get(&mut self, blob: Blob, into: &mut File) -> CargoResult<Fetch>;
@@ -270,6 +276,7 @@ fn fetch(
     let known = store.read_index(key);
     let mut fetched = Lookup::default();
     'candidate: for candidate in decode_index(&root.bytes)?.candidates {
+        tier.check_read()?;
         if candidate.is_unconditional() || !interested(key, &candidate) {
             fetched.filtered += 1;
             continue;
@@ -292,6 +299,7 @@ fn fetch(
             continue;
         }
         for hash in members(local, candidate.entry)? {
+            tier.check_read()?;
             let blob = Blob::Object(hash);
             if install(blob, &blob.path(local), |out| tier.get(blob, out))? == Fetch::Missing {
                 fetched.incomplete += 1;
