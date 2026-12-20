@@ -8,6 +8,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -112,6 +113,9 @@ struct Outbox {
     repository: ContentHash,
     pending: AtomicUsize,
     ready: Mutex<VecDeque<PathBuf>>,
+    // The stripes cover only this process. Conditional writes still
+    // protect against other clients and repository replacement.
+    publishers: [Mutex<()>; 64],
 }
 
 impl Outbox {
@@ -141,6 +145,7 @@ impl Outbox {
             dir,
             repository,
             pending: AtomicUsize::new(ready.len()),
+            publishers: std::array::from_fn(|_| Mutex::new(())),
             ready: Mutex::new(ready),
         })
     }
@@ -207,6 +212,10 @@ impl Outbox {
         }
         // A newer root may no longer contain this precise request. Never
         // publish a reread index with the closure of an older manifest.
+        let mut hash = DefaultHasher::new();
+        intent.key.hash(&mut hash);
+        let stripe = hash.finish() as usize % self.publishers.len();
+        let _guard = self.publishers[stripe].lock().unwrap();
         let current = store.current_index(intent.key)?;
         for candidate in current.candidates {
             if candidate.entry == intent.entry
@@ -441,13 +450,37 @@ impl Budget<'_> {
     }
 }
 
+#[derive(Default)]
+struct Uploads {
+    entries: Mutex<BTreeMap<Blob, Arc<Mutex<Upload>>>>,
+}
+
+#[derive(Default)]
+enum Upload {
+    #[default]
+    Pending,
+    Stored,
+}
+
+impl Uploads {
+    /// Keep the map lock out of I/O. A failed attempt leaves the next
+    /// caller free to supply the same blob from its own verified source.
+    fn slot(&self, blob: Blob) -> Option<Arc<Mutex<Upload>>> {
+        let mut entries = self.entries.lock().unwrap();
+        if entries.len() == MAX_UPLOADED {
+            return entries.get(&blob).cloned();
+        }
+        Some(entries.entry(blob).or_default().clone())
+    }
+}
+
 /// Check the caller's deadline between members and retries, including when
 /// one index references many manifests. Each operation opens at most one
 /// staged payload. The connection also enforces its own I/O timeout.
 struct Transfer<'a> {
     tier: &'a mut dyn Tier,
     totals: &'a mut Totals,
-    uploaded: &'a mut BTreeSet<Blob>,
+    uploaded: &'a Uploads,
     budget: Budget<'a>,
     operations: usize,
 }
@@ -487,14 +520,16 @@ impl Tier for Transfer<'_> {
     fn put(&mut self, blob: Blob, source: &Path) -> CargoResult<()> {
         // Each replay first checks that the connection still identifies
         // this worker's repository. Only reuse acknowledged immutable puts.
-        if self.uploaded.contains(&blob) {
+        let slot = self.uploaded.slot(blob);
+        let mut status = slot.as_ref().map(|slot| slot.lock().unwrap());
+        if matches!(status.as_deref(), Some(Upload::Stored)) {
             self.totals.reused_uploads += 1;
             return Ok(());
         }
         let len = source.symlink_metadata()?.len();
         self.call(|tier| tier.put(blob, source))?;
-        if self.uploaded.len() < MAX_UPLOADED {
-            self.uploaded.insert(blob);
+        if let Some(status) = status.as_deref_mut() {
+            *status = Upload::Stored;
         }
         self.totals.blob_writes += 1;
         self.totals.bytes_written += len;
@@ -578,7 +613,7 @@ impl Persistence {
             stop: stop.clone(),
             cancelled: Arc::clone(&cancelled),
             totals: Totals::default(),
-            uploaded: BTreeSet::new(),
+            uploaded: Arc::default(),
         };
         std::thread::Builder::new()
             .name("cargo-storage".into())
@@ -741,7 +776,7 @@ impl Lookups<'_> {
         reply: Option<&SyncSender<Ready>>,
         totals: &mut Totals,
     ) {
-        let mut uploaded = BTreeSet::new();
+        let uploaded = Uploads::default();
         for key in keys {
             if self.expired() {
                 break;
@@ -749,7 +784,7 @@ impl Lookups<'_> {
             let mut transfer = Transfer {
                 tier,
                 totals,
-                uploaded: &mut uploaded,
+                uploaded: &uploaded,
                 budget: self.budget,
                 operations: 0,
             };
@@ -845,7 +880,7 @@ struct Worker {
     stop: Arc<OnceLock<Instant>>,
     cancelled: Arc<OnceLock<()>>,
     totals: Totals,
-    uploaded: BTreeSet<Blob>,
+    uploaded: Arc<Uploads>,
 }
 
 impl Worker {
@@ -978,7 +1013,7 @@ impl Worker {
             stop: self.stop.clone(),
             cancelled: self.cancelled.clone(),
             totals: Totals::default(),
-            uploaded: BTreeSet::new(),
+            uploaded: self.uploaded.clone(),
         };
         let handle = std::thread::Builder::new()
             .name("cargo-storage-publish".into())
@@ -1007,7 +1042,7 @@ impl Worker {
         let mut transfer = Transfer {
             tier,
             totals: &mut self.totals,
-            uploaded: &mut self.uploaded,
+            uploaded: &self.uploaded,
             budget: Budget::Publish(&self.stop),
             operations: 0,
         };
@@ -1108,7 +1143,7 @@ mod tests {
             stop: Arc::default(),
             cancelled: Arc::default(),
             totals: Totals::default(),
-            uploaded: BTreeSet::new(),
+            uploaded: Arc::default(),
         };
         let (queue, rx) = mpsc::sync_channel(1);
         let (reply, results) = mpsc::sync_channel(0);
@@ -1162,7 +1197,7 @@ mod tests {
             stop: Arc::default(),
             cancelled: Arc::default(),
             totals: Totals::default(),
-            uploaded: BTreeSet::new(),
+            uploaded: Arc::default(),
         };
         let totals = worker.run(&mut tier, path, rx);
         assert_eq!(totals.batches, 3);
@@ -1336,6 +1371,45 @@ mod tests {
     }
 
     #[test]
+    fn parallel_publications_share_one_copy_of_each_member() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(&tmp.path().join("local"))?;
+        let item = candidate(&store, b"contents");
+        let uploads = Uploads::default();
+        let totals = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for n in 0..MAX_WRITERS {
+                let mut remote = Directory::new(&tmp.path().join("remote"));
+                let item = item.clone();
+                let layout = &store.layout;
+                let uploaded = &uploads;
+                handles.push(scope.spawn(move || -> CargoResult<Totals> {
+                    let mut totals = Totals::default();
+                    let mut transfer = Transfer {
+                        tier: &mut remote,
+                        totals: &mut totals,
+                        budget: Budget::Publish(&OnceLock::new()),
+                        uploaded,
+                        operations: 0,
+                    };
+                    let key = LookupKey::from_hash(ContentHash::of_bytes(&n.to_le_bytes()));
+                    publish(&mut transfer, layout, key, item)?;
+                    Ok(totals)
+                }));
+            }
+            let mut total = Totals::default();
+            for handle in handles {
+                total.combine(handle.join().unwrap()?);
+            }
+            Ok::<_, anyhow::Error>(total)
+        })?;
+        assert_eq!(totals.blob_writes, 2);
+        assert_eq!(totals.reused_uploads, 2 * (MAX_WRITERS - 1));
+        assert_eq!(totals.index_writes, MAX_WRITERS);
+        Ok(())
+    }
+
+    #[test]
     fn only_acknowledged_blobs_are_reused() -> CargoResult<()> {
         let tmp = tempfile::tempdir()?;
         let store = Store::open(&tmp.path().join("local"))?;
@@ -1346,7 +1420,7 @@ mod tests {
             tier: &mut remote,
             totals: &mut totals,
             budget: Budget::Publish(&OnceLock::new()),
-            uploaded: &mut BTreeSet::new(),
+            uploaded: &Uploads::default(),
             operations: 0,
         };
         let blob = Blob::Object(ContentHash::of_bytes(b"contents"));
