@@ -2073,4 +2073,47 @@ mod tests {
         assert_eq!(fs::read_dir(&outbox.dir)?.count(), 0);
         Ok(())
     }
+
+    #[test]
+    fn repeated_builds_release_store_pins_and_drain_restart_backlogs() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let local = tmp.path().join("local");
+        let remote = tmp.path().join("remote");
+        let mut directory = Directory::new(&remote);
+        let repository = directory.repository()?.unwrap();
+        for count in [CHANNEL - 1, CHANNEL, CHANNEL + 1, 1] {
+            let store = Arc::new(Store::open(&local)?);
+            let outbox = Outbox::open(&store, &remote, repository)?;
+            assert_eq!(outbox.pending.load(Ordering::Relaxed), 0);
+            let item = candidate(&store, b"same");
+            let mut keys = Vec::new();
+            for index in 0..count {
+                let key = LookupKey::from_hash(ContentHash::of_bytes(&index.to_le_bytes()));
+                store.update_index(key, item.clone())?;
+                outbox.record(&Intent::new(key, &item)?)?.unwrap();
+                keys.push(key);
+            }
+            let worker = Persistence::spawn(
+                store.clone(),
+                remote.clone(),
+                Box::new(Directory::new(&remote)),
+            )?;
+            worker.prefetch(&store, keys.iter().copied());
+            worker.finish(Duration::from_secs(15))?;
+            drop(worker);
+            assert_eq!(Arc::strong_count(&store), 1);
+            assert_eq!(fs::read_dir(&store.layout.staging)?.count(), 0);
+            assert_eq!(fs::read_dir(&outbox.dir)?.count(), 0);
+            for key in keys {
+                let root = directory.read(key)?.unwrap();
+                let index = super::super::decode_index(&root.bytes)?;
+                assert_eq!(index.candidates, [item.clone()]);
+            }
+            drop(store);
+            let report = crate::shared_storage::report(&local)?;
+            assert_eq!(report.objects, 1);
+            assert_eq!(report.manifests, 1);
+        }
+        Ok(())
+    }
 }
