@@ -67,8 +67,9 @@ impl Request {
                     && manifest.env == candidate.env
                     && manifest.env == environment(cmd, &parsed)
                     && manifest.watched == parsed.rerun_if_changed
-                    && supported(&manifest.stdout, &parsed)
-                    && recipe.portable(&manifest.stdout)
+                    && recipe
+                        .directives(&manifest.stdout, &parsed)
+                        .is_some_and(|directives| directives.stdout == manifest.stdout)
                     && recipe.portable(&manifest.stderr),
                 "invalid cached script directives"
             );

@@ -411,3 +411,222 @@ fn offline_build_from_an_empty_home() {
             .run();
     }
 }
+
+#[cfg(unix)]
+fn generator(root: &str, schema: &str, implementation: &str) -> Project {
+    let script = r#"
+fn main() {
+    let package = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let schema = package.parent().unwrap().join("schema");
+    let tool = std::env::var("GENERATOR_TOOL").unwrap();
+    println!("cargo::rerun-if-changed={}", package.join("src").display());
+    println!("cargo::rerun-if-changed={}", schema.display());
+    println!("cargo::rerun-if-changed={}", schema.join("../config").display());
+    println!("cargo::rerun-if-env-changed=GENERATOR_TOOL");
+    println!("cargo::rerun-if-changed={tool}");
+    println!("cargo::rustc-env=VALUE={}", helper::VALUE);
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::create_dir_all(out.join("gen")).unwrap();
+    let data = std::fs::read_to_string(schema.join("value")).unwrap()
+        + &std::fs::read_to_string(tool).unwrap();
+    std::fs::write(out.join("gen/text"), data).unwrap();
+}
+"#;
+    let p = fixture(root, script);
+    p.change_file("schema/value", schema);
+    p.change_file("config", "v1");
+    p.change_file(
+        "helper/Cargo.toml",
+        "[package]\nname='helper'\nversion='1.0.0'\nedition='2021'",
+    );
+    p.change_file(
+        "helper/src/lib.rs",
+        &format!("pub const VALUE: &str = {implementation:?};"),
+    );
+    p.change_file(
+        "generator/Cargo.toml",
+        &format!(
+            "{}\n[build-dependencies]\nhelper={{path='../helper'}}",
+            p.read_file("generator/Cargo.toml")
+        ),
+    );
+    p
+}
+
+#[cfg(unix)]
+fn generate(p: &Project, inputs: &str) -> Execs {
+    let mut cmd = p.cargo("build -v -Zbuild-cache");
+    cmd.arg(format!("-Zbuild-cache-script=other,generator:{inputs}"))
+        .masquerade_as_nightly_cargo(&["build-cache", "build-cache-script"])
+        .env("GENERATOR_TOOL", paths::root().join("tool"))
+        .env(
+            "CARGO_LOG",
+            "cargo::shared_storage::build_cache::script=trace",
+        );
+    cmd
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn generator_inputs_relocate() {
+    let tool = paths::root().join("tool");
+    std::fs::write(&tool, "1").unwrap();
+    let inputs = format!("schema:config:{}", tool.display());
+    let seed = generator("seed", "schema", "a");
+    build(&seed)
+        .with_stderr_contains(RUN)
+        .with_stderr_does_not_contain(RECORDED)
+        .env("GENERATOR_TOOL", &tool)
+        .arg("--target-dir")
+        .arg("ordinary")
+        .run();
+    generate(&seed, &inputs)
+        .with_stderr_contains(RECORDED)
+        .run();
+    let p = generator("new location", "schema", "a");
+    generate(&p, &inputs)
+        .with_stderr_does_not_contain(RUN)
+        .run();
+    p.process(p.bin("app"))
+        .with_stdout_data("a schema1\n")
+        .run();
+    let stdout = p.read_file(run_files(&p).output.join("stdout"));
+    assert!(stdout.contains("cargo::rerun-if-changed=../schema\n"));
+    assert!(stdout.contains("cargo::rerun-if-changed=../config\n"));
+    assert!(!stdout.contains(seed.root().to_str().unwrap()));
+    generate(&p, &inputs)
+        .with_stderr_does_not_contain(RUN)
+        .run();
+    p.change_file("schema/value", "edited");
+    generate(&p, &inputs).with_stderr_contains(RUN).run();
+    p.process(p.bin("app"))
+        .with_stdout_data("a edited1\n")
+        .run();
+
+    let check_miss = |p: Project, value: &'static str| {
+        generate(&p, &inputs).with_stderr_contains(RUN).run();
+        p.process(p.bin("app")).with_stdout_data(value).run();
+    };
+    check_miss(generator("changed", "other", "a"), "a other1\n");
+    check_miss(generator("dependency", "schema", "b"), "b schema1\n");
+    std::fs::write(&tool, "2").unwrap();
+    check_miss(generator("external", "schema", "a"), "a schema2\n");
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn generator_inputs_are_bounded() {
+    let tool = paths::root().join("tool");
+    std::fs::write(&tool, "1").unwrap();
+    let inputs = format!("schema:config:{}", tool.display());
+    let linked = generator("linked", "schema", "a");
+    std::os::unix::fs::symlink(&tool, linked.root().join("schema/link")).unwrap();
+    generate(&linked, &inputs)
+        .with_stderr_contains(RUN)
+        .with_stderr_does_not_contain(RECORDED)
+        .run();
+    let escaped = generator("traversal", "schema", "a");
+    escaped.change_file(
+        "generator/build.rs",
+        &escaped
+            .read_file("generator/build.rs")
+            .replace("../config", "../../traversal/config"),
+    );
+    generate(&escaped, &inputs)
+        .with_stderr_contains(RUN)
+        .with_stderr_does_not_contain(RECORDED)
+        .run();
+
+    for (root, inputs) in [
+        ("escape", "schema:config:../tool"),
+        ("missing-tool", "schema:config"),
+        ("missing-config", &format!("schema:{}", tool.display())),
+    ] {
+        generate(&generator(root, "schema", "a"), inputs)
+            .with_stderr_contains(RUN)
+            .with_stderr_does_not_contain(RECORDED)
+            .run();
+    }
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn pinned_generator_tracks_linked_sources() {
+    const GENERATOR_RUN: &str = "[RUNNING] [..]/generator/[..]/out/build_script_build[..]";
+    let tool = paths::root().join("tool");
+    std::fs::write(&tool, "1").unwrap();
+    let inputs = format!("schema:config:{}", tool.display());
+    let make = |root, implementation| {
+        let p = generator(root, "schema", implementation);
+        p.change_file(
+            "helper/build.rs",
+            r#"
+                fn main() {
+                    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                    let suffix = std::env::var("HELPER_SUFFIX").unwrap_or_default();
+                    println!("cargo::rerun-if-env-changed=HELPER_SUFFIX");
+                    std::fs::write(out.join("suffix"), suffix).unwrap();
+                }
+            "#,
+        );
+        p.change_file(
+            "helper/src/lib.rs",
+            &format!(
+                r#"
+                pub const VALUE: &str = concat!({implementation:?}, include_str!(concat!(env!("OUT_DIR"), "/suffix")));
+                pub const ROOT: &str = env!("CARGO_MANIFEST_DIR");
+                "#
+            ),
+        );
+        p.change_file(
+            "generator/build.rs",
+            &p.read_file("generator/build.rs").replace(
+                "let schema = package.parent()",
+                "let schema = std::path::Path::new(helper::ROOT).parent()",
+            ),
+        );
+        p
+    };
+    let pinned = |p: &Project, toolchain: &str| {
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        let pin = blake3::hash(toolchain.as_bytes());
+        cmd.arg(format!("-Zbuild-cache-script=generator@{pin}:{inputs}"))
+            .masquerade_as_nightly_cargo(&["build-cache", "build-cache-script"])
+            .env("GENERATOR_TOOL", &tool)
+            .env_remove("HELPER_SUFFIX")
+            .env(
+                "CARGO_LOG",
+                "cargo::shared_storage::build_cache::script=trace",
+            );
+        cmd
+    };
+    pinned(&make("seed", "a"), "first")
+        .with_stderr_contains(RECORDED)
+        .run();
+    let relocated = make("different length", "a");
+    pinned(&relocated, "first")
+        .with_stderr_does_not_contain(GENERATOR_RUN)
+        .run();
+    relocated
+        .process(relocated.bin("app"))
+        .with_stdout_data("a schema1\n")
+        .run();
+    pinned(&make("new-dependency", "b"), "first")
+        .with_stderr_contains(GENERATOR_RUN)
+        .run();
+    let changed = make("generated-dependency", "a");
+    pinned(&changed, "first")
+        .env("HELPER_SUFFIX", "-generated")
+        .with_stderr_contains(GENERATOR_RUN)
+        .run();
+    changed
+        .process(changed.bin("app"))
+        .with_stdout_data("a-generated schema1\n")
+        .run();
+    pinned(&make("new-toolchain", "a"), "second")
+        .with_stderr_contains(GENERATOR_RUN)
+        .run();
+    generate(&make("unpinned", "a"), &inputs)
+        .with_stderr_contains(GENERATOR_RUN)
+        .run();
+}

@@ -126,6 +126,12 @@ fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> 
 /// in the worker. Group trusted scripts by the same package and executable
 /// digest that goes into that command, plus known environment reads.
 fn script_key(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> {
+    // Declared generator inputs can include thousands of files. Keep
+    // these scans in the worker, outside the scheduler's critical path.
+    let trust = runner.bcx.gctx.cli_unstable().build_cache_script.as_ref()?;
+    if !trust.inputs.is_empty() {
+        return None;
+    }
     let recipe = super::script::Recipe::prepare(runner, unit)?;
     let cache = runner.unit_cache.as_ref()?;
     let index = cache.store.current_index(recipe.lookup_key()).ok()?;

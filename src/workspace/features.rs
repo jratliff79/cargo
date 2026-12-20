@@ -804,6 +804,44 @@ impl Features {
     }
 }
 
+/// Command-line authorization shared by a set of deterministic build scripts.
+#[derive(Debug)]
+pub struct TrustedScripts {
+    pub(crate) packages: BTreeSet<String>,
+    pub(crate) inputs: BTreeSet<PathBuf>,
+    pub(crate) generator: Option<crate::shared_storage::keys::ContentHash>,
+}
+
+impl TrustedScripts {
+    fn parse(value: &str) -> CargoResult<Self> {
+        let mut fields = value.split(if cfg!(windows) { ';' } else { ':' });
+        let names = fields.next().unwrap();
+        let (names, generator) = match names.split_once('@') {
+            Some((names, digest)) => {
+                let digest = crate::shared_storage::keys::ContentHash::from_hex(digest)?;
+                (names, Some(digest))
+            }
+            None => (names, None),
+        };
+        let packages = names
+            .split(',')
+            .map(|name| {
+                cargo_util_schemas::manifest::PackageName::new(name)?;
+                Ok(name.to_owned())
+            })
+            .collect::<CargoResult<_>>()?;
+        let inputs = fields.map(PathBuf::from).collect::<BTreeSet<_>>();
+        if generator.is_some() && inputs.is_empty() {
+            bail!("-Zbuild-cache-script requires explicit inputs for a pinned generator");
+        }
+        Ok(Self {
+            packages,
+            inputs,
+            generator,
+        })
+    }
+}
+
 /// Generates `-Z` flags as fields of [`CliUnstable`].
 ///
 /// See the [module-level documentation](self#-z-options) for details.
@@ -874,7 +912,7 @@ unstable_cli_options!(
     build_analysis: bool = ("Record and persist build metrics across runs, with commands to query past builds."),
     build_cache: bool = ("Cache reusable library compilations"),
     #[serde(skip)]
-    build_cache_script: Option<String> = ("Trust a workspace package's deterministic build script for caching"),
+    build_cache_script: Option<TrustedScripts> = ("Trust a workspace package's deterministic build script for caching"),
     #[serde(deserialize_with = "deserialize_comma_separated_list")]
     build_std: Option<Vec<String>>  = ("Enable Cargo to compile the standard library itself as part of a crate graph compilation"),
     #[serde(deserialize_with = "deserialize_comma_separated_list")]
@@ -1435,7 +1473,7 @@ impl CliUnstable {
                 let package = v.filter(|name| !name.is_empty()).ok_or_else(|| {
                     anyhow::anyhow!("-Zbuild-cache-script expected a package name")
                 })?;
-                self.build_cache_script = Some(package.to_owned());
+                self.build_cache_script = Some(TrustedScripts::parse(package)?);
             }
             "build-std" => self.build_std = Some(parse_list(v)),
             "build-std-features" => self.build_std_features = Some(parse_list(v)),

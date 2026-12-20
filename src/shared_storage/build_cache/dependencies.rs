@@ -205,12 +205,12 @@ impl Artifacts {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn digest(&self, path: &Path, _storage: &Path) -> Option<ContentHash> {
+    pub(super) fn digest(&self, path: &Path, _storage: &Path) -> Option<ContentHash> {
         file_digest(path)
     }
 
     #[cfg(target_os = "linux")]
-    fn digest(&self, path: &Path, storage: &Path) -> Option<ContentHash> {
+    pub(super) fn digest(&self, path: &Path, storage: &Path) -> Option<ContentHash> {
         use super::file_identity::identity;
 
         let Some(before) = identity(path) else {

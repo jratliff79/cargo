@@ -4,9 +4,12 @@
 //! assertion that the script obeys the input and effect contract. In particular,
 //! rerun directives alone cannot rule out network access or other side effects.
 
+mod generator;
+mod inputs;
 mod stage;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -21,11 +24,17 @@ use super::{
 use crate::CargoResult;
 use crate::compiler::BuildOutput;
 
+enum Generator {
+    Executable(PathBuf),
+    Pinned(generator::Dependencies),
+}
+
 pub(crate) struct Recipe {
     cache: Arc<UnitCache>,
     key: LookupKey,
-    executable: PathBuf,
+    generator: Generator,
     package: PathBuf,
+    inputs: Vec<PathBuf>,
     workspace: PathBuf,
     home: PathBuf,
     build: PathBuf,
@@ -39,25 +48,26 @@ impl Recipe {
             return None;
         }
         let bcx = runner.bcx;
-        let name = bcx.gctx.cli_unstable().build_cache_script.as_deref()?;
-        if !unit.mode.is_run_custom_build() || name != unit.pkg.name().as_str() {
+        let trust = bcx.gctx.cli_unstable().build_cache_script.as_ref()?;
+        let name = unit.pkg.name().as_str();
+        if !unit.mode.is_run_custom_build() || !trust.packages.contains(name) {
             return None;
         }
         let root = unit.pkg.root();
-        let relative = root.strip_prefix(bcx.ws.root()).ok()?;
+        let package_path = root.strip_prefix(bcx.ws.root()).ok()?;
         let build = bcx.ws.build_dir().into_path_unlocked();
-        // Exclude incoming metadata and native dependencies. The script
-        // executable must be the only producer in the dependency closure.
+        // Exclude incoming metadata and artifact dependencies. In extended
+        // mode we also bind linked build dependencies to the request.
         let [dep] = runner.unit_deps(unit) else {
             return None;
         };
         if !dep.unit.target.is_custom_build()
-            || !runner.unit_deps(&dep.unit).is_empty()
+            || (trust.inputs.is_empty() && !runner.unit_deps(&dep.unit).is_empty())
             || !bcx.ws.is_member(&unit.pkg)
             || !unit.pkg.package_id().source_id().is_path()
             || unit.pkg.manifest().links().is_some()
             || unit.pkg.manifest().metabuild().is_some()
-            || relative.as_os_str().is_empty()
+            || package_path.as_os_str().is_empty()
             || build.starts_with(root)
             || bcx.ws.target_dir().as_path_unlocked().starts_with(root)
             || bcx.rustc().wrapper.is_some()
@@ -68,19 +78,52 @@ impl Recipe {
         }
         let mut key = KeyHasher::new("cargo-workspace-script-v1");
         key.str_field("package", name);
-        key.field("relative", relative.as_os_str().as_encoded_bytes());
+        key.field("relative", package_path.as_os_str().as_encoded_bytes());
         key.str_field("version", &unit.pkg.version().to_string());
         key.str_field("unit", &runner.files().metadata(unit).unit_id().to_string());
         key.str_field("compiler", &bcx.rustc().verbose_version);
-        let executable = runner
-            .files()
-            .build_script_dir(&dep.unit)
-            .join(unit.target.crate_name())
-            .with_extension(std::env::consts::EXE_EXTENSION);
+        // Sort before resolution so moving a workspace relative to an
+        // external tool cannot change the binding between paths and digests.
+        let mut declared = trust.inputs.clone();
+        let generator = if let Some(identity) = trust.generator {
+            let dependencies =
+                generator::bind_dependencies(runner, &dep.unit, &mut declared, &mut key)?;
+            key.hash_field("generator", b"", identity);
+            key.str_field(
+                "build-unit",
+                &runner.files().metadata(&dep.unit).unit_id().to_string(),
+            );
+            Generator::Pinned(dependencies)
+        } else {
+            let executable = runner
+                .files()
+                .build_script_dir(&dep.unit)
+                .join(unit.target.crate_name())
+                .with_extension(std::env::consts::EXE_EXTENSION);
+            Generator::Executable(executable)
+        };
+        let mut inputs = Vec::new();
+        for path in &declared {
+            if !path.is_absolute() && !relative(path) {
+                return None;
+            }
+            let input = bcx.ws.root().join(path);
+            if input.starts_with(&build)
+                || build.starts_with(&input)
+                || input.starts_with(bcx.ws.target_dir().as_path_unlocked())
+                || bcx.ws.target_dir().as_path_unlocked().starts_with(&input)
+                || path.is_absolute() && input.starts_with(bcx.ws.root())
+            {
+                return None;
+            }
+            key.field("input", path.as_os_str().as_encoded_bytes());
+            inputs.push(input);
+        }
         Some(Self {
             cache,
             key: key.finish_key(),
-            executable,
+            generator,
+            inputs,
             workspace: bcx.ws.root().to_owned(),
             home: bcx.gctx.cargo_home().as_path_unlocked().to_owned(),
             package: root.to_owned(),
@@ -96,7 +139,19 @@ impl Recipe {
     // Take the entire package, including directory membership. This covers
     // absent watched files and watches first announced after the script ran.
     fn input_digest(&self) -> Option<ContentHash> {
-        self.input_digest_with(file_digest)
+        // Only finished producers and explicitly immutable external tools
+        // may share artifact digests. Always reread editable workspace inputs.
+        self.input_digest_with(|path| {
+            if matches!(&self.generator, Generator::Executable(exe) if path == exe)
+                || !path.starts_with(&self.workspace)
+            {
+                self.cache
+                    .artifacts
+                    .digest(path, &self.cache.store.layout.root)
+            } else {
+                file_digest(path)
+            }
+        })
     }
 
     pub(super) fn input_digest_with(
@@ -105,7 +160,11 @@ impl Recipe {
     ) -> Option<ContentHash> {
         let mut hash = KeyHasher::new("script-inputs-v1");
         hash.hash_field("index", b"", self.lookup_key().as_hash());
-        hash.hash_field("executable", b"", digest(&self.executable)?);
+        match &self.generator {
+            Generator::Executable(path) => hash.hash_field("executable", b"", digest(path)?),
+            Generator::Pinned(dependencies) => dependencies.hash_outputs(&mut hash, &mut digest)?,
+        }
+        self.hash_inputs(&mut hash, &mut digest)?;
         let tree = Tree::read(&self.package)?;
         for dir in tree.dirs {
             hash.field("dir", dir.as_os_str().as_encoded_bytes());
@@ -188,15 +247,17 @@ fn empty_directory(path: &Path) -> bool {
         && fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
 }
 
+fn valid_component(name: &OsStr) -> bool {
+    !cfg!(windows)
+        || name
+            .to_str()
+            .is_some_and(crate::shared_storage::valid_windows_component)
+}
+
 fn relative(path: &Path) -> bool {
     !path.as_os_str().is_empty()
         && path.components().all(|part| match part {
-            Component::Normal(name) => {
-                !cfg!(windows)
-                    || name
-                        .to_str()
-                        .is_some_and(crate::shared_storage::valid_windows_component)
-            }
+            Component::Normal(name) => valid_component(name),
             _ => false,
         })
         && path
@@ -256,33 +317,6 @@ struct Manifest {
     env: Vec<CandidateEnv>,
 }
 
-fn supported(stdout: &str, parsed: &BuildOutput) -> bool {
-    !parsed.rerun_if_changed.is_empty()
-        && parsed.rerun_if_changed.iter().all(|path| relative(path))
-        && parsed
-            .rerun_if_env_changed
-            .iter()
-            .all(|name| valid_env_name(name) && !location_specific(name))
-        && stdout.lines().all(|line| {
-            let Some((key, _)) = line
-                .strip_prefix("cargo::")
-                .or_else(|| line.strip_prefix("cargo:"))
-                .and_then(|line| line.split_once('='))
-            else {
-                return false;
-            };
-            matches!(
-                key,
-                "rerun-if-changed"
-                    | "rerun-if-env-changed"
-                    | "rustc-env"
-                    | "rustc-cfg"
-                    | "rustc-check-cfg"
-                    | "warning"
-            )
-        })
-}
-
 fn environment(cmd: &ProcessBuilder, parsed: &BuildOutput) -> Vec<CandidateEnv> {
     parsed
         .rerun_if_env_changed
@@ -317,10 +351,13 @@ impl Request {
         else {
             return Ok(None);
         };
-        if !supported(stdout, parsed)
-            || !recipe.portable(stdout)
-            || !recipe.portable(stderr)
-            || stdout.len() + stderr.len() > MAX_STREAM_BYTES
+        if stdout.len() + stderr.len() > MAX_STREAM_BYTES || !recipe.portable(stderr) {
+            return Ok(None);
+        }
+        let Some(directives) = recipe.directives(stdout, parsed) else {
+            return Ok(None);
+        };
+        if directives.stdout.len() + stderr.len() > MAX_STREAM_BYTES
             || recipe.command_digest(cmd) != Some(self.digest)
         {
             return Ok(None);
@@ -346,9 +383,9 @@ impl Request {
             request: self.digest,
             files,
             dirs: tree.dirs,
-            stdout: stdout.to_owned(),
+            stdout: directives.stdout,
             stderr: stderr.to_owned(),
-            watched: parsed.rerun_if_changed.clone(),
+            watched: directives.watched,
             env: environment(cmd, parsed),
         };
         let (entry, _pin) = store.write_manifest(&manifest)?;

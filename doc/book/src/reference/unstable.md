@@ -2447,11 +2447,13 @@ and a primed cache before choosing exclusions.
 ### Trusting a deterministic build script
 
 `-Zbuild-cache-script=NAME` with `-Zbuild-cache` authorizes Cargo to reuse
-the output of **one trusted workspace member** named `NAME`. The option
-is command-line only. On a match, Cargo restores private writable files
-and replays the script directives and diagnostics. Cargo checks the script executable's contents even when its compilation
-is itself a cache hit. A missing or corrupt cache
-entry, or an existing output tree, causes Cargo to run the script.
+the output of a **trusted workspace member** named `NAME`. To trust several
+members with the same inputs, list their exact package names separated by
+commas. The option is command-line only. On a match, Cargo restores private
+writable files and replays the script directives and diagnostics. By default
+Cargo checks the script executable's contents even when its compilation is
+itself a cache hit. A missing or corrupt cache entry, or an existing output
+tree, causes Cargo to run the script.
 
 This option is an assertion by the user. Cargo cannot sandbox a script or
 infer determinism from its rerun directives. Only use it for a script that:
@@ -2468,9 +2470,9 @@ infer determinism from its rerun directives. Only use it for a script that:
   no other side effects. Its output streams and generated data must be
   portable and safe to share with all readers of the cache.
 
-Cargo limits this experiment to packages below the workspace root, without
-build dependencies or `links`. It requires an empty output directory and
-at least one relative file watch. Only rerun directives, `rustc-cfg`,
+Cargo limits this experiment to packages below the workspace root without
+`links`. By default, Cargo excludes build dependencies and requires an empty
+output directory and at least one relative file watch. Only rerun directives, `rustc-cfg`,
 `rustc-check-cfg`, `rustc-env` and warnings are supported. Cargo checks
 the executable, tools, package contents and directory membership, along
 with the command environment and declared environment values. It leaves
@@ -2479,6 +2481,67 @@ overrides in effect and ignores scripts outside this subset.
 Pass `-Zbuild-cache-script` before a Cargo alias or invoke the built-in
 command directly. A workspace can define aliases, so Cargo rejects this
 option when it appears in the expanded command.
+
+#### Declaring generator inputs
+
+To include linked build dependencies and additional inputs, append the complete
+set of input files or directories to the package list. Separate paths with
+`:` on Unix or `;` on Windows. For example, two generators might use the
+same workspace schemas, configuration and immutable external compiler.
+
+```console
+$ cargo +nightly build -Zbuild-cache -Zbuild-cache-script=client,server:schemas:generator.toml:/opt/tools/v1/compiler
+```
+
+Relative inputs start at the workspace root. Use absolute paths for external
+files and directories. Cargo binds those paths and their contents to the
+request. It checks every declared tree, including directory membership, before
+and after generation or restoration. Inputs must exist, with no symbolic links,
+parent components or overlap with Cargo's target and build directories. Cargo
+accepts up to 4096 additional entries, counting roots and their descendants.
+
+In this mode, the trust assertion covers the linked dependencies and tools
+as well as the script. The script may invoke the declared immutable tools.
+Include all files they consult and keep their runtime environment fixed.
+A private optimization cache must be disposable and have no observable
+effect on generation.
+
+The script must still declare its watches. Cargo accepts absolute watches
+in the package and declared trees and rewrites workspace watches relative
+to the package for replay. External watches retain their absolute paths.
+Watches cannot extend the input set. Generated files, diagnostics and other
+directives must remain independent of the checkout and output locations.
+Cargo runs the script normally if it cannot verify the inputs or outputs.
+
+#### Pinning a relocatable generator
+
+A build dependency can embed a checkout path in the executable, for example
+with `env!("CARGO_MANIFEST_DIR")`. The executable then differs across
+checkouts. If the only effect of such paths is locating declared inputs,
+you can explicitly vouch for equivalent generators across checkouts.
+Append `@DIGEST` to the package list before the first input path.
+
+```console
+$ cargo +nightly build -Zbuild-cache "-Zbuild-cache-script=client,server@${GENERATOR_ID}:schemas:/opt/tools/v1/compiler"
+```
+
+**This changes the trust boundary.** Cargo uses your 64-character lowercase
+hexadecimal digest and the checked inputs in place of the script executable
+digest. Supply it from a trusted build environment. For example, hash a
+canonical record of the toolchain and native environment, locked dependency
+sources, build configuration and all generator inputs. Cover build scripts,
+procedural macros, their tools and any environment they consult. Ensure that
+all of these inputs stay fixed during the build. A constant label or the
+lockfile alone cannot establish equivalence. Keep the default executable
+check if you cannot audit this contract.
+
+Cargo additionally binds the workspace manifest and lockfile, compiler,
+compilation units, flags and features, and every path dependency of the
+script, including transitive dependencies. It checks the output trees and
+directives of workspace dependency build scripts that affect the generator.
+Path dependencies must be inside the workspace and fit the input limits.
+Artifact dependencies and custom lockfile paths cause a bypass. The digest
+does not authorize any additional packages or external watches.
 
 ### Choosing a trust boundary
 
