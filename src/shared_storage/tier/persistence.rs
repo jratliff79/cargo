@@ -438,6 +438,12 @@ impl Ready {
 struct Totals {
     offered: usize,
     batches: usize,
+    started: usize,
+    empty: usize,
+    filtered: usize,
+    already_local: usize,
+    incomplete: usize,
+    failed_reads: usize,
     prefetched: usize,
     misses: usize,
     unavailable: usize,
@@ -482,6 +488,12 @@ impl Totals {
         self.reused_uploads += other.reused_uploads;
         self.obsolete += other.obsolete;
         self.batches += other.batches;
+        self.started += other.started;
+        self.empty += other.empty;
+        self.filtered += other.filtered;
+        self.already_local += other.already_local;
+        self.incomplete += other.incomplete;
+        self.failed_reads += other.failed_reads;
         self.prefetched += other.prefetched;
         self.misses += other.misses;
         self.unavailable += other.unavailable;
@@ -885,18 +897,30 @@ impl Lookups<'_> {
                 budget: self.budget,
                 operations: 0,
             };
+            transfer.totals.started += 1;
             tracing::trace!(%key, "storage lookup started");
             match fetch(&mut transfer, self.store, key, self.interested) {
                 Ok(_) if self.expired() => {
                     totals.cancelled += 1;
                     break;
                 }
-                Ok(index) if index.candidates.is_empty() => {
-                    tracing::trace!(%key, "storage lookup missed");
-                    totals.misses += 1;
-                }
-                Ok(index) => {
-                    let ready = Ready { key, index };
+                Ok(result) => {
+                    totals.filtered += result.filtered;
+                    totals.already_local += result.local;
+                    totals.incomplete += result.incomplete;
+                    if result.index.candidates.is_empty() {
+                        if result.filtered + result.local + result.incomplete == 0 {
+                            totals.empty += 1;
+                        }
+                        tracing::trace!(%key, filtered = result.filtered, local = result.local,
+                            incomplete = result.incomplete, "storage lookup missed");
+                        totals.misses += 1;
+                        continue;
+                    }
+                    let ready = Ready {
+                        key,
+                        index: result.index,
+                    };
                     if let Some(reply) = reply {
                         if reply.send(ready).is_err() {
                             totals.cancelled += 1;
@@ -908,6 +932,7 @@ impl Lookups<'_> {
                     totals.prefetched += 1;
                 }
                 Err(error) => {
+                    totals.failed_reads += 1;
                     totals.failure(&error);
                     tracing::debug!(%key, "storage lookup failed");
                 }
@@ -1360,6 +1385,9 @@ mod tests {
                 &mut totals,
             );
             assert_eq!(totals.index_reads, keys.len());
+            assert_eq!(totals.started, keys.len());
+            assert_eq!(totals.empty, keys.len());
+            assert_eq!(totals.failed_reads, 0);
             assert_eq!(totals.misses, keys.len());
             assert_eq!(totals.index_writes, 0);
         }
@@ -1674,7 +1702,10 @@ mod tests {
         let consumer = Store::open(&tmp.path().join("consumer"))?;
         for key in keys {
             let restored = fetch(&mut target, &consumer, key, |_, _| true)?;
-            assert_eq!(restored.candidates, store.current_index(key)?.candidates);
+            assert_eq!(
+                restored.index.candidates,
+                store.current_index(key)?.candidates
+            );
         }
         assert_eq!(fs::read_dir(&queue.dir)?.count(), 0);
         Ok(())

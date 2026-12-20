@@ -45,7 +45,7 @@ fn competing_writers_merge_and_replay_after_unknown_completion() {
     // Retrying after an unobserved success must not demote another writer.
     publish(&mut a, &first.layout, key, x.clone()).unwrap();
     let restored = fetch(&mut Directory::new(&remote), &third, key, |_, _| true).unwrap();
-    assert_eq!(restored.candidates, [y, x]);
+    assert_eq!(restored.index.candidates, [y, x]);
     for data in [b"alpha".as_slice(), b"beta"] {
         assert!(third.object_present(ContentHash::of_bytes(data)));
     }
@@ -64,12 +64,12 @@ fn missing_or_corrupt_data_never_publishes_a_local_root() {
     let layout = SharedStorageLayout::new(&remote);
     let object = layout.object_path(ContentHash::of_bytes(b"value"));
     fs::remove_file(&object).unwrap();
-    assert!(
-        fetch(&mut tier, &empty, key, |_, _| true)
-            .unwrap()
-            .candidates
-            .is_empty()
-    );
+    let missing = fetch(&mut tier, &empty, key, |_, _| true).unwrap();
+    assert!(missing.index.candidates.is_empty());
+    assert_eq!(missing.incomplete, 1);
+    let rejected = fetch(&mut tier, &empty, key, |_, _| false).unwrap();
+    assert_eq!(rejected.filtered, 1);
+    assert_eq!(rejected.incomplete, 0);
     fs::write(&object, b"wrong").unwrap();
     assert!(fetch(&mut tier, &empty, key, |_, _| true).is_err());
     assert!(publish(&mut tier, &store.layout, key, item.clone()).is_err());

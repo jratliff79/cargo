@@ -245,6 +245,16 @@ fn merge(tier: &mut dyn Tier, key: LookupKey, candidate: Candidate) -> CargoResu
     anyhow::bail!("storage index remains busy")
 }
 
+/// Candidates are counted separately from keys. A single root can contain
+/// a local match, a stale alternative and a new variant worth importing.
+#[derive(Default)]
+struct Lookup {
+    index: Index,
+    filtered: usize,
+    local: usize,
+    incomplete: usize,
+}
+
 /// Make immutable data available first. The caller can then merge the
 /// returned candidates under its short local lock without any provider I/O.
 fn fetch(
@@ -252,15 +262,16 @@ fn fetch(
     store: &Store,
     key: LookupKey,
     interested: impl Fn(LookupKey, &Candidate) -> bool,
-) -> CargoResult<Index> {
+) -> CargoResult<Lookup> {
     let Some(root) = tier.read(key)? else {
-        return Ok(Index::default());
+        return Ok(Lookup::default());
     };
     let local = &store.layout;
     let known = store.read_index(key);
-    let mut fetched = Index::default();
+    let mut fetched = Lookup::default();
     'candidate: for candidate in decode_index(&root.bytes)?.candidates {
         if candidate.is_unconditional() || !interested(key, &candidate) {
+            fetched.filtered += 1;
             continue;
         }
         // Checking reachability suffices to skip a redundant transfer. The
@@ -269,6 +280,7 @@ fn fetch(
             && let Ok(files) = members(local, candidate.entry)
             && files.iter().all(|hash| local.object_path(*hash).is_file())
         {
+            fetched.local += 1;
             continue;
         }
         let manifest = Blob::Manifest(candidate.entry);
@@ -276,15 +288,17 @@ fn fetch(
             tier.get(manifest, out)
         })? == Fetch::Missing
         {
+            fetched.incomplete += 1;
             continue;
         }
         for hash in members(local, candidate.entry)? {
             let blob = Blob::Object(hash);
             if install(blob, &blob.path(local), |out| tier.get(blob, out))? == Fetch::Missing {
+                fetched.incomplete += 1;
                 continue 'candidate;
             }
         }
-        fetched.candidates.push(candidate);
+        fetched.index.candidates.push(candidate);
     }
     Ok(fetched)
 }
