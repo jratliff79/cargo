@@ -994,6 +994,35 @@ impl Lookups<'_> {
         }
     }
 
+    /// Check source predicates and verify incoming bytes independently.
+    /// A slow artifact cannot hold up a ready result on another connection.
+    /// Only the caller imports indexes under the foreground deadline.
+    fn foreground(
+        &self,
+        tier: &mut dyn Tier,
+        keys: &mut std::vec::IntoIter<LookupKey>,
+        readers: usize,
+        reply: &SyncSender<Ready>,
+        totals: &mut Totals,
+    ) {
+        let n = keys.len().min(INITIAL_LOOKUPS);
+        if n <= 1 || readers == 1 {
+            self.read(tier, keys.by_ref().take(n), Some(reply), totals);
+            return;
+        }
+        let first = &keys.as_slice()[..n];
+        let next = AtomicUsize::new(0);
+        self.parallel(tier, readers.min(n), totals, |reader, stats| {
+            let assigned =
+                std::iter::from_fn(|| first.get(next.fetch_add(1, Ordering::Relaxed)).copied());
+            self.read(reader, assigned, Some(reply), stats);
+        });
+        let consumed = next.into_inner().min(n);
+        if consumed != 0 {
+            keys.nth(consumed - 1);
+        }
+    }
+
     fn background(
         &self,
         tier: &mut dyn Tier,
@@ -1017,9 +1046,20 @@ impl Lookups<'_> {
                 schedule.lock().unwrap().active.remove(&key);
             }
         };
+        self.parallel(tier, readers.min(count), totals, run);
+    }
+
+    fn parallel(
+        &self,
+        tier: &mut dyn Tier,
+        readers: usize,
+        totals: &mut Totals,
+        run: impl Fn(&mut dyn Tier, &mut Totals) + Sync,
+    ) {
+        let run = &run;
         std::thread::scope(|scope| {
             let mut helpers = Vec::new();
-            for _ in 1..readers.min(count) {
+            for _ in 1..readers {
                 let Some(mut reader) = tier.fork() else {
                     break;
                 };
@@ -1098,8 +1138,7 @@ impl Worker {
                         interested: &interested,
                     };
                     let mut keys = keys.into_iter();
-                    let mut first = keys.by_ref().take(INITIAL_LOOKUPS);
-                    batch.read(tier, &mut first, Some(&reply), &mut self.totals);
+                    batch.foreground(tier, &mut keys, readers, &reply, &mut self.totals);
                     // Unstarted foreground lookups are still useful after
                     // the planner has stopped waiting.
                     let count = keys.len();
@@ -1463,6 +1502,42 @@ mod tests {
             capacity.observe(&stats, Duration::from_millis(30));
             assert_eq!(capacity.current, expected);
         }
+    }
+
+    #[test]
+    fn foreground_returns_verified_dependencies_once_and_preserves_the_tail() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let source = Store::open(&tmp.path().join("source"))?;
+        let store = Store::open(&tmp.path().join("local"))?;
+        let mut tier = Directory::new(&tmp.path().join("remote"));
+        let keys: Vec<_> = (0..INITIAL_LOOKUPS + 1)
+            .map(|n| LookupKey::from_hash(ContentHash::of_bytes(&n.to_le_bytes())))
+            .collect();
+        for (n, &key) in keys.iter().enumerate() {
+            publish(
+                &mut tier,
+                &source.layout,
+                key,
+                candidate(&source, &n.to_le_bytes()),
+            )?;
+        }
+        let batch = Lookups {
+            store: &store,
+            interested: &|_, _| true,
+            budget: Budget::Fetch {
+                until: None,
+                cancelled: &OnceLock::new(),
+            },
+        };
+        let mut remaining = keys.clone().into_iter();
+        let (tx, rx) = mpsc::sync_channel(INITIAL_LOOKUPS);
+        let mut totals = Totals::default();
+        batch.foreground(&mut tier, &mut remaining, MAX_READERS, &tx, &mut totals);
+        assert_eq!(totals.prefetched, INITIAL_LOOKUPS);
+        assert_eq!(remaining.as_slice(), &keys[INITIAL_LOOKUPS..]);
+        let got: BTreeSet<_> = rx.try_iter().map(|ready| ready.key).collect();
+        assert_eq!(got, keys[..INITIAL_LOOKUPS].iter().copied().collect());
+        Ok(())
     }
 
     #[test]
