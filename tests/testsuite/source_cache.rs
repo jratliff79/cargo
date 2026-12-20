@@ -484,3 +484,116 @@ fn git_restores_relative_file_symlinks_offline() {
         Path::new("../answer.rs")
     );
 }
+
+/// Redirect the transport locally while keeping the manifest and lockfile URL intact.
+fn redirected_git_app(remote: &str) -> Project {
+    let dep = git::new("dep", |p| {
+        p.file("Cargo.toml", &basic_lib_manifest("dep"))
+            .file("src/lib.rs", "pub fn answer() -> u8 { 42 }")
+    });
+    let config = paths::home().join(".gitconfig");
+    git2::Config::open(&config)
+        .unwrap()
+        .set_str(&format!("url.{}.insteadOf", dep.url()), remote)
+        .unwrap();
+    let app = git_app(&dep);
+    let manifest = app
+        .read_file("Cargo.toml")
+        .replace(dep.url().as_str(), remote);
+    app.change_file("Cargo.toml", &manifest);
+    app
+}
+
+fn git_ssh_snapshot(fetch_args: &str, backend: &str) {
+    let remote = "ssh://git@example.invalid:2222/team/dep.git";
+    let app = redirected_git_app(remote);
+    app.cargo("fetch -Zsource-cache")
+        .arg_line(fetch_args)
+        .masquerade_as_nightly_cargo(&["source-cache", "gitoxide=fetch"])
+        .env("CARGO_LOG", "git-fetch=debug")
+        .with_stderr_contains(format!(r#"[..]git-fetch: backend="{backend}"[..]"#))
+        .run();
+    assert!(app.read_file("Cargo.lock").contains(remote));
+    assert_eq!(stored_roots(), 1);
+    fs::remove_dir_all(paths::cargo_home().join("git")).unwrap();
+
+    // The full-history checkout still requires a normal Git database.
+    app.cargo("fetch --locked --offline -Zsource-cache -Zgit=checkout")
+        .masquerade_as_nightly_cargo(&["source-cache", "git=checkout"])
+        .with_status(101)
+        .with_stderr_contains("[..]you are in the offline mode[..]")
+        .run();
+    app.cargo("run --locked --offline -Zsource-cache")
+        .arg(if backend == "gitoxide" {
+            "--config=net.git-fetch-with-cli=false"
+        } else {
+            "-Zgitoxide=fetch"
+        })
+        .masquerade_as_nightly_cargo(&["source-cache", "gitoxide=fetch"])
+        .with_stdout_data("42\n")
+        .run();
+}
+
+#[cargo_test(requires = "git")]
+fn git_ssh_snapshot_cli() {
+    git_ssh_snapshot("--config=net.git-fetch-with-cli=true", "git-cli");
+}
+
+#[cargo_test]
+fn git_ssh_snapshot_libgit2() {
+    git_ssh_snapshot("--config=net.git-fetch-with-cli=false", "libgit2");
+}
+
+#[cargo_test]
+fn git_ssh_snapshot_gitoxide() {
+    git_ssh_snapshot(
+        "--config=net.git-fetch-with-cli=false -Zgitoxide=fetch",
+        "gitoxide",
+    );
+}
+
+#[cargo_test(requires = "git")]
+fn git_credentials_bypass_snapshot() {
+    let app = redirected_git_app("https://synthetic-token@example.invalid/team/dep");
+    app.cargo("fetch -Zsource-cache --config=net.git-fetch-with-cli=true")
+        .masquerade_as_nightly_cargo(&["source-cache"])
+        .run();
+    assert_eq!(stored_roots(), 0);
+    app.cargo("build -Zbuild-cache")
+        .arg(r#"--config=profile.dev.trim-paths="all""#)
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .env("CARGO_LOG", "cargo::shared_storage::build_cache=trace")
+        .with_stderr_contains("[..]reason=SourceUrl[..]")
+        .run();
+}
+
+#[cfg(unix)]
+#[cargo_test(requires = "git")]
+fn git_authentication_failure_does_not_seed_a_snapshot() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2021"
+            [dependencies]
+            dep = { git = "ssh://git@example.invalid/team/dep.git", rev = "1234567890123456789012345678901234567890" }
+            "#,
+        )
+        .file("src/lib.rs", "")
+        .build();
+    p.cargo("fetch -Zsource-cache --config=net.git-fetch-with-cli=true")
+        .masquerade_as_nightly_cargo(&["source-cache"])
+        .env("GIT_SSH_VARIANT", "ssh")
+        .env(
+            "GIT_SSH_COMMAND",
+            "echo 'Permission denied (publickey)' >&2; exit 1 #",
+        )
+        .env("CARGO_NET_RETRY", "0")
+        .with_status(101)
+        .with_stderr_contains("[..]Permission denied (publickey)[..]")
+        .run();
+    assert_eq!(stored_roots(), 0);
+}

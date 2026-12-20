@@ -191,7 +191,7 @@ impl<'gctx> GitSource<'gctx> {
             .assert_package_cache_locked(CacheLockMode::DownloadExclusive, &db_path);
         let db = self.remote.db_at(db_path).ok();
         let source = *self.source_id.borrow();
-        let cache = super::cache::Cache::new(self.gctx, &source);
+        let cache = super::cache::Cache::new(self.gctx, &source, &self.remote);
         let requested = match &*self.locked_rev.borrow() {
             Revision::Locked(id) => Some(*id),
             Revision::Deferred(GitReference::Rev(rev)) => rev_to_oid(rev),

@@ -2212,6 +2212,11 @@ full object IDs, constructs a local repository and checks out the requested
 revision. Each submodule needs its own matching revision. Snapshots do not
 supply repository history, hooks or configuration. Cargo skips unsupported
 sources, including URLs containing credentials and checkouts using `-Zgit=checkout`.
+The `git` transport account in `ssh://git@host/path` is supported. The
+snapshot key includes the parsed remote URL, including its scheme, account,
+port and path. Other usernames, passwords, queries and fragments prevent
+reuse. Authentication settings remain local. `net.git-fetch-with-cli`
+and Gitoxide fetch work with the same snapshots as libgit2.
 On Unix a symbolic link may point directly to a tracked regular file in
 the same repository. Link paths and targets must use ASCII. Absolute links,
 chains, directory links and links through submodules prevent reuse. The

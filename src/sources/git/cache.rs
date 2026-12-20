@@ -22,15 +22,23 @@ const MAX_SNAPSHOT: u64 = 128 << 20;
 
 pub(super) struct Cache<'a> {
     storage: &'a SourceCache,
-    identity: &'a str,
     remote: &'a str,
     history: &'static str,
 }
 
 impl<'a> Cache<'a> {
-    pub(super) fn new(gctx: &'a GlobalContext, source: &'a SourceId) -> Option<Self> {
+    pub(super) fn new(
+        gctx: &'a GlobalContext,
+        source: &'a SourceId,
+        fetch: &GitRemote,
+    ) -> Option<Self> {
         let storage = gctx.source_cache()?;
-        let identity = source::identity(source)?;
+        let remote = source::identity(source)?;
+        // SCP-style submodule URLs are converted to SSH for SourceId, but
+        // Git interprets their paths differently. Leave them to normal fetch.
+        if fetch.url() != remote {
+            return None;
+        }
         let git = gctx.cli_unstable().git;
         if git.is_some_and(|git| git.checkout) {
             // The CLI checkout backend may expect a full history.
@@ -43,16 +51,15 @@ impl<'a> Cache<'a> {
         };
         Some(Self {
             storage,
-            identity,
-            remote: source.url().as_str(),
+            remote,
             history,
         })
     }
 
     fn key(&self, id: gix::ObjectId) -> LookupKey {
         source::key(
-            "git-commit",
-            &[self.identity, &id.to_string(), self.history],
+            "git-commit-v2",
+            &[self.remote, &id.to_string(), self.history],
         )
     }
 

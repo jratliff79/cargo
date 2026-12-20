@@ -273,6 +273,7 @@ enum Bypass {
     Fingerprinting,
     RegistryChecksum,
     GitRevision,
+    SourceUrl,
     UntrimmedPaths,
     PackageLayout,
     SourceKind,
@@ -344,6 +345,7 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     }
     let mut excluded = Vec::new();
     let mut key = if id.source_id().is_registry() {
+        super::source::identity(&id.source_id()).ok_or(Bypass::SourceUrl)?;
         let mut key = KeyHasher::new("cargo-registry-library-v2");
         key.str_field("package", &id.to_string());
         key.str_field("source", id.source_id().url().as_str());
@@ -365,8 +367,10 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
         if revision.len() != 40 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(Bypass::GitRevision);
         }
+        let source = id.source_id();
+        let remote = super::source::identity(&source).ok_or(Bypass::SourceUrl)?;
         let mut key = KeyHasher::new("cargo-git-library-v1");
-        key.str_field("source", id.source_id().url().as_str());
+        key.str_field("source", remote);
         key.str_field("revision", revision);
         key.str_field("name", &id.name());
         key.str_field("version", &id.version().to_string());

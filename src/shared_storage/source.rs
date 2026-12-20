@@ -14,18 +14,25 @@ use super::tier::Persistence;
 use crate::workspace::SourceId;
 use crate::{CargoResult, GlobalContext};
 
-/// The effective registry includes source replacement. Credentials in a URL
-/// make it ineligible, even for hashing. Transport configuration stays local.
+/// Reject URL credentials even for hashing. The literal SSH transport
+/// account `git` is allowed only for Git dependencies, never for registries.
 pub(crate) fn identity(source: &SourceId) -> Option<&str> {
     let url = source.url();
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
+    if url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
         return None;
     }
-    Some(source.canonical_url().raw_canonicalized_url().as_str())
+    match url.username() {
+        "" => {}
+        "git" if source.is_git() && url.scheme() == "ssh" => {}
+        _ => return None,
+    }
+    if source.is_git() {
+        // CanonicalUrl can change schemes, fold case and strip path suffixes.
+        // Snapshots must distinguish the actual remotes Cargo fetches from.
+        Some(url.as_str())
+    } else {
+        Some(source.canonical_url().raw_canonicalized_url().as_str())
+    }
 }
 
 pub(crate) fn key(kind: &str, fields: &[&str]) -> LookupKey {
@@ -189,5 +196,60 @@ impl Drop for SourceCache {
 impl std::fmt::Debug for SourceCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SourceCache").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::GitReference;
+    use url::Url;
+
+    fn git_source(url: &str) -> SourceId {
+        SourceId::for_git(&Url::parse(url).unwrap(), GitReference::DefaultBranch).unwrap()
+    }
+
+    #[test]
+    fn git_snapshot_identity_preserves_transport_and_path() {
+        let repo = git_source("ssh://git@example.org/Org/Repo.git");
+        // Give the alias a distinct reference so SourceId interning keeps
+        // both transport URLs alive in this process.
+        let alias = SourceId::for_git(
+            &Url::parse("ssh://git@example.org/Org/Repo").unwrap(),
+            GitReference::Branch("main".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(repo.canonical_url(), alias.canonical_url());
+        assert_ne!(identity(&repo), identity(&alias));
+
+        for remote in [
+            "ssh://git@example.org/Org/Repo.git",
+            "ssh://example.org/Org/Repo.git",
+            "ssh://git@example.org:2222/Org/Repo.git",
+            "ssh://git@mirror.example.org/Org/Repo.git",
+            "ssh://git@example.org/org/repo.git",
+            "https://example.org/Org/Repo.git",
+        ] {
+            assert_eq!(identity(&git_source(remote)), Some(remote));
+        }
+    }
+
+    #[test]
+    fn git_snapshot_rejects_private_urls() {
+        for remote in [
+            "https://git@example.org/repo",
+            "https://token@example.org/repo",
+            "ssh://token@example.org/repo",
+            "ssh://g%69t@example.org/repo",
+            "ssh://git:password@example.org/repo",
+            "ssh://git@example.org/repo?token",
+            "ssh://git@example.org/repo#token",
+        ] {
+            let registry = SourceId::for_registry(&Url::parse(remote).unwrap()).unwrap();
+            assert!(identity(&registry).is_none());
+            assert!(identity(&git_source(remote)).is_none());
+        }
+        let ssh = Url::parse("ssh://git@example.org/repo").unwrap();
+        assert!(identity(&SourceId::for_registry(&ssh).unwrap()).is_none());
     }
 }
