@@ -2393,6 +2393,22 @@ Pass `-Zbuild-cache-script` before a Cargo alias or invoke the built-in
 command directly. A workspace can define aliases, so Cargo rejects this
 option when it appears in the expanded command.
 
+### Choosing a trust boundary
+
+A shared cache allows its writers to supply code to every reader.
+For example, a pull request that runs arbitrary build scripts can also
+modify files writable by that job. Give untrusted jobs separate Cargo
+homes and separate destinations from release builds. Protect the socket,
+provider executable and any configuration it reads. A read-only service
+limits what a client can publish, but readers still trust every writer.
+
+Use the [storage settings](config.md#storage) to choose a destination.
+Avoid setting a destination globally if some projects contain private
+source or generated data. Offline mode still permits directory sharing.
+To stop sharing entirely, remove the destination from user configuration
+and the environment. Before reusing a Cargo home, remember that selecting
+the original destination again can replay pending uploads.
+
 ### Sharing compiled libraries through a directory
 
 Set `storage.dir` in your Cargo home configuration, with `--config`, or
