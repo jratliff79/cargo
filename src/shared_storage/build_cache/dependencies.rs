@@ -28,7 +28,7 @@ pub(super) fn producers<'a>(runner: &'a BuildRunner<'_, '_>, unit: &Unit) -> Opt
             if dep.mode.is_run_custom_build() {
                 // The script has already executed. Its executable and build
                 // dependencies are not linked into the consuming product.
-                if parent != unit && !unit.target.is_custom_build() {
+                if parent != unit && !unit.target.is_custom_build() && !unit.target.proc_macro() {
                     return None;
                 }
                 producers.push(dep);

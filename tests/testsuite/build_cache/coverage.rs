@@ -918,3 +918,46 @@ fn explain_host_link_eligibility() {
         .with_stderr_contains("[..]build cache eligible[..]key=[..]package=base[..]")
         .run();
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn macro_tracks_script_outputs_below_helpers() {
+    for (root, value) in [("producer", 42), ("consumer", 42), ("changed", 17)] {
+        let p = macro_project(root, 42);
+        p.change_file("mid/src/lib.rs", "pub fn value()->u32 { leaf::value!() }");
+        p.change_file(
+            "base/build.rs",
+            r#"
+            fn main() {
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::write(out.join("value"), std::env::var("VALUE").unwrap()).unwrap();
+            }
+        "#,
+        );
+        p.change_file(
+            "base/src/lib.rs",
+            r#"pub fn value() -> u32 {
+            include_str!(concat!(env!("OUT_DIR"), "/value")).parse().unwrap()
+        }"#,
+        );
+        p.change_file(
+            "helper/build.rs",
+            r#"fn main(){ println!("cargo:rustc-cfg=helper"); }"#,
+        );
+        let mut cmd = p.cargo("build -v -Zbuild-cache --config profile.dev.debug=false");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
+            .env("VALUE", value.to_string());
+        if root == "consumer" {
+            cmd.with_stderr_does_not_contain(LEAF);
+        } else {
+            cmd.with_stderr_contains(LEAF);
+        }
+        cmd.with_stderr_contains(MID)
+            .with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]")
+            .run();
+        p.process(p.bin("app"))
+            .with_stdout_data(&format!("{value} [ROOT]/{root}\n"))
+            .run();
+    }
+}

@@ -318,7 +318,8 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     if unit.pkg.manifest().links().is_some() {
         return Err(Bypass::NativeLinks);
     }
-    if dependencies::producers(runner, unit).is_none() {
+    // Host links have already validated every producer in classify.
+    if product == Product::Library && dependencies::producers(runner, unit).is_none() {
         return Err(Bypass::Dependencies);
     }
     if compiler.wrapper.is_some() || compiler.workspace_wrapper.is_some() {
