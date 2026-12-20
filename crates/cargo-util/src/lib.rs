@@ -7,7 +7,7 @@
 #![allow(clippy::disallowed_methods)]
 
 pub use du::du;
-pub use process_builder::{ExecStats, ProcessBuilder, Stdio};
+pub use process_builder::{CpuTime, ExecStats, ProcessBuilder, Stdio};
 pub use process_error::{ProcessError, exit_status_to_string, is_simple_exit_code};
 pub use sha256::Sha256;
 

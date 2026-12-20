@@ -190,6 +190,8 @@ impl Measurement {
                 command_us: self.timings.command_us.get() as u64,
                 record_us: self.timings.record_us.get() as u64,
                 peak_rss: stats.peak_rss,
+                cpu_user_us: stats.cpu.map(|cpu| micros(cpu.user)),
+                cpu_system_us: stats.cpu.map(|cpu| micros(cpu.system)),
             })));
         }
         let Some(report) = &self.report else { return };
@@ -207,6 +209,7 @@ impl Measurement {
             totals.job_us += elapsed;
             totals.decision_us += duration.as_micros();
         }
+        let stats = self.stats.get();
         tracing::debug!(target: "cargo::build_cache_report", "build-cache-unit-v1 {}",
         serde_json::json!({
             "identity": self.identity,
@@ -216,6 +219,9 @@ impl Measurement {
             "job_us": elapsed,
             "decision_us": duration.as_micros(),
             "success": success,
+            "peak_rss": stats.peak_rss,
+            "cpu_user_us": stats.cpu.map(|cpu|cpu.user.as_micros()),
+            "cpu_system_us": stats.cpu.map(|cpu|cpu.system.as_micros()),
         }));
     }
 }

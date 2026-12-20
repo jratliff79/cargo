@@ -53,6 +53,8 @@ pub(crate) struct UnitRecord {
     pub command_us: u64,
     pub record_us: u64,
     pub peak_rss: Option<u64>,
+    pub cpu_user_us: Option<u64>,
+    pub cpu_system_us: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]

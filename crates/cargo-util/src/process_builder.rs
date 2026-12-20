@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::iter::once;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Output};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use jobserver::Client;
@@ -22,6 +23,18 @@ use crate::read2;
 pub struct ExecStats {
     /// Peak resident set size of the process, in bytes.
     pub peak_rss: Option<u64>,
+    /// CPU usage reported by the operating system, if available.
+    pub cpu: Option<CpuTime>,
+}
+
+/// CPU time charged to a child process. On Unix this can include time
+/// charged to descendants reaped by the child.
+#[derive(Clone, Copy, Debug)]
+pub struct CpuTime {
+    /// Time spent executing in user mode.
+    pub user: Duration,
+    /// Time spent executing in kernel mode.
+    pub system: Duration,
 }
 
 /// A builder object for an external process, similar to [`std::process::Command`].
@@ -462,9 +475,9 @@ impl ProcessBuilder {
                 *pos = 0;
             })?;
             let status = if capture_rusage {
-                imp::wait_with_peak_rss(child)
+                imp::wait_with_stats(child)
             } else {
-                child.wait().map(|status| (status, None))
+                child.wait().map(|status| (status, ExecStats::default()))
             };
             if let Some(argfile) = argfile {
                 close_tempfile_and_log_error(argfile);
@@ -473,8 +486,8 @@ impl ProcessBuilder {
         })()
         .with_context(|| ProcessError::could_not_execute(self));
 
-        let (status, peak_rss) = match wait_result {
-            Ok((status, peak_rss)) => (status, peak_rss),
+        let (status, stats) = match wait_result {
+            Ok(result) => result,
             // The process may have failed to spawn.
             Err(e) => return (ExecStats::default(), Err(e)),
         };
@@ -505,7 +518,6 @@ impl ProcessBuilder {
             }
         };
 
-        let stats = ExecStats { peak_rss };
         (stats, result.map(|()| output))
     }
 
@@ -667,7 +679,9 @@ mod imp {
 
     use anyhow::Result;
 
-    use super::{ProcessBuilder, ProcessError, close_tempfile_and_log_error, debug_force_argfile};
+    use super::{
+        ExecStats, ProcessBuilder, ProcessError, close_tempfile_and_log_error, debug_force_argfile,
+    };
 
     pub fn exec_replace(process_builder: &ProcessBuilder) -> Result<()> {
         let mut error;
@@ -700,15 +714,15 @@ mod imp {
         err.raw_os_error() == Some(libc::E2BIG)
     }
 
-    /// Waits for `child` to exit, returning its exit status and the peak rss (in bytes).
+    /// Waits for `child` to exit, returning its exit status and resource usage.
     ///
-    /// Use `wait4` to read `rusage.ru_maxrss` (the kernel's exact high-water mark),
+    /// Use `wait4` to read peak memory and CPU time,
     /// instead of the plain `waitpid` that [`std::process::Child::wait`] performs,
     /// which discards the `rusage`.
     #[cfg(not(any(target_os = "solaris", target_os = "illumos")))]
-    pub fn wait_with_peak_rss(
-        mut child: std::process::Child,
-    ) -> io::Result<(ExitStatus, Option<u64>)> {
+    pub fn wait_with_stats(mut child: std::process::Child) -> io::Result<(ExitStatus, ExecStats)> {
+        use super::{CpuTime, Duration};
+
         let pid = child.id() as libc::pid_t;
         let mut status: libc::c_int = 0;
         // SAFETY: All rusage fields are safe to be initialized to zeroes (structs with i64 fields).
@@ -725,7 +739,7 @@ mod imp {
                 tracing::error!(
                     "Unexpected error while waiting for process `{pid}` to finish. {err}"
                 );
-                return child.wait().map(|status| (status, None));
+                return child.wait().map(|status| (status, ExecStats::default()));
             }
             break;
         }
@@ -740,15 +754,22 @@ mod imp {
         };
         // We already reaped the child via `wait4`; `Child`'s `Drop` on Unix does
         // not wait, so simply dropping it here does not double-reap.
-        Ok((ExitStatus::from_raw(status), Some(peak)))
+        let duration =
+            |time: libc::timeval| Duration::new(time.tv_sec as u64, time.tv_usec as u32 * 1_000);
+        let stats = ExecStats {
+            peak_rss: Some(peak),
+            cpu: Some(CpuTime {
+                user: duration(usage.ru_utime),
+                system: duration(usage.ru_stime),
+            }),
+        };
+        Ok((ExitStatus::from_raw(status), stats))
     }
 
     /// Regular wait logic since Solaris/Illumos do not support `wait4`.
     #[cfg(any(target_os = "solaris", target_os = "illumos"))]
-    pub fn wait_with_peak_rss(
-        mut child: std::process::Child,
-    ) -> io::Result<(ExitStatus, Option<u64>)> {
-        child.wait().map(|status| (status, None))
+    pub fn wait_with_stats(mut child: std::process::Child) -> io::Result<(ExitStatus, ExecStats)> {
+        child.wait().map(|status| (status, ExecStats::default()))
     }
 }
 
@@ -762,7 +783,7 @@ mod imp {
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
     use windows_sys::core::BOOL;
 
-    use super::{ProcessBuilder, ProcessError};
+    use super::{CpuTime, Duration, ExecStats, ProcessBuilder, ProcessError};
 
     unsafe extern "system" fn ctrlc_handler(_: u32) -> BOOL {
         // Do nothing; let the child process handle it.
@@ -785,9 +806,7 @@ mod imp {
         err.raw_os_error() == Some(ERROR_FILENAME_EXCED_RANGE as i32)
     }
 
-    pub fn wait_with_peak_rss(
-        mut child: std::process::Child,
-    ) -> io::Result<(ExitStatus, Option<u64>)> {
+    pub fn wait_with_stats(mut child: std::process::Child) -> io::Result<(ExitStatus, ExecStats)> {
         use std::os::windows::io::AsRawHandle;
 
         use windows_sys::Win32::System::ProcessStatus::{
@@ -798,15 +817,45 @@ mod imp {
         // SAFETY: All PROCESS_MEMORY_COUNTERS fields are safe to zero-initialize (plain integers).
         let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
         counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let handle = child.as_raw_handle();
         // SAFETY: The handle is valid (owned by the not-yet-dropped `child`), `counters` is
         // initialized, and `cb` is set to its size as `GetProcessMemoryInfo` requires.
-        if unsafe { GetProcessMemoryInfo(child.as_raw_handle() as _, &mut counters, counters.cb) }
-            != 0
-        {
-            Ok((status, Some(counters.PeakWorkingSetSize as u64)))
-        } else {
-            Ok((status, None))
+        let peak_rss = (unsafe { GetProcessMemoryInfo(handle, &mut counters, counters.cb) } != 0)
+            .then_some(counters.PeakWorkingSetSize as u64);
+        let cpu = process_cpu_time(&child);
+        Ok((status, ExecStats { peak_rss, cpu }))
+    }
+
+    fn process_cpu_time(child: &std::process::Child) -> Option<CpuTime> {
+        use std::os::windows::io::AsRawHandle;
+
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetProcessTimes;
+
+        // FILETIME counts 100-nanosecond intervals.
+        fn duration(time: FILETIME) -> Duration {
+            let ticks = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+            Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100)
         }
+
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: The child owns the handle and all output pointers are valid.
+        let ok = unsafe {
+            GetProcessTimes(
+                child.as_raw_handle(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        (ok != 0).then(|| CpuTime {
+            user: duration(user),
+            system: duration(kernel),
+        })
     }
 }
 
@@ -815,6 +864,23 @@ mod tests {
     use std::fs;
 
     use super::ProcessBuilder;
+
+    #[test]
+    #[cfg(not(any(target_os = "solaris", target_os = "illumos")))]
+    fn process_cpu_time() {
+        // Running the test harness with --list avoids relying on external commands.
+        let mut cmd = ProcessBuilder::new(std::env::current_exe().unwrap());
+        cmd.arg("--list");
+        let run = |capture| {
+            let (stats, result) =
+                cmd.exec_with_streaming(&mut |_| Ok(()), &mut |_| Ok(()), false, capture);
+            result.unwrap();
+            stats
+        };
+        assert!(run(false).cpu.is_none());
+        // A short-lived process can legitimately report zero for both counters.
+        assert!(run(true).cpu.is_some());
+    }
 
     #[test]
     fn argfile_build_succeeds() {

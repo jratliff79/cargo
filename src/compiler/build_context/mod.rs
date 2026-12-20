@@ -164,7 +164,7 @@ impl<'a, 'gctx> BuildContext<'a, 'gctx> {
         self.extra_compiler_args.get(unit)
     }
 
-    /// Whether to measure the peak memory usage (rusage) of build unit processes.
+    /// Whether the build logger needs process resource usage.
     pub fn capture_rusage(&self) -> bool {
         self.logger.is_some()
     }

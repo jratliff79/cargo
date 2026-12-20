@@ -412,10 +412,17 @@ fn cache_report_distinguishes_local_freshness_from_installed_results() {
         let timings = &units[0]["timings"];
         assert!(timings["request_us"].is_number());
         if expected == "installed" {
+            for field in ["cpu_user_us", "cpu_system_us", "peak_rss"] {
+                assert!(units[0].get(field).unwrap().is_null());
+            }
             assert_eq!(timings["command_us"], 0);
             assert_eq!(timings["record_us"], 0);
             assert!(timings["restore_us"].as_u64().unwrap() > 0);
         } else {
+            #[cfg(not(any(target_os = "solaris", target_os = "illumos")))]
+            for field in ["cpu_user_us", "cpu_system_us", "peak_rss"] {
+                assert!(units[0][field].is_u64(), "{stderr}");
+            }
             assert_eq!(units[0]["publication"], "local");
             assert_eq!(units[0]["decision"]["reason"], "empty-index");
             assert!(timings["command_us"].as_u64().unwrap() > 0);
@@ -498,4 +505,53 @@ fn project_configuration_cannot_enable_cache_history() {
         .with_stderr_contains("[ERROR] storage.history must be configured by the user")
         .run();
     assert!(!cargo_test_support::paths::log_dir().join("cache").exists());
+}
+
+#[cfg(not(any(target_os = "solaris", target_os = "illumos")))]
+#[cargo_test]
+fn cache_report_measures_failed_build_script() {
+    let p = project()
+        .file("src/lib.rs", "")
+        .file("build.rs", "fn main() { std::process::exit(1); }")
+        .build();
+    let output = p
+        .cargo("build -Zbuild-cache")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .env("CARGO_LOG", "cargo::build_cache_report=debug")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] failed to run custom build command for [..]")
+        .run();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let script = stderr
+        .lines()
+        .filter_map(|line| line.split_once("build-cache-unit-v1 "))
+        .map(|(_, json)| serde_json::from_str::<serde_json::Value>(json).unwrap())
+        .find(|unit| unit["identity"]["mode"] == "run-custom-build")
+        .unwrap();
+    assert_eq!(script["success"], false);
+    assert!(script["cpu_user_us"].is_u64());
+    assert!(script["cpu_system_us"].is_u64());
+}
+
+#[cargo_test]
+fn cache_history_times_documentation_commands() {
+    let p = project().file("src/lib.rs", "").build();
+    p.cargo("doc -Zbuild-analysis")
+        .masquerade_as_nightly_cargo(&["build-analysis"])
+        .args(&["--config", "storage.history=true"])
+        .run();
+    let path = std::fs::read_dir(cargo_test_support::paths::log_dir().join("cache"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let unit = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|event| event["mode"] == "doc")
+        .unwrap();
+    assert!(unit["command_us"].as_u64().unwrap() > 0);
+    assert_eq!(unit["decision"]["outcome"], "bypass");
 }

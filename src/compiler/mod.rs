@@ -146,8 +146,8 @@ pub trait Executor: Send + Sync + 'static {
     /// In case of an `Err`, Cargo will not continue with the build process for
     /// this package.
     ///
-    /// When `capture_rusage` is set, the returned [`ExecStats`] hold the peak
-    /// memory of the invocation (for `--timings`), even when it failed.
+    /// When `capture_rusage` is set, the returned [`ExecStats`] include available
+    /// CPU and peak memory measurements, even when the invocation failed.
     fn exec(
         &self,
         cmd: &ProcessBuilder,
@@ -802,7 +802,7 @@ fn rustc(
                     &mut output_options,
                 )
             },
-            capture_rusage,
+            capture_rusage || state.measurement.is_some(),
         );
         drop(command);
         let result = result
@@ -833,9 +833,7 @@ fn rustc(
                 format!("could not compile {name}{errors}{warnings}")
             });
 
-        if let Some(peak_memory) = stats.peak_rss {
-            state.peak_memory(peak_memory);
-        }
+        state.record_stats(stats);
 
         if let Err(e) = result {
             if let Some(diagnostic) = failed_scrape_diagnostic {
@@ -1469,6 +1467,14 @@ fn rustdoc(
         state.running(&rustdoc);
         let timestamp = paths::set_invocation_time(&timestamp_file)?;
 
+        let command = state.measurement.as_ref().map(|r| {
+            use crate::shared_storage::build_cache::{
+                Bypass,
+                report::{Decision, timer},
+            };
+            r.decide(Decision::Bypass(Bypass::UnsupportedCommand));
+            timer(&r.timings.command_us)
+        });
         let (stats, result) = rustdoc.exec_with_streaming(
             &mut |line| on_stdout_line(state, line, package_id, &target),
             &mut |line| {
@@ -1482,15 +1488,14 @@ fn rustdoc(
                 )
             },
             false,
-            capture_rusage,
+            capture_rusage || state.measurement.is_some(),
         );
+        drop(command);
         let result = result
             .map_err(verbose_if_simple_exit_code)
             .with_context(|| format!("could not document `{}`", name));
 
-        if let Some(peak_memory) = stats.peak_rss {
-            state.peak_memory(peak_memory);
-        }
+        state.record_stats(stats);
 
         if let Err(e) = result {
             if let Some(diagnostic) = failed_scrape_diagnostic {

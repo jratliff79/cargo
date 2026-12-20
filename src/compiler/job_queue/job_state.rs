@@ -5,7 +5,7 @@ use std::marker;
 use std::mem::DropGuard;
 use std::sync::Arc;
 
-use cargo_util::ProcessBuilder;
+use cargo_util::{ExecStats, ProcessBuilder};
 
 use super::{Artifact, DiagDedupe, JobId, Message, ReadyJob};
 use crate::CargoResult;
@@ -173,10 +173,15 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         self.messages.push(Message::SectionTiming(self.id, section));
     }
 
-    /// Reports the peak resident set size (in bytes) of this unit's process,
-    /// for the `--timings` report.
-    pub fn peak_memory(&self, bytes: u64) {
-        self.messages.push(Message::PeakMemory(self.id, bytes));
+    /// Retain process statistics for the job report and forward peak memory
+    /// to the timings collector.
+    pub fn record_stats(&self, stats: ExecStats) {
+        if let Some(measurement) = &self.measurement {
+            measurement.stats.set(stats);
+        }
+        if let Some(bytes) = stats.peak_rss {
+            self.messages.push(Message::PeakMemory(self.id, bytes));
+        }
     }
 
     /// Drives a [`ReadyJob`] to finish. This ensures that a [`Message::Finish`] is

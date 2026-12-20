@@ -2500,6 +2500,14 @@ installation, `command_us` covers compiler or script execution, and
 Background transfers overlap jobs. Use the separate storage summary for
 worker totals because several units can share a transfer.
 
+`cpu_user_us` and `cpu_system_us` give CPU time in microseconds spent in
+user and kernel mode by the command. Multiple threads can accumulate
+more CPU time than the elapsed `command_us`. On Unix, usage can include
+descendants the command waited for. Windows counts only the command
+process. `peak_rss` gives peak resident memory in bytes. These fields
+are null when no process ran or the operating system supplied no
+measurement. A measured CPU time of zero is valid for short commands.
+
 `publication` reports local publication (`local`), submission to the storage
 worker (`submitted`), or a reason Cargo could not record or publish an
 eligible result, such as `embedded-path`, `unverified-input` or
