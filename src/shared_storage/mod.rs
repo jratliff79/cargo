@@ -7,6 +7,7 @@
 //! Older collectors ignore this version directory. Keep the old data separate
 //! since those collectors do not honor the lock.
 
+pub(crate) mod analysis;
 pub(crate) mod build_cache;
 pub(crate) mod keys;
 pub(crate) mod layout;

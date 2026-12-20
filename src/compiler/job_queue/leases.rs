@@ -20,7 +20,7 @@ const MAX_DELAY: Duration = Duration::from_millis(80);
 
 pub(super) struct Wait {
     hint: Option<lease::Hint>,
-    start: Instant,
+    pub(super) start: Instant,
     delay: Duration,
 }
 

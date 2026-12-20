@@ -317,9 +317,10 @@ impl UnitCache {
 
 /// The first rule that excludes a unit. Avoid logging the command,
 /// source paths or inherited environment when explaining a bypass.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Bypass {
+    CacheDisabled,
     AuxiliaryOutput,
     ScriptPolicy,
     RequestRejected,
@@ -625,10 +626,13 @@ pub(crate) struct Recipe {
 
 impl Recipe {
     pub(crate) fn prepare(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Self, Bypass> {
-        let cache = runner
-            .unit_cache
-            .clone()
-            .ok_or(Bypass::UnsupportedCommand)?;
+        let cache = runner.unit_cache.clone().ok_or_else(|| {
+            if runner.bcx.gctx.cli_unstable().build_cache {
+                Bypass::UnsupportedCommand
+            } else {
+                Bypass::CacheDisabled
+            }
+        })?;
         let lookup = lookup(runner, unit).and_then(|lookup| {
             Self::from_lookup(runner, unit, cache, lookup).ok_or(Bypass::OutputLayout)
         });
@@ -1436,7 +1440,7 @@ impl Request {
             )
     }
 
-    fn lookup(&self, cmd: &ProcessBuilder) -> Result<Manifest, Miss> {
+    fn lookup(&self, cmd: &ProcessBuilder) -> Result<Matched, Miss> {
         let mut reason = Miss::EmptyIndex;
         let store = &self.recipe.cache.store;
         for candidate in store.read_index(self.recipe.key).candidates {
@@ -1464,7 +1468,10 @@ impl Request {
                 && manifest.inputs == candidate.files
                 && manifest.env == candidate.env
             {
-                return Ok(manifest);
+                return Ok(Matched {
+                    entry: candidate.entry,
+                    manifest,
+                });
             }
         }
         tracing::trace!(key = %self.recipe.key, "build cache miss");
@@ -1615,7 +1622,16 @@ pub(crate) struct Publication {
     candidate: Candidate,
 }
 
+struct Matched {
+    entry: ContentHash,
+    manifest: Manifest,
+}
+
 impl Publication {
+    pub(crate) fn entry(&self) -> ContentHash {
+        self.candidate.entry
+    }
+
     pub(crate) fn publish(self) -> PublicationStatus {
         let upload = self
             .cache

@@ -5,11 +5,16 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use super::super::{
+    analysis::{Event, Sink, UnitRecord, micros},
+    keys::ContentHash,
+};
+use cargo_util::ExecStats;
+use serde::{Deserialize, Serialize};
 
 use super::{BuildRunner, Bypass, Unit};
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(tag = "outcome", content = "reason", rename_all = "kebab-case")]
 pub(crate) enum Decision {
     Fresh,
@@ -19,7 +24,7 @@ pub(crate) enum Decision {
     Undecided,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Miss {
     Pipelined,
@@ -32,7 +37,7 @@ pub(crate) enum Miss {
     StageError,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum PublicationStatus {
     Diagnostics,
@@ -89,8 +94,17 @@ impl Drop for Report {
 }
 
 pub(crate) struct Measurement {
-    report: Arc<Report>,
-    identity: serde_json::Value,
+    report: Option<Arc<Report>>,
+    observer: Option<Sink>,
+    pub(crate) stats: Cell<ExecStats>,
+    pub(crate) entry: Cell<Option<ContentHash>>,
+    pub(crate) restored_bytes: Cell<u64>,
+    pub(crate) metadata: Cell<Option<Duration>>,
+    lease_wait: Duration,
+    unit: u64,
+    package: crate::workspace::PackageId,
+    mode: crate::compiler::CompileMode,
+    identity: Option<serde_json::Value>,
     start: Instant,
     decision: Cell<Option<(Decision, Duration)>>,
     pub(crate) timings: Timings,
@@ -98,23 +112,51 @@ pub(crate) struct Measurement {
 }
 
 impl Measurement {
-    pub(crate) fn start(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Box<Self>> {
+    pub(crate) fn start(
+        runner: &BuildRunner<'_, '_>,
+        unit: &Unit,
+        lease_start: Option<Instant>,
+    ) -> Option<Box<Self>> {
+        let report = runner
+            .unit_cache
+            .as_ref()
+            .and_then(|cache| cache.report.clone());
+        let observer = runner.bcx.gctx.cache_observer().cloned();
+        if report.is_none() && observer.is_none() {
+            return None;
+        }
+
         Some(Box::new(Self {
-            report: runner.unit_cache.as_ref()?.report.clone()?,
-            identity: serde_json::json!({
-                "unit": runner.bcx.unit_to_index[unit].0,
-                "package": unit.pkg.name().as_str(),
-                "version": unit.pkg.version(),
-                "target": unit.target.name(),
-                "kind": unit.target.kind(),
-                "mode": unit.mode,
-                "test": unit.mode.is_rustc_test(),
+            unit: runner.bcx.unit_to_index[unit].0,
+            package: unit.pkg.package_id(),
+            mode: unit.mode,
+            observer,
+            stats: Cell::default(),
+            entry: Cell::default(),
+            restored_bytes: Cell::default(),
+            metadata: Cell::default(),
+            lease_wait: lease_start.map_or(Duration::ZERO, |s| s.elapsed()),
+            identity: report.as_ref().map(|_| {
+                serde_json::json!({
+                    "unit": runner.bcx.unit_to_index[unit].0,
+                    "package": unit.pkg.name().as_str(),
+                    "version": unit.pkg.version(),
+                    "target": unit.target.name(),
+                    "kind": unit.target.kind(),
+                    "mode": unit.mode,
+                    "test": unit.mode.is_rustc_test(),
+                })
             }),
+            report,
             start: Instant::now(),
             decision: Cell::new(None),
             timings: Timings::default(),
             publication: Cell::new(None),
         }))
+    }
+
+    pub(crate) fn metadata_ready(&self) {
+        self.metadata.set(Some(self.start.elapsed()));
     }
 
     pub(crate) fn decide(&self, decision: Decision) {
@@ -127,6 +169,30 @@ impl Measurement {
             .decision
             .get()
             .unwrap_or((Decision::Undecided, Duration::ZERO));
+        if let Some(sink) = &self.observer {
+            let stats = self.stats.get();
+            sink.send(Event::Unit(Box::new(UnitRecord {
+                unit: self.unit,
+                package: format!("{}@{}", self.package.name(), self.package.version()),
+                mode: self.mode,
+                decision,
+                publication: self.publication.get(),
+                entry: self.entry.get(),
+                restored_bytes: self.restored_bytes.get(),
+                success,
+                start_us: sink.offset(self.start),
+                job_us: elapsed as u64,
+                metadata_us: self.metadata.get().map(micros),
+                decision_us: micros(duration),
+                lease_wait_us: micros(self.lease_wait),
+                request_us: self.timings.request_us.get() as u64,
+                restore_us: self.timings.restore_us.get() as u64,
+                command_us: self.timings.command_us.get() as u64,
+                record_us: self.timings.record_us.get() as u64,
+                peak_rss: stats.peak_rss,
+            })));
+        }
+        let Some(report) = &self.report else { return };
         let outcome = match decision {
             Decision::Fresh => "fresh",
             Decision::Bypass(_) => "bypass",
@@ -135,7 +201,7 @@ impl Measurement {
             Decision::Undecided => "undecided",
         };
         {
-            let mut report = self.report.0.lock().unwrap();
+            let mut report = report.0.lock().unwrap();
             let totals = report.entry(outcome).or_default();
             totals.jobs += 1;
             totals.job_us += elapsed;

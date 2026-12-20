@@ -64,7 +64,9 @@ fn main() {
     };
 
     let publication = gctx.finish_source_cache().map_err(CliError::from);
-    match result.and(publication) {
+    let result = result.and(publication);
+    gctx.finish_cache_analysis(result.is_ok());
+    match result {
         Err(e) => cargo::exit_with_error(e, &mut *gctx.shell()),
         Ok(()) => {}
     }

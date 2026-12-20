@@ -460,6 +460,13 @@ struct Ready {
 
 impl Ready {
     fn import(self, store: &Store) {
+        let entries = store.observer.as_ref().map(|_| {
+            self.index
+                .candidates
+                .iter()
+                .map(|c| c.entry)
+                .collect::<Vec<_>>()
+        });
         if store
             .edit_index(self.key, |local| {
                 self.index.merge_newer_with_limit(local, MAX_CANDIDATES)
@@ -468,6 +475,11 @@ impl Ready {
         {
             tracing::debug!(key = %self.key, "could not import shared storage index");
         } else {
+            if let (Some(sink), Some(entries)) = (&store.observer, entries) {
+                for entry in entries {
+                    sink.send(crate::shared_storage::analysis::Event::Imported { entry });
+                }
+            }
             tracing::trace!(key = %self.key, "storage index imported");
         }
     }
@@ -727,6 +739,7 @@ impl Tier for Transfer<'_> {
 }
 
 pub(crate) struct Persistence {
+    observer: Option<crate::shared_storage::analysis::Sink>,
     prefetch_timeout: Duration,
     queue: Mutex<Option<SyncSender<Work>>>,
     consumers: OnceLock<Arc<Consumers>>,
@@ -786,6 +799,7 @@ impl Persistence {
         let stop = Arc::new(OnceLock::new());
         let cancelled = Arc::default();
         let reads = Arc::default();
+        let observer = store.observer.clone();
         let worker = Worker {
             reads: Arc::clone(&reads),
             store,
@@ -802,6 +816,7 @@ impl Persistence {
                 let _ = finish.send(totals);
             })?;
         Ok(Self {
+            observer,
             reads,
             prefetch_timeout,
             queue: Mutex::new(Some(tx)),
@@ -948,6 +963,17 @@ impl Persistence {
             .map_or(0, |queue| queue.pending.load(Ordering::Relaxed));
         let unqueued = self.unqueued.load(Ordering::Relaxed);
         tracing::debug!(?totals, pending, unqueued, elapsed = ?started.elapsed(), "storage flush");
+        if let Some(sink) = &self.observer {
+            sink.send(crate::shared_storage::analysis::Event::Transfer {
+                totals: totals
+                    .as_ref()
+                    .ok()
+                    .and_then(|v| serde_json::to_value(v).ok()),
+                pending,
+                unqueued,
+                flush_us: crate::shared_storage::analysis::micros(started.elapsed()),
+            });
+        }
         // Use a separate target so collecting counters doesn't require logs
         // that include paths, lookup keys or package names.
         tracing::debug!(

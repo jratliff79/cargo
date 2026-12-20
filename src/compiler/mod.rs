@@ -743,6 +743,10 @@ fn rustc(
             let staged = request.stage(&rustc, &rustc_dep_info_loc);
             let miss = match staged {
                 Ok(Restore::Staged(staged)) => {
+                    if let Some(report) = &state.measurement {
+                        report.entry.set(Some(staged.entry));
+                        report.restored_bytes.set(staged.bytes);
+                    }
                     let message = staged.install(&root, &dep_info_loc, translate, write_unremap)?;
                     paths::set_file_time_no_err(dep_info_loc, timestamp);
                     if let Some(line) = message {

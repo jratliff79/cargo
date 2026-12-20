@@ -2427,6 +2427,38 @@ even if a later step in the build fails.
 
 ### Measuring build cache effectiveness
 
+To record cache activity over several builds, enable local history in
+`$CARGO_HOME/config.toml` and pass `-Zbuild-analysis` to each command.
+History is off by default. Keep all `-Z` flags together after the command,
+for example `cargo +nightly build -Zbuild-analysis -Zbuild-cache`.
+The following settings can also come from the
+environment or `--config`. A project cannot enable recording for you.
+
+```toml
+[storage]
+history = true
+history-project = "editor"  # optional label shared by related checkouts
+history-max-days = 30
+history-max-mib = 128
+```
+
+The cache history in `$CARGO_HOME/log/cache` is separate from `build.analysis`.
+Each completed invocation records its command name, time, project label,
+hashed workspace root and machine class, package names and versions, job
+dependencies, decisions, timing, content digests and transfer counts.
+Treat this data as private. It omits arguments, source paths, environment
+values and diagnostics. It is never sent to a storage provider. Use a
+different project label for unrelated work. Remove the directory to
+clear history after closing Cargo.
+
+Cargo publishes each record on completion and removes old records to meet
+both limits. A full queue drops events and records the count. A failed
+writer or an oversized run can leave a gap. A forced termination can leave
+an unpublished temporary file. For `cargo run` recording ends before
+launching the application. For one-off diagnostics, use the tracing target
+below independently of history.
+
+
 Run a producer, a build in another checkout and a warm repeat with the
 same flags. Capture stderr separately for each invocation. For example:
 

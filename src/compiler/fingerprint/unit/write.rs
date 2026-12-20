@@ -203,6 +203,9 @@ impl InvalidatedUnit {
         };
         self.fingerprint_publisher.publish()?;
         if let Some(publication) = state.cache_publication.take() {
+            if let Some(report) = &state.measurement {
+                report.entry.set(Some(publication.entry()));
+            }
             let status = publication.publish();
             if let Some(report) = &state.measurement {
                 report.publication.set(Some(status));

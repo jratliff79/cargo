@@ -512,6 +512,12 @@ enum Message {
 
 impl<'gctx> JobQueue<'gctx> {
     pub fn new(bcx: &BuildContext<'_, 'gctx>) -> JobQueue<'gctx> {
+        if let Some(sink) = bcx.gctx.cache_observer() {
+            sink.send(crate::shared_storage::analysis::Event::Graph {
+                worktree: crate::util::short_hash(&bcx.ws.root()),
+                jobs: bcx.jobs(),
+            });
+        }
         JobQueue {
             queue: DependencyQueue::new(),
             counts: HashMap::default(),
@@ -599,6 +605,23 @@ impl<'gctx> JobQueue<'gctx> {
             }
         }
 
+        if let Some(sink) = build_runner.bcx.gctx.cache_observer() {
+            use crate::shared_storage::analysis::{Dependency, Event, Release};
+            let ids = &build_runner.bcx.unit_to_index;
+            sink.send(Event::Edges {
+                unit: ids[unit].0,
+                dependencies: queue_deps
+                    .iter()
+                    .map(|(dep, artifact)| Dependency {
+                        unit: ids[dep].0,
+                        release: match artifact {
+                            Artifact::Metadata => Release::Metadata,
+                            Artifact::All => Release::Finish,
+                        },
+                    })
+                    .collect(),
+            });
+        }
         // For now we use a fixed placeholder value for the cost of each unit, but
         // in the future this could be used to allow users to provide hints about
         // relative expected costs of units, or this could be automatically set in
@@ -996,7 +1019,14 @@ impl<'gctx> DrainState<'gctx> {
                     }
                 }
                 let job = prepared.admit(reservation)?;
-                self.run(id, unit, job, runner, scope)
+                self.run(
+                    id,
+                    unit,
+                    job,
+                    runner,
+                    scope,
+                    pending.lease_wait.map(|wait| wait.start),
+                )
             })();
             if let Err(error) = start {
                 self.active.remove(&id);
@@ -1622,6 +1652,7 @@ impl<'gctx> DrainState<'gctx> {
         job: ReadyJob,
         build_runner: &BuildRunner<'_, '_>,
         scope: &'s Scope<'s, '_>,
+        lease_start: Option<std::time::Instant>,
     ) -> CargoResult<()> {
         debug!("start {}: {:?}", id, unit);
         assert!(self.active.insert(id, unit.clone()).is_none());
@@ -1629,8 +1660,11 @@ impl<'gctx> DrainState<'gctx> {
         let build = matches!(job, ReadyJob::Build { .. });
         let rmeta_required = build_runner.rmeta_required(unit);
         let warning_handling = self.warning_handling;
-        let measurement =
-            crate::shared_storage::build_cache::report::Measurement::start(build_runner, unit);
+        let measurement = crate::shared_storage::build_cache::report::Measurement::start(
+            build_runner,
+            unit,
+            lease_start,
+        );
         let doit = move |diag_dedupe| {
             let mut state =
                 JobState::new(id, messages, diag_dedupe, rmeta_required, warning_handling);

@@ -59,6 +59,11 @@ struct Invocation {
     failures: usize,
 }
 
+enum Capture {
+    Stored,
+    AlreadyPending,
+}
+
 pub(crate) struct SourceCache {
     store: Arc<Store>,
     tier: Option<Persistence>,
@@ -78,6 +83,16 @@ impl SourceCache {
     /// Read a complete snapshot, bounded by the consumer's format limit.
     /// Missing or untrusted candidates leave ordinary fetching available.
     pub(crate) fn read(&self, key: LookupKey, limit: u64) -> Option<Vec<u8>> {
+        let result = self.lookup(key, limit);
+        if let Some(sink) = &self.store.observer {
+            sink.send(super::analysis::Event::Source {
+                bytes: result.as_ref().map(|bytes| bytes.len() as u64),
+            });
+        }
+        result
+    }
+
+    fn lookup(&self, key: LookupKey, limit: u64) -> Option<Vec<u8>> {
         if let Some(bytes) = self.read_local(key, limit) {
             return Some(bytes);
         }
@@ -121,13 +136,21 @@ impl SourceCache {
     }
 
     pub(crate) fn record(&self, key: LookupKey, data: &[u8]) {
-        if let Err(error) = self.capture(key, data) {
-            self.state.lock().unwrap().failures += 1;
-            tracing::debug!(%error, "could not capture source snapshot");
+        let bytes = match self.capture(key, data) {
+            Ok(Capture::AlreadyPending) => return,
+            Ok(Capture::Stored) => Some(data.len() as u64),
+            Err(error) => {
+                self.state.lock().unwrap().failures += 1;
+                tracing::debug!(%error,"could not capture source snapshot");
+                None
+            }
+        };
+        if let Some(sink) = &self.store.observer {
+            sink.send(super::analysis::Event::Capture { bytes });
         }
     }
 
-    fn capture(&self, key: LookupKey, data: &[u8]) -> CargoResult<()> {
+    fn capture(&self, key: LookupKey, data: &[u8]) -> CargoResult<Capture> {
         let hash = ContentHash::of_bytes(data);
         if self
             .state
@@ -137,7 +160,7 @@ impl SourceCache {
             .get(&key)
             .is_some_and(|c| c.request == Some(hash))
         {
-            return Ok(());
+            return Ok(Capture::AlreadyPending);
         }
         let mut staged = tempfile::NamedTempFile::new_in(&self.store.layout.staging)?;
         staged.write_all(data)?;
@@ -154,7 +177,7 @@ impl SourceCache {
             ..Candidate::unconditional(entry)
         };
         self.state.lock().unwrap().pending.insert(key, candidate);
-        Ok(())
+        Ok(Capture::Stored)
     }
 
     /// Let the source worker overlap the compiler worker as it drains its
@@ -230,6 +253,23 @@ mod tests {
     use super::*;
     use crate::workspace::GitReference;
     use url::Url;
+
+    #[test]
+    fn count_each_pending_snapshot_once() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = SourceCache {
+            store: Arc::new(Store::open(root.path()).unwrap()),
+            tier: None,
+            state: Mutex::default(),
+        };
+        let key = key("test", &["one"]);
+        assert!(matches!(cache.capture(key, b"a"), Ok(Capture::Stored)));
+        assert!(matches!(
+            cache.capture(key, b"a"),
+            Ok(Capture::AlreadyPending)
+        ));
+        assert!(matches!(cache.capture(key, b"b"), Ok(Capture::Stored)));
+    }
 
     fn git_source(url: &str) -> SourceId {
         SourceId::for_git(&Url::parse(url).unwrap(), GitReference::DefaultBranch).unwrap()

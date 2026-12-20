@@ -442,3 +442,60 @@ fn cache_report_distinguishes_local_freshness_from_installed_results() {
         .with_stderr_contains(r#"[..]build-cache-summary-v1 [..]"fresh":[..]"jobs":2[..]"#)
         .run();
 }
+
+#[cargo_test]
+fn cache_history_is_explicit_and_omits_private_build_inputs() {
+    let p = project()
+        .at("sensitive-directory")
+        .file("src/main.rs", "fn main(){panic!()}")
+        .build();
+    let dir = cargo_test_support::paths::log_dir().join("cache");
+    p.cargo("check -Zbuild-analysis")
+        .masquerade_as_nightly_cargo(&["build-analysis"])
+        .run();
+    assert!(!dir.exists());
+    p.cargo("check -Zbuild-analysis")
+        .masquerade_as_nightly_cargo(&["build-analysis"])
+        .args(&["--config", "storage.history=true"])
+        .env("RUSTFLAGS", "--cfg private_command_flag")
+        .env("SECRET", "private_environment_value")
+        .run();
+    let files: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+    assert_eq!(files.len(), 1);
+    let path = files[0].as_ref().unwrap().path();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+    }
+    let run = std::fs::read_to_string(path).unwrap();
+    for secret in [
+        "sensitive-directory",
+        "private_command_flag",
+        "private_environment_value",
+    ] {
+        assert!(!run.contains(secret));
+    }
+    let events = run
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(events[0]["schema"], 1);
+    assert_eq!(events.last().unwrap()["event"], "end");
+    assert_eq!(events.last().unwrap()["success"], true);
+    assert!(events.iter().any(|event| event["event"] == "unit"));
+}
+
+#[cargo_test]
+fn project_configuration_cannot_enable_cache_history() {
+    let p = project()
+        .file("src/lib.rs", "")
+        .file(".cargo/config.toml", "[storage]\nhistory=true")
+        .build();
+    p.cargo("check -Zbuild-analysis")
+        .masquerade_as_nightly_cargo(&["build-analysis"])
+        .with_status(101)
+        .with_stderr_contains("[ERROR] storage.history must be configured by the user")
+        .run();
+    assert!(!cargo_test_support::paths::log_dir().join("cache").exists());
+}

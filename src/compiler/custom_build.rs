@@ -380,7 +380,13 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
         report::{Decision, Miss, PublicationStatus, timer},
     };
     let recipe = crate::shared_storage::build_cache::script::Recipe::prepare(build_runner, unit)
-        .ok_or(Bypass::ScriptPolicy);
+        .ok_or_else(|| {
+            if bcx.gctx.cli_unstable().build_cache {
+                Bypass::ScriptPolicy
+            } else {
+                Bypass::CacheDisabled
+            }
+        });
     let dependencies = build_runner.unit_deps(unit);
     let build_script_unit = build_script_unit(build_runner, unit);
     let script_dir = build_runner.files().build_script_dir(build_script_unit);
@@ -666,6 +672,10 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                         timestamp,
                     )?;
                     staged.install(&script_out_dir, &run_files.root)?;
+                    if let Some(report) = &state.measurement {
+                        report.entry.set(Some(staged.entry));
+                        report.restored_bytes.set(staged.bytes);
+                    }
                     request.outcomes().hit(state.measurement.as_deref());
                     tracing::trace!(%id, "restored cached build script");
                     if extra_verbose {

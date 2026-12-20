@@ -162,6 +162,9 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         if self.metadata.replace(MetadataState::Reported) == MetadataState::Reported {
             return;
         }
+        if let Some(report) = &self.measurement {
+            report.metadata_ready();
+        }
         self.messages
             .push(Message::Finish(self.id, Artifact::Metadata, Ok(None)));
     }

@@ -97,6 +97,7 @@ pub fn main(gctx: &mut GlobalContext) -> CliResult {
             Some(&exec),
         )?;
         super::init_git();
+        gctx.start_cache_analysis(cmd)?;
 
         exec.exec(gctx, subcommand_args)?;
     }

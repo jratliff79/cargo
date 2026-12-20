@@ -236,6 +236,7 @@ pub struct GlobalContext {
     pub nightly_features_allowed: bool,
     /// `WorkspaceRootConfigs` that have been found
     ws_roots: Mutex<HashMap<PathBuf, WorkspaceRootConfig>>,
+    pub(crate) cache_analysis: Option<crate::shared_storage::analysis::Session>,
     source_cache: OnceLock<Option<crate::shared_storage::source::SourceCache>>,
     publication_waited: Mutex<Duration>,
     shared_store: OnceLock<Option<Arc<crate::shared_storage::store::Store>>>,
@@ -352,6 +353,7 @@ impl GlobalContext {
             env_config: Default::default(),
             nightly_features_allowed: matches!(&*features::channel(), "nightly" | "dev"),
             ws_roots: Default::default(),
+            cache_analysis: None,
             source_cache: Default::default(),
             publication_waited: Default::default(),
             shared_store: Default::default(),
@@ -890,7 +892,10 @@ impl GlobalContext {
                     .join("storage")
                     .join(shared_storage::VERSION);
                 match crate::shared_storage::store::Store::open(&root) {
-                    Ok(store) => Some(Arc::new(store)),
+                    Ok(mut store) => {
+                        store.observer = self.cache_observer().cloned();
+                        Some(Arc::new(store))
+                    }
                     Err(err) => {
                         crate::display_warning_with_error(
                             "disabling shared cache",

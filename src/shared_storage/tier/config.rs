@@ -201,3 +201,44 @@ impl Destination {
         }
     }
 }
+
+pub(crate) fn history_settings(
+    gctx: &GlobalContext,
+) -> CargoResult<Option<super::super::analysis::Settings>> {
+    let Some(enabled) = gctx.get::<Option<Value<bool>>>(["storage", "history"])? else {
+        return Ok(None);
+    };
+    if !enabled.val {
+        return Ok(None);
+    }
+    ensure!(
+        trusted(gctx, &enabled.definition),
+        "storage.history must be configured by the user"
+    );
+    fn limit(gctx: &GlobalContext, key: &str, default: u32) -> CargoResult<u32> {
+        let Some(value) = gctx.get::<Option<Value<u32>>>(["storage", key])? else {
+            return Ok(default);
+        };
+        ensure!(
+            trusted(gctx, &value.definition) && value.val > 0,
+            "storage.{key} must be a positive integer configured by the user"
+        );
+        Ok(value.val)
+    }
+    let project = setting(gctx, &["storage", "history-project"])?;
+    if let Some(name) = &project {
+        ensure!(
+            !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)),
+            "storage.history-project must be a short project name"
+        );
+    }
+    Ok(Some(super::super::analysis::Settings {
+        project,
+        days: limit(gctx, "history-max-days", 30)?,
+        mib: limit(gctx, "history-max-mib", 128)?,
+    }))
+}

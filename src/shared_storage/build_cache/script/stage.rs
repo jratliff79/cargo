@@ -8,6 +8,8 @@ use super::*;
 use crate::shared_storage::store::LoadedManifest;
 
 pub(crate) struct Staged {
+    pub(crate) entry: ContentHash,
+    pub(crate) bytes: u64,
     root: TempDir,
     pub(crate) stdout: String,
     pub(crate) stderr: String,
@@ -80,9 +82,10 @@ impl Request {
             for dir in &manifest.dirs {
                 fs::create_dir(out.join(dir))?;
             }
+            let mut bytes = 0;
             for (name, file) in &manifest.files {
                 let path = out.join(name);
-                store.materialize_object(file, &path)?;
+                bytes += store.materialize_object(file, &path)?;
                 let metadata = path.symlink_metadata()?;
                 ensure!(
                     metadata.len() <= MAX_GENERATED_BYTES
@@ -103,6 +106,8 @@ impl Request {
             }
             store.touch_index(recipe.key);
             return Ok(Some(Staged {
+                entry: candidate.entry,
+                bytes,
                 root,
                 stdout: manifest.stdout,
                 stderr: manifest.stderr,
