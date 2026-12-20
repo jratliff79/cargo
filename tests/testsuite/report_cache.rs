@@ -129,6 +129,25 @@ fn reuse_across_worktrees() {
             .unwrap()
             > 0
     );
+    assert!(team.get("estimates").is_none());
+    let modeled = report(&producer, &["--project", "team", "--estimates"]);
+    assert_eq!(modeled["estimates"]["restored"], 1);
+    assert_eq!(modeled["estimates"]["wall_matches"], 1);
+    assert_eq!(modeled["estimates"]["single_wall_matches"], 1);
+    assert!(modeled["estimates"]["elapsed_us"]["median"].is_i64());
+    #[cfg(not(any(target_os = "solaris", target_os = "illumos")))]
+    {
+        assert_eq!(modeled["estimates"]["cpu_matches"], 1);
+        assert_eq!(
+            modeled["totals"]["estimated_gross_cpu_us"],
+            modeled["estimates"]["cpu_us"]["median"]
+        );
+    }
+    let isolated = report(&consumer, &["--estimates"]);
+    assert_eq!(isolated["estimates"]["restored"], 1);
+    assert_eq!(isolated["estimates"]["wall_matches"], 0);
+    assert!(isolated["estimates"]["cpu_us"].is_null());
+    assert!(isolated["estimates"]["elapsed_us"].is_null());
     let worktrees = report(&producer, &["--project", "team", "--group-by", "worktree"]);
     assert_eq!(worktrees["groups"].as_array().unwrap().len(), 2);
     assert_eq!(worktrees["totals"], *totals);

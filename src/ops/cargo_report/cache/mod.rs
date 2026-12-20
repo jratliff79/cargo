@@ -1,5 +1,7 @@
 //! Aggregate one invocation at a time. Keep private paths, local content
 //! identifiers and command lines out of all rendered representations.
+mod estimates;
+mod model;
 mod totals;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,6 +23,7 @@ use crate::workspace::Workspace;
 use crate::{CargoResult, GlobalContext};
 
 pub struct ReportCacheOptions {
+    pub estimates: CacheDetail,
     pub health: CacheDetail,
     pub storage: CacheDetail,
     pub days: u32,
@@ -182,6 +185,8 @@ struct Row {
 #[derive(Serialize)]
 struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
+    estimates: Option<model::Summary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     health: Option<Health>,
     health_runs: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -199,6 +204,7 @@ struct Report {
 
 #[derive(Default)]
 struct Aggregate {
+    model: model::Model,
     health: Health,
     health_runs: usize,
     skipped: usize,
@@ -224,6 +230,9 @@ impl Aggregate {
     }
 
     fn include(&mut self, run: Run, opts: &ReportCacheOptions) -> CargoResult<()> {
+        if opts.estimates == CacheDetail::Include {
+            self.model.observe(&run);
+        }
         let day = Timestamp::from_millisecond(run.timestamp_ms)?
             .strftime("%F")
             .to_string();
@@ -258,6 +267,10 @@ impl Aggregate {
         totals.elapsed_us = u128::from(run.elapsed_us);
         for unit in &run.units {
             let mut job = Totals::unit(unit);
+            if let Some(cpu) = self.model.last_cpu_us(unit.unit) {
+                job.matched_cpu_jobs = 1;
+                job.estimated_gross_cpu_us = u128::from(cpu);
+            }
             if let Decision::Installed = unit.decision
                 && let Some(entry) = unit.entry
             {
@@ -331,6 +344,7 @@ impl Aggregate {
         let mut misses = rows(self.misses);
         misses.sort_by_key(|r| std::cmp::Reverse(r.totals.command_us));
         Report {
+            estimates: (opts.estimates == CacheDetail::Include).then_some(self.model.summary),
             health: (opts.health == CacheDetail::Include).then_some(self.health),
             health_runs: self.health_runs,
             storage: None,
@@ -451,6 +465,9 @@ impl Report {
                 row.name
             )
             .unwrap();
+        }
+        if let Some(summary) = &self.estimates {
+            writeln!(out, "\n{}", summary.text()).unwrap();
         }
         if let Some(h) = &self.health {
             writeln!(

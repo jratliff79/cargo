@@ -2520,6 +2520,38 @@ logical references. Physical savings depend on filesystem behavior.
 Invalid manifests can hide further references. The scan never contacts a
 provider or repairs data.
 
+#### Estimating the effect of restores
+
+```console
+$ cargo +nightly report cache -Zbuild-analysis --project editor --estimates --since 14d
+```
+
+Only earlier, completed compilations of the same manifest within the selected
+history can supply costs. The operating system, architecture, available
+parallelism and job limit must match. Use a separate Cargo home per machine.
+The machine class cannot detect a faster processor or changes in system load.
+The model retains up to 32 samples for each of the last 65,536 distinct keys
+in insertion order. A first restore from another machine may have no
+comparable sample. Check coverage and the number of single observations.
+
+Gross CPU avoided adds estimated child CPU for matched restores. This omits
+the cost of restoring files and running Cargo or a provider. Elapsed savings
+use two simulations of each eligible dependency graph with a fixed job
+limit and priority by dispatch order. The first uses observed job durations.
+The second replaces matched restores with earlier full miss durations,
+including publication. Metadata readiness can release downstream jobs
+early. Unmatched jobs retain observed costs. Failed, incomplete, retried or
+ambiguous graphs cannot train the model. A negative estimate means a
+possible slowdown.
+
+Compare the replay baseline with the measured graph span and check the
+sum of absolute errors. External jobserver contention, time outside the
+graph and changes to downstream decisions are unmodeled. Overlapping
+builds can save work simultaneously. Summed estimates across runs do
+not measure a person's time saved. Ranges show sensitivity to the lower
+quartile, median and upper quartile of known costs. They are not confidence
+intervals. Validate important decisions with paired builds.
+
 For sharing, `--redact` assigns report-local aliases to project, workspace
 and package labels. Counts, dates, command names and timings remain visible.
 Review the report before sharing it. The report reads completed histories

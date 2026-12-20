@@ -221,6 +221,7 @@ fn cache_opts(args: &ArgMatches) -> CargoResult<ops::ReportCacheOptions> {
         }
     };
     Ok(ops::ReportCacheOptions {
+        estimates: detail("estimates"),
         health: detail("health"),
         storage: detail("storage"),
         days,
@@ -235,6 +236,10 @@ fn cache_cli() -> Command {
     subcommand("cache")
         .about("Summarize local cache history (unstable)")
         .arg_manifest_path()
+        .arg(flag(
+            "estimates",
+            "Model compilation costs for previously observed restores",
+        ))
         .arg(flag(
             "health",
             "Show local integrity and collection observations",

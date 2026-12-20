@@ -58,6 +58,8 @@ counters! {
     cpu_user_us: u128,
     cpu_system_us: u128,
     cpu_samples: usize,
+    matched_cpu_jobs:usize,
+    estimated_gross_cpu_us:u128,
     rss_samples: usize,
     source_hits: usize,
     source_misses: usize,
