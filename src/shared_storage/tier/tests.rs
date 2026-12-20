@@ -122,3 +122,32 @@ fn unknown_index_versions_survive_mixed_clients() {
     assert!(store.update_index(key, item).is_err());
     assert_eq!(fs::read(path).unwrap(), future);
 }
+
+#[test]
+fn merging_v1_preserves_older_candidates_without_exporting_mutable_snapshots() -> CargoResult<()> {
+    let tmp = tempfile::tempdir()?;
+    let local = Store::open(&tmp.path().join("producer"))?;
+    let consumer = Store::open(&tmp.path().join("consumer"))?;
+    let mut tier = Directory::new(&tmp.path().join("shared"));
+    let key = LookupKey::from_hash(ContentHash::of_bytes(b"shared"));
+    // Keep the fixture independent of the current serializer. An entry with
+    // no request or conditions is local-only, even in an otherwise valid root.
+    let old = ContentHash::of_bytes(b"legacy");
+    let bytes = serde_json::to_vec(&json!({
+        "schema": "cargo.index.v1",
+        "candidates": [{"entry":old}]
+    }))?;
+    assert_eq!(tier.replace(key, None, &bytes)?, Publication::Committed);
+    let current = candidate(&local, b"current");
+    publish(&mut tier, &local.layout, key, current.clone())?;
+    let root = tier.read(key)?.unwrap();
+    assert_eq!(
+        decode_index(&root.bytes)?.candidates,
+        [current.clone(), Candidate::unconditional(old)]
+    );
+    let fetched = fetch(&mut tier, &consumer, key, |_, _| true)?;
+    assert_eq!(fetched.index.candidates, [current]);
+    assert!(!consumer.layout.manifest_path(old).exists());
+    assert_eq!(tier.read(key)?.unwrap().token, root.token);
+    Ok(())
+}

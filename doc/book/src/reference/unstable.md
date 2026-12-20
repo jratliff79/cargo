@@ -2179,7 +2179,12 @@ If repeated failures point to this cache, compare a clean uncached build
 and try a new Cargo home. Keep the same toolchain and dependency sources.
 Changing Cargo homes can also change configuration and credentials.
 Do not copy indexes between storage versions. Each version repopulates
-independently.
+independently. To roll back, keep the previous version directory until
+all users have switched. Local storage and the shared directory provider
+have independent version numbers. A client that cannot decode a provider
+index leaves it alone and can still compile locally. If an upgrade requires
+a different provider format, use a separate destination and let each client
+finish publishing to its original destination before retiring it.
 
 ## source-cache
 
