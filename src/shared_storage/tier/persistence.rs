@@ -1639,6 +1639,47 @@ mod tests {
     }
 
     #[test]
+    fn competing_consumers_reach_a_late_key_without_requesting_retired_work() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let source = Store::open(&tmp.path().join("source"))?;
+        let path = tmp.path().join("remote");
+        let mut tier = Directory::new(&path);
+        let store = Store::open(&tmp.path().join("local"))?;
+        let keys: Vec<_> = (0..MAX_KEYS + LOOKUP_BATCH)
+            .map(|n| LookupKey::from_hash(ContentHash::of_bytes(&n.to_le_bytes())))
+            .collect();
+        let last = *keys.last().unwrap();
+        let item = candidate(&source, b"payload");
+        publish(&mut tier, &source.layout, last, item.clone())?;
+        let mut consumers = Consumers::default();
+        for &key in &keys {
+            consumers.register(key);
+            if key != last {
+                consumers.finished(key);
+            }
+        }
+        let batch = Lookups {
+            store: &store,
+            interested: &|_, _| true,
+            consumers: &consumers,
+            budget: Budget::Fetch {
+                until: None,
+                users: None,
+                cancelled: &OnceLock::new(),
+            },
+        };
+        let mut totals = Totals::default();
+        let count = keys.len();
+        let schedule = Mutex::new(Schedule::new(keys.into_iter()));
+        batch.background(&mut tier, &schedule, count, MAX_READERS, &mut totals);
+        assert_eq!(totals.retired, count - 1);
+        assert_eq!(totals.index_reads, 1);
+        assert_eq!(totals.prefetched, 1);
+        assert_eq!(store.current_index(last)?.candidates, [item]);
+        Ok(())
+    }
+
+    #[test]
     fn concurrent_readers_claim_each_key_once() -> CargoResult<()> {
         let tmp = tempfile::tempdir()?;
         let store = Store::open(&tmp.path().join("local"))?;

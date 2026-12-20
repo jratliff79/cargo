@@ -215,26 +215,34 @@ impl UnitCache {
                 keys.push(key);
             }
             let jobs = runner.bcx.build_config.jobs;
-            // Script directives and [env] can override the inherited
-            // environment. Defer those decisions to the prepared command.
-            let inherited = (runner.bcx.gctx.env_config().is_ok_and(|env| env.is_empty())
-                && !runner
-                    .bcx
-                    .unit_graph
-                    .keys()
-                    .any(|unit| unit.mode.is_run_custom_build()))
-            .then(|| runner.bcx.gctx.env_snapshot());
+            // Apply the same user overrides as command preparation. A build
+            // script could supply its own values, so leave those graphs to
+            // the final command check. Windows names are case insensitive.
+            let inherited = runner.bcx.gctx.env_snapshot();
+            let overrides = runner.bcx.gctx.env_config().ok().cloned().filter(|values| {
+                (!cfg!(windows) || values.is_empty())
+                    && !runner
+                        .bcx
+                        .unit_graph
+                        .keys()
+                        .any(|unit| unit.mode.is_run_custom_build())
+            });
             tier.prefetch_matching(
                 &self.store,
                 keys.into_iter(),
                 jobs,
                 move |key, candidate| {
-                    inherited
-                        .as_ref()
-                        .is_none_or(|env| matches_inherited_env(candidate, env))
-                        && hints
-                            .get(&key)
-                            .is_none_or(|source| source.matches(&candidate.files))
+                    overrides.as_ref().is_none_or(|values| {
+                        matches_inherited_env(candidate, |name| {
+                            values
+                                .get(name)
+                                .map(|value| value.as_os_str())
+                                .or_else(|| inherited.get_env_os(name))
+                                .map(|value| ContentHash::of_bytes(value.as_encoded_bytes()))
+                        })
+                    }) && hints
+                        .get(&key)
+                        .is_none_or(|source| source.matches(&candidate.files))
                 },
             );
             let _ = self.lookups.set(lookups);
@@ -1010,7 +1018,10 @@ fn valid_env_name(name: &str) -> bool {
 
 /// Avoid downloading other variants of the same request. Cargo synthesizes
 /// some variables for the compiler, so their values are unknown here.
-fn matches_inherited_env(candidate: &Candidate, inherited: &crate::config::Env) -> bool {
+fn matches_inherited_env(
+    candidate: &Candidate,
+    digest: impl Fn(&str) -> Option<ContentHash>,
+) -> bool {
     candidate.env.iter().all(|env| {
         let name = env.name.as_str();
         if !valid_env_name(name) {
@@ -1023,10 +1034,7 @@ fn matches_inherited_env(candidate: &Candidate, inherited: &crate::config::Env) 
         {
             return true;
         }
-        env.value_hash
-            == inherited
-                .get_env_os(name)
-                .map(|value| ContentHash::of_bytes(value.as_encoded_bytes()))
+        env.value_hash == digest(name)
     })
 }
 

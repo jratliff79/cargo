@@ -493,6 +493,7 @@ fn prefetch_skips_other_environment_variants() {
     assert_eq!(server.count("Get") - before, 4);
 
     evict();
+    let before = server.count("Get");
     let other = app("configured");
     build(&other, &socket)
         .env_remove("LIB_INPUT")
@@ -504,4 +505,7 @@ fn prefetch_skips_other_environment_variants() {
         .process(other.bin("app"))
         .with_stdout_data("beta\n")
         .run();
+    if !cfg!(windows) {
+        assert_eq!(server.count("Get") - before, 4);
+    }
 }
