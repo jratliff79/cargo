@@ -282,6 +282,7 @@ enum Bypass {
 struct Lookup {
     key: LookupKey,
     product: Product,
+    linker: options::LinkerSelection,
     excluded: Vec<PathBuf>,
 }
 
@@ -328,13 +329,8 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     if compiler.wrapper.is_some() || compiler.workspace_wrapper.is_some() {
         return Err(Bypass::Wrapper);
     }
-    // Only library and metadata outputs avoid the native linker. Host
-    // products and their producers still require the default selection.
-    let selection = options::classify(unit).ok_or(Bypass::CompilerOptions)?;
-    if (product != Product::Library && selection != options::LinkerSelection::Default)
-        || unit.profile.codegen_backend.is_some()
-        || bcx.extra_args_for(unit).is_some()
-    {
+    let linker = options::classify(unit).ok_or(Bypass::CompilerOptions)?;
+    if unit.profile.codegen_backend.is_some() || bcx.extra_args_for(unit).is_some() {
         return Err(Bypass::CompilerOptions);
     }
     if unit.profile.incremental {
@@ -429,6 +425,7 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     Ok(Lookup {
         key: key.finish_key(),
         product,
+        linker,
         excluded,
     })
 }
@@ -489,7 +486,7 @@ impl Product {
         for dep in dependencies::producers(runner, unit).ok_or(Bypass::Dependencies)? {
             if (dep.mode != CompileMode::Build && !dep.mode.is_run_custom_build())
                 || dep.pkg.manifest().links().is_some()
-                || options::classify(dep) != Some(options::LinkerSelection::Default)
+                || options::classify(dep).is_none()
                 || dep.profile.codegen_backend.is_some()
                 || dep
                     .profile
@@ -521,6 +518,7 @@ pub(crate) struct Recipe {
     mode: CompileMode,
     excluded: Vec<PathBuf>,
     product: Product,
+    linker: options::LinkerSelection,
     cache: Arc<UnitCache>,
     key: LookupKey,
     package: PathBuf,
@@ -564,6 +562,7 @@ impl Recipe {
         let Lookup {
             key,
             product,
+            linker,
             excluded,
         } = lookup;
         let output = runner.files().output_dir(unit);
@@ -600,6 +599,7 @@ impl Recipe {
         Some(Self {
             checkout,
             product,
+            linker,
             excluded,
             mode: unit.mode,
             dependencies: dependencies::Inputs::prepare(runner, unit)?,
@@ -676,7 +676,7 @@ impl Recipe {
         }
         hash_arguments(&mut hash, cmd, &self)?;
         if self.product != Product::Library {
-            hash_linker(&mut hash, cmd, &self.sysroot)?;
+            hash_linker(&mut hash, cmd, &self.sysroot, self.linker)?;
         }
         // Other environment reads are reported in dep-info by env!/option_env!.
         for key in [
@@ -850,7 +850,12 @@ fn hash_input(file: fs::File, buffer: &mut [u8]) -> Option<blake3::Hasher> {
 
 // Restrict host linking to the verified default driver and tool search path.
 // As for rustc itself, require a stable installation during the build.
-fn hash_linker(hash: &mut KeyHasher, cmd: &ProcessBuilder, sysroot: &Path) -> Option<()> {
+fn hash_linker(
+    hash: &mut KeyHasher,
+    cmd: &ProcessBuilder,
+    sysroot: &Path,
+    selection: options::LinkerSelection,
+) -> Option<()> {
     // The compiler can run in a different working directory. Only resolve
     // the inherited search path when every entry is absolute.
     let path = cmd.get_env("PATH")?;
@@ -876,19 +881,31 @@ fn hash_linker(hash: &mut KeyHasher, cmd: &ProcessBuilder, sysroot: &Path) -> Op
     // On GNU hosts rustc can prepend its own driver shim to the
     // linker's search path. Fingerprint both the shim and rust-lld.
     let bin = sysroot.join("lib/rustlib/x86_64-unknown-linux-gnu/bin");
+    // The user-supplied native identity must also cover any implicit
+    // driver search paths, wrappers, startup objects and libraries. Never
+    // run a discovered tool to ask it which linker it would invoke.
+    let selected = match selection {
+        options::LinkerSelection::Default => None,
+        options::LinkerSelection::Mold => Some("ld.mold"),
+        options::LinkerSelection::Lld => Some("ld.lld"),
+        options::LinkerSelection::Bfd => Some("ld.bfd"),
+    };
+    let selected = selected
+        .map(|name| paths::resolve_executable(Path::new(name)))
+        .transpose()
+        .ok()?;
     for tool in [
         paths::resolve_executable(Path::new("cc")).ok()?,
         paths::resolve_executable(Path::new("ld")).ok()?,
         bin.join("gcc-ld/ld.lld"),
         bin.join("rust-lld"),
-    ] {
-        // A non-executable file can be skipped during PATH resolution.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if tool.metadata().ok()?.permissions().mode() & 0o111 == 0 {
-                return None;
-            }
+    ]
+    .into_iter()
+    .chain(selected)
+    {
+        #[cfg(target_os = "linux")]
+        if !can_execute(&tool) {
+            return None;
         }
         hash.hash_field(
             "linker",
@@ -897,6 +914,17 @@ fn hash_linker(hash: &mut KeyHasher, cmd: &ProcessBuilder, sysroot: &Path) -> Op
         );
     }
     Some(())
+}
+
+/// A driver can skip a PATH candidate that the current user cannot run.
+/// Checking mode bits alone ignores ownership, ACLs and noexec mounts.
+#[cfg(target_os = "linux")]
+fn can_execute(path: &Path) -> bool {
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    // SAFETY: the NUL-terminated path stays alive for the duration of the call.
+    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
 }
 
 #[derive(Debug, Default)]
@@ -1451,6 +1479,23 @@ impl KeyHasher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linker_requires_effective_execute_access() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ld.bfd");
+        fs::write(&path, b"").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!can_execute(&path));
+        // Root can execute a file if any execute bit is set.
+        if path.metadata().unwrap().uid() != 0 {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o645)).unwrap();
+            assert!(!can_execute(&path));
+        }
+    }
 
     #[test]
     fn command_fields_are_ordered_and_unambiguous() {

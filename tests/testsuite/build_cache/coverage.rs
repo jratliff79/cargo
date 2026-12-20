@@ -531,6 +531,60 @@ fn build_script_compilation_is_separate_from_execution() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 #[cargo_test]
+fn build_script_tracks_explicit_linker() {
+    use std::env;
+
+    const SCRIPT: &str = "[RUNNING] [..]rustc --crate-name build_script_build [..]";
+    let tools = project()
+        .at("tools")
+        .executable("ld.bfd", "#!/bin/sh\nexec ld \"$@\"\n")
+        .build();
+    let current = env::var_os("PATH").unwrap();
+    let path =
+        env::join_paths(std::iter::once(tools.root()).chain(env::split_paths(&current))).unwrap();
+    for root in [
+        "producer",
+        "consumer",
+        "changed",
+        "again",
+        "untrusted",
+        "different",
+    ] {
+        if root == "changed" {
+            // Keep the path and the user-provided link identity unchanged.
+            std::fs::write(
+                tools.root().join("ld.bfd"),
+                "#!/bin/sh\n# updated\nexec ld \"$@\"\n",
+            )
+            .unwrap();
+        }
+        let p = fixture(root, SOURCE);
+        p.change_file("leaf/build.rs", "fn main() {}");
+        let mut cmd = p.cargo("build -v -Zbuild-cache --config profile.dev.debug=false");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .env("PATH", &path)
+            .env("RUSTFLAGS", "--cfg custom -C link-arg=-fuse-ld=bfd");
+        match root {
+            "untrusted" => cmd.env_remove("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID"),
+            "different" => cmd.env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "changed"),
+            _ => cmd.env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture"),
+        };
+        if matches!(root, "consumer" | "again") {
+            cmd.with_stderr_does_not_contain(SCRIPT);
+        } else {
+            cmd.with_stderr_contains(SCRIPT);
+        }
+        cmd.with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]")
+            .with_stderr_contains("[RUNNING] [..]rustc --crate-name app [..]")
+            .run();
+        p.process(p.bin("app"))
+            .with_stdout_data(&format!("42 [ROOT]/{root}\n"))
+            .run();
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
 fn proc_macro_compilation_preserves_expansion() {
     for (root, offset, input) in [("producer", 0, 42), ("consumer", 0, 17), ("changed", 1, 17)] {
         let p = fixture(

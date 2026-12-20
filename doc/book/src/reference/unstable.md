@@ -2298,8 +2298,13 @@ of procedural macros normally so macro expansion can observe the current
 build environment. Only share linked outputs between
 hosts with the same system libraries and default linker installation.
 An explicit selection of `cc` or its absolute path is supported when
-it matches the default driver. Relative `PATH` entries and custom library
-search paths prevent reuse.
+it matches the default driver. A `-C link-arg=-fuse-ld=` selection of
+`mold`, `lld` or `bfd` also requires an executable `ld.mold`, `ld.lld` or
+`ld.bfd` on `PATH`. Cargo checks that executable in addition to the driver
+and bundled tools. Repeated identical selections are supported. Conflicting
+selections, relative `PATH` entries and custom library search paths prevent
+reuse. Include any wrappers and tools located through the driver's internal
+search paths in the native link identity.
 Cargo checks the compiler driver, linker binaries, and search paths, but
 does not track every native library or linker configuration file. Application
 binaries and test harnesses still require ordinary linking.
