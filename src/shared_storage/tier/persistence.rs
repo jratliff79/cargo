@@ -869,6 +869,59 @@ impl Drop for Persistence {
 
 /// Readers share the admission predicate and cancellation signal. Each
 /// connection keeps its own file handles and per-operation timeouts.
+/// Compare like batches. A batch of absent keys has no byte rate and
+/// should not be compared with a batch that delivered actual artifacts.
+struct ReadSample {
+    latency: Duration,
+    bytes_per_sec: f64,
+}
+
+struct ReadConcurrency {
+    limit: usize,
+    current: usize,
+    previous: Option<ReadSample>,
+}
+
+impl ReadConcurrency {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            current: limit,
+            previous: None,
+        }
+    }
+
+    fn observe(&mut self, totals: &Totals, elapsed: Duration) {
+        let calls = totals.index_reads + totals.blob_reads + totals.failed_reads;
+        if calls == 0 || elapsed.is_zero() {
+            return;
+        }
+        let sample = ReadSample {
+            latency: totals.io_time / calls as u32,
+            bytes_per_sec: totals.bytes_read as f64 / elapsed.as_secs_f64(),
+        };
+        let slowing = self.previous.as_ref().is_some_and(|last| {
+            sample.bytes_per_sec > 0.0
+                && sample.bytes_per_sec < last.bytes_per_sec * 0.8
+                && sample.latency > last.latency * 2
+        });
+        // Leave headroom for publication and other builds before the
+        // connection timeout. Recover additively with a lower threshold
+        // to avoid oscillating around one latency boundary.
+        if totals.failed_reads * 8 >= totals.started.max(1)
+            || sample.latency >= Duration::from_millis(50)
+            || slowing
+        {
+            self.current = (self.current / 2).max(1);
+        } else if totals.failed_reads == 0 && sample.latency < Duration::from_millis(25) {
+            self.current = (self.current + 1).min(self.limit);
+        }
+        tracing::trace!(readers = self.current, latency = ?sample.latency,
+            bytes_per_second = sample.bytes_per_sec, "storage read capacity");
+        self.previous = Some(sample);
+    }
+}
+
 struct Lookups<'a> {
     store: &'a Store,
     interested: &'a (dyn Fn(LookupKey, &Candidate) -> bool + Sync),
@@ -1076,18 +1129,23 @@ impl Worker {
                                     interested: &interested,
                                 };
                                 let mut totals = Totals::default();
+                                let mut capacity = ReadConcurrency::new(readers);
                                 for start in (0..count).step_by(LOOKUP_BATCH) {
                                     if batch.expired() {
                                         break;
                                     }
+                                    let mut stats = Totals::default();
+                                    let start_time = Instant::now();
                                     totals.batches += 1;
                                     batch.background(
                                         reader.as_mut(),
                                         &reads,
                                         (count - start).min(LOOKUP_BATCH),
-                                        readers,
-                                        &mut totals,
+                                        capacity.current,
+                                        &mut stats,
                                     );
+                                    capacity.observe(&stats, start_time.elapsed());
+                                    totals.combine(stats);
                                 }
                                 totals
                             });
@@ -1376,6 +1434,35 @@ mod tests {
         }
         assert!(schedule.claim().is_none());
         assert!(schedule.pending.is_empty());
+    }
+
+    #[test]
+    fn reader_pressure_reduces_concurrency_and_recovers_gradually() {
+        let mut capacity = ReadConcurrency::new(4);
+        let mut stats = Totals {
+            started: 100,
+            index_reads: 100,
+            io_time: Duration::from_millis(100),
+            bytes_read: 8192,
+            ..Totals::default()
+        };
+        capacity.observe(&stats, Duration::from_millis(30));
+        assert_eq!(capacity.current, 4);
+        stats.io_time = Duration::from_millis(350);
+        capacity.observe(&stats, Duration::from_millis(120));
+        assert_eq!(capacity.current, 2);
+        stats.failed_reads = 20;
+        capacity.observe(&stats, Duration::from_secs(1));
+        assert_eq!(capacity.current, 1);
+        stats.failed_reads = 0;
+        stats.io_time = Duration::from_secs(3);
+        capacity.observe(&stats, Duration::from_secs(3));
+        assert_eq!(capacity.current, 1);
+        stats.io_time = Duration::from_millis(100);
+        for expected in [2, 3, 4, 4] {
+            capacity.observe(&stats, Duration::from_millis(30));
+            assert_eq!(capacity.current, expected);
+        }
     }
 
     #[test]

@@ -2305,7 +2305,9 @@ reports bytes read and written, uploads, misses, conflicts, cancellations
 and pending work. Read and write counts include completed index and blob
 operations, including absent keys and conflicting writes. I/O time sums the
 time spent on each operation, including failures. At most four concurrent
-readers prefetch later results, bounded by the build's job count. Bytes count payloads, excluding transport framing.
+readers prefetch later results, bounded by the build's job count. Cargo
+reduces concurrency on sustained latency, falling throughput with rising
+latency, or repeated failures. Bytes count payloads, excluding framing.
 Cargo waits up to 250 ms for the first four lookups. It can continue
 prefetching in groups of 128 while compilation runs. Cargo ranks up to
 4,096 pending keys at a time and admits another key as each read starts.
