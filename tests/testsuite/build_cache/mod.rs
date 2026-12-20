@@ -253,6 +253,41 @@ fn obstructed_dep_info_prevents_installation() {
 }
 
 #[cargo_test]
+fn cfg_rustflags_preserve_order_and_spelling() {
+    Package::new("regdep", "0.1.0")
+        .file(
+            "src/lib.rs",
+            r#"pub fn value() -> u32 { if cfg!(linker = "one") { 1 } else { 2 } }"#,
+        )
+        .publish();
+    let build = |dir: &str, flags: &str| {
+        let p = app(dir);
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .env("RUSTFLAGS", flags)
+            .env("CARGO_LOG", "cargo::shared_storage::build_cache=trace");
+        cmd
+    };
+    let flags = r#"--cfg=custom --cfg linker="one""#;
+    build("seed", flags)
+        .with_stderr_contains("[..]compiler_hits=0 compiler_misses=1[..]")
+        .run();
+    build("reuse", flags)
+        .with_stderr_contains("[..]compiler_hits=1 compiler_misses=0[..]")
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .run();
+    build("reordered", r#"--cfg linker="one" --cfg=custom"#)
+        .with_stderr_contains("[..]compiler_hits=0 compiler_misses=1[..]")
+        .run();
+    build("joined", r#"--cfg=custom --cfg=linker="one""#)
+        .with_stderr_contains("[..]compiler_hits=0 compiler_misses=1[..]")
+        .run();
+    build("changed", r#"--cfg=custom --cfg linker="two""#)
+        .with_stderr_contains("[..]compiler_hits=0 compiler_misses=1[..]")
+        .run();
+}
+
+#[cargo_test]
 fn disabled_or_unsupported_commands_run_normally() {
     Package::new("regdep", "0.1.0")
         .file("src/lib.rs", "pub fn value() -> u32 { 5 }")
@@ -270,7 +305,7 @@ fn disabled_or_unsupported_commands_run_normally() {
     app("custom")
         .cargo("build -v -Zbuild-cache")
         .masquerade_as_nightly_cargo(&["build-cache"])
-        .env("RUSTFLAGS", "--cfg=custom")
+        .env("RUSTFLAGS", "--cfg=custom -Copt-level=1")
         .env("CARGO_LOG", "cargo::shared_storage::build_cache=trace")
         .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
         .with_stderr_does_not_contain("[..]build cache input hashed[..]")

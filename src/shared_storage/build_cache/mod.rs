@@ -8,6 +8,7 @@ mod file_identity;
 pub(crate) mod lease;
 #[cfg(target_os = "linux")]
 mod memo;
+mod options;
 mod prefetch;
 pub(crate) mod script;
 mod stage;
@@ -325,8 +326,7 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     if compiler.wrapper.is_some() || compiler.workspace_wrapper.is_some() {
         return Err(Bypass::Wrapper);
     }
-    if !unit.rustflags.is_empty()
-        || !unit.profile.rustflags.is_empty()
+    if !options::supported(unit)
         || unit.profile.codegen_backend.is_some()
         || bcx.extra_args_for(unit).is_some()
     {
@@ -481,8 +481,7 @@ impl Product {
         for dep in dependencies::producers(runner, unit).ok_or(Bypass::Dependencies)? {
             if (dep.mode != CompileMode::Build && !dep.mode.is_run_custom_build())
                 || dep.pkg.manifest().links().is_some()
-                || !dep.rustflags.is_empty()
-                || !dep.profile.rustflags.is_empty()
+                || !options::supported(dep)
                 || dep.profile.codegen_backend.is_some()
                 || dep
                     .profile
@@ -706,7 +705,16 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
     let mut portable = false;
     while let Some(arg) = args.next() {
         let value = arg.to_str()?;
-        if value == "--out-dir" {
+        if value == "--cfg" {
+            // A literal cfg such as `linker="foo"` must not be treated as
+            // a linker selection or normalized as a source path.
+            let cfg = args.next()?.to_str()?;
+            if cfg.starts_with('@') {
+                return None;
+            }
+            hash.str_field("arg", value);
+            hash.str_field("arg", cfg);
+        } else if value == "--out-dir" {
             if Path::new(args.next()?) != recipe.output {
                 return None;
             }
