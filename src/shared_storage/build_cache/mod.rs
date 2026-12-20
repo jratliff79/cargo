@@ -326,7 +326,10 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     if compiler.wrapper.is_some() || compiler.workspace_wrapper.is_some() {
         return Err(Bypass::Wrapper);
     }
-    if !options::supported(unit)
+    // Only library and metadata outputs avoid the native linker. Host
+    // products and their producers still require the default selection.
+    let selection = options::classify(unit).ok_or(Bypass::CompilerOptions)?;
+    if (product != Product::Library && selection != options::LinkerSelection::Default)
         || unit.profile.codegen_backend.is_some()
         || bcx.extra_args_for(unit).is_some()
     {
@@ -481,7 +484,7 @@ impl Product {
         for dep in dependencies::producers(runner, unit).ok_or(Bypass::Dependencies)? {
             if (dep.mode != CompileMode::Build && !dep.mode.is_run_custom_build())
                 || dep.pkg.manifest().links().is_some()
-                || !options::supported(dep)
+                || options::classify(dep) != Some(options::LinkerSelection::Default)
                 || dep.profile.codegen_backend.is_some()
                 || dep
                     .profile

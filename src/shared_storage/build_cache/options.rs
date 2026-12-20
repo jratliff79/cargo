@@ -2,25 +2,56 @@
 
 use super::Unit;
 
-pub(super) fn supported(unit: &Unit) -> bool {
-    // Cargo inserts other arguments between these lists. An option in
-    // one list must never consume an operand from the other.
-    supported_flags(unit.profile.rustflags.iter().map(|flag| flag.as_str()))
-        && supported_flags(unit.rustflags.iter().map(String::as_str))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LinkerSelection {
+    Default,
+    Mold,
+    Lld,
+    Bfd,
 }
 
-fn supported_flags<'a>(mut flags: impl Iterator<Item = &'a str>) -> bool {
-    while let Some(flag) = flags.next() {
-        let value = if flag == "--cfg" {
-            flags.next()
-        } else {
-            flag.strip_prefix("--cfg=")
-        };
-        if !value.is_some_and(valid_cfg) {
-            return false;
+pub(super) fn classify(unit: &Unit) -> Option<LinkerSelection> {
+    // Cargo inserts other arguments between these lists. An option in
+    // one list must never consume an operand from the other.
+    LinkerSelection::Default
+        .parse(unit.profile.rustflags.iter().map(|flag| flag.as_str()))?
+        .parse(unit.rustflags.iter().map(String::as_str))
+}
+
+impl LinkerSelection {
+    fn parse<'a>(mut self, mut flags: impl Iterator<Item = &'a str>) -> Option<Self> {
+        while let Some(flag) = flags.next() {
+            let cfg = if flag == "--cfg" {
+                Some(flags.next()?)
+            } else {
+                flag.strip_prefix("--cfg=")
+            };
+            if let Some(value) = cfg {
+                if !valid_cfg(value) {
+                    return None;
+                }
+                continue;
+            }
+            let option = if flag == "-C" {
+                flags.next()?
+            } else {
+                flag.strip_prefix("-C")?
+            };
+            let selection = match option {
+                "link-arg=-fuse-ld=mold" => Self::Mold,
+                "link-arg=-fuse-ld=lld" => Self::Lld,
+                "link-arg=-fuse-ld=bfd" => Self::Bfd,
+                _ => return None,
+            };
+            // Nested Cargo configurations may repeat the same selector.
+            // Never assume a precedence rule for conflicting arguments.
+            if self != Self::Default && self != selection {
+                return None;
+            }
+            self = selection;
         }
+        Some(self)
     }
-    true
 }
 
 fn valid_cfg(value: &str) -> bool {
@@ -55,7 +86,11 @@ mod tests {
             &["--cfg", "foo", "--cfg=bar", "--cfg", "foo"],
             &[r#"--cfg=feature="a-b""#, "--cfg", r#"linker="a b""#],
         ] {
-            assert!(supported_flags(flags.iter().copied()), "{flags:?}");
+            assert_eq!(
+                LinkerSelection::Default.parse(flags.iter().copied()),
+                Some(LinkerSelection::Default),
+                "{flags:?}"
+            );
         }
         for flags in [
             &["--cfg"][..],
@@ -69,7 +104,47 @@ mod tests {
             &["--check-cfg=cfg(foo)"],
             &["--remap-path-prefix=a=b"],
         ] {
-            assert!(!supported_flags(flags.iter().copied()), "{flags:?}");
+            assert_eq!(
+                LinkerSelection::Default.parse(flags.iter().copied()),
+                None,
+                "{flags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn linker_selection() {
+        let default = LinkerSelection::Default;
+        let check = |name: &str, selection: LinkerSelection| {
+            let option = format!("link-arg=-fuse-ld={name}");
+            assert_eq!(
+                default.parse(["--cfg=a", "-C", option.as_str()].into_iter()),
+                Some(selection)
+            );
+            let joined = format!("-C{option}");
+            assert_eq!(
+                default.parse([joined.as_str(), "--cfg", "a"].into_iter()),
+                Some(selection)
+            );
+            assert_eq!(
+                selection.parse([joined.as_str()].into_iter()),
+                Some(selection)
+            );
+        };
+        check("mold", LinkerSelection::Mold);
+        check("lld", LinkerSelection::Lld);
+        check("bfd", LinkerSelection::Bfd);
+        for flags in [
+            &["-C"][..],
+            &["-C", "link-arg=-fuse-ld=gold"],
+            &["-C", "link-arg=-fuse-ld=/bin/ld"],
+            &["-Clink-args=-fuse-ld=mold"],
+            &["-Clink-arg=-fuse-ld=lld -Lfoo"],
+            &["-Clink-arg=@file"],
+            &["-Clinker=cc"],
+            &["-Clink-arg=-fuse-ld=bfd", "-C", "link-arg=-fuse-ld=mold"],
+        ] {
+            assert_eq!(default.parse(flags.iter().copied()), None, "{flags:?}");
         }
     }
 }

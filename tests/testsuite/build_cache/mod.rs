@@ -288,6 +288,51 @@ fn cfg_rustflags_preserve_order_and_spelling() {
 }
 
 #[cargo_test]
+fn linker_selection_in_library_checks() {
+    Package::new("regdep", "0.1.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 5 }")
+        .publish();
+    // No native link occurs, so these tools need not be installed.
+    let check = |dir: &str, flags: &str| {
+        let mut cmd = app(dir).cargo("check -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .env("RUSTFLAGS", flags)
+            .env("CARGO_LOG", "cargo::shared_storage::build_cache=trace");
+        cmd
+    };
+    let flags = "--cfg custom -C link-arg=-fuse-ld=mold";
+    check("seed", flags)
+        .with_stderr_contains("[..]compiler_hits=0 compiler_misses=1[..]")
+        .run();
+    check("reuse", flags)
+        .with_stderr_contains("[..]compiler_hits=1 compiler_misses=0[..]")
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .run();
+    check("changed", "--cfg custom -C link-arg=-fuse-ld=lld")
+        .with_stderr_contains("[..]compiler_hits=0 compiler_misses=1[..]")
+        .run();
+    check(
+        "repeated",
+        "--cfg custom -C link-arg=-fuse-ld=mold -Clink-arg=-fuse-ld=mold",
+    )
+    .with_stderr_contains("[..]compiler_hits=0 compiler_misses=1[..]")
+    .run();
+    check("conflicting", flags)
+        .masquerade_as_nightly_cargo(&["build-cache", "profile-rustflags"])
+        .arg("-Zprofile-rustflags")
+        .arg(r#"--config=profile.dev.rustflags=["-Clink-arg=-fuse-ld=lld"]"#)
+        .with_stderr_contains("[..]reason=CompilerOptions[..]")
+        .run();
+    check("original", flags)
+        .with_stderr_contains("[..]compiler_hits=1 compiler_misses=0[..]")
+        .run();
+    check("other", "-Clink-arg=-fuse-ld=gold")
+        .with_stderr_contains("[..]reason=CompilerOptions[..]")
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .run();
+}
+
+#[cargo_test]
 fn disabled_or_unsupported_commands_run_normally() {
     Package::new("regdep", "0.1.0")
         .file("src/lib.rs", "pub fn value() -> u32 { 5 }")

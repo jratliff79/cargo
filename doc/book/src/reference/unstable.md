@@ -2244,6 +2244,14 @@ This also applies to builds with debug information. A configured target
 linker can be used with library checks that emit metadata alone. Changing
 its argument invalidates a match, including when checking another target.
 
+Cargo accepts `--cfg` rustflags such as `--cfg foo`, `--cfg=foo`, and
+`--cfg key="value"`. For library compilations that emit only an rlib or
+metadata, Cargo also accepts one linker selection such as
+`-C link-arg=-fuse-ld=mold` or `-Clink-arg=-fuse-ld=lld`. The supported
+names are `mold`, `lld`, and `bfd`. These compilations do not invoke the
+native linker. Cargo compares the exact spelling and order of the flags,
+including flags supplied by a profile. Other rustflags prevent reuse.
+
 Cargo can reuse libraries whose dependencies include Rust libraries and
 build scripts. It compares the finished dependencies' artifacts,
 script directives and generated files by content. Generated sources listed
