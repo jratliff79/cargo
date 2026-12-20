@@ -19,14 +19,19 @@ pub(super) fn producers<'a>(runner: &'a BuildRunner<'_, '_>, unit: &Unit) -> Opt
     while let Some(parent) = pending.pop() {
         for edge in runner.unit_deps(parent) {
             let dep = &edge.unit;
+            if dep.mode.is_run_custom_build() && dep.pkg.package_id() != parent.pkg.package_id() {
+                return None;
+            }
+            if !seen.insert(runner.bcx.unit_to_index[dep]) {
+                continue;
+            }
             if dep.mode.is_run_custom_build() {
-                if parent != unit || dep.pkg.package_id() != unit.pkg.package_id() {
+                // The script has already executed. Its executable and build
+                // dependencies are not linked into the consuming product.
+                if parent != unit && !unit.target.is_custom_build() {
                     return None;
                 }
                 producers.push(dep);
-                continue;
-            }
-            if !seen.insert(runner.bcx.unit_to_index[dep]) {
                 continue;
             }
             if dep.artifact.is_true()
@@ -50,12 +55,33 @@ pub(super) fn producers<'a>(runner: &'a BuildRunner<'_, '_>, unit: &Unit) -> Opt
 pub(super) struct Inputs {
     producers: BTreeSet<UnitIndex>,
     artifacts: BTreeMap<PathBuf, PathBuf>,
-    generated: Option<Generated>,
+    generated: BTreeMap<PathBuf, Generated>,
 }
 
 struct Generated {
     stdout: PathBuf,
     out_dir: PathBuf,
+}
+
+impl Generated {
+    // A script can inject native dependencies even without a manifest
+    // links declaration. Neither the archive nor the linker script would
+    // necessarily appear in the compiler's dep-info.
+    fn directives(&self) -> Option<ContentHash> {
+        let stdout = std::fs::read_to_string(&self.stdout).ok()?;
+        for line in stdout.lines() {
+            if let Some(key) = line.trim_start().strip_prefix("cargo:") {
+                let key = key.strip_prefix(':').unwrap_or(key);
+                if key.starts_with("rustc-link")
+                    || key.starts_with("rustc-flags")
+                    || key.starts_with("rustc-cdylib-link-arg")
+                {
+                    return None;
+                }
+            }
+        }
+        Some(ContentHash::of_bytes(stdout.as_bytes()))
+    }
 }
 
 impl Inputs {
@@ -64,13 +90,18 @@ impl Inputs {
         for dep in producers(runner, unit)? {
             inputs.producers.insert(runner.bcx.unit_to_index[dep]);
             if dep.mode.is_run_custom_build() {
-                if inputs.generated.is_some() {
+                let out_dir = runner.files().out_dir(dep);
+                let relative = out_dir
+                    .strip_prefix(runner.bcx.ws.build_dir().as_path_unlocked())
+                    .ok()?
+                    .to_owned();
+                let generated = Generated {
+                    stdout: runner.files().build_script_run_dir(dep).join("stdout"),
+                    out_dir,
+                };
+                if inputs.generated.insert(relative, generated).is_some() {
                     return None;
                 }
-                inputs.generated = Some(Generated {
-                    stdout: runner.files().build_script_run_dir(dep).join("stdout"),
-                    out_dir: runner.files().out_dir(dep),
-                });
             } else {
                 for output in &*runner.outputs(dep).ok()? {
                     let path = &output.path;
@@ -102,7 +133,7 @@ impl Inputs {
     // An rlib consumer can start with only metadata. Capture exactly those
     // files so that recording can verify them again after the producers finish.
     pub(super) fn metadata(&self) -> Option<ContentHash> {
-        if self.generated.is_some() {
+        if !self.generated.is_empty() {
             return None;
         }
         let mut hash = KeyHasher::new("rustc-metadata-v1");
@@ -132,8 +163,10 @@ impl Inputs {
                 cache.artifacts.digest(path, &cache.store.layout.root)?,
             );
         }
-        if let Some(generated) = &self.generated {
-            hash.hash_field("directives", b"", file_digest(&generated.stdout)?);
+        for (relative, generated) in &self.generated {
+            // Frame each output tree, including empty ones, by producer.
+            hash.field("out-dir", relative.as_os_str().as_encoded_bytes());
+            hash.hash_field("directives", b"", generated.directives()?);
             for (path, digest) in snapshot(&generated.out_dir, |_| true)? {
                 hash.hash_field("generated", path.as_os_str().as_encoded_bytes(), digest);
             }

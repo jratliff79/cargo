@@ -576,7 +576,8 @@ fn add_helpers(p: &Project, section: &str, value: u32) {
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 #[cargo_test]
 fn build_script_tracks_transitive_build_dependencies() {
-    const SCRIPT: &str = "[RUNNING] [..]rustc --crate-name build_script_build [..]";
+    const SCRIPT: &str =
+        "[RUNNING] [..]rustc --crate-name build_script_build [..]leaf/build.rs[..]";
     for (root, value) in [("producer", 42), ("consumer", 42), ("changed", 17)] {
         let p = fixture(
             root,
@@ -584,10 +585,19 @@ fn build_script_tracks_transitive_build_dependencies() {
         );
         add_helpers(&p, "build-dependencies", value);
         p.change_file(
+            "base/build.rs",
+            r#"fn main() { println!("cargo:rustc-env=BASE={}", std::env::var("BASE").unwrap()); }"#,
+        );
+        p.change_file(
+            "base/src/lib.rs",
+            r#"pub fn value() -> u32 { env!("BASE").parse().unwrap() }"#,
+        );
+        p.change_file(
             "leaf/build.rs",
             r#"fn main() { println!("cargo:rustc-env=RESULT={}", helper::value()); }"#,
         );
         let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.env("BASE", value.to_string());
         cmd.masquerade_as_nightly_cargo(&["build-cache"])
             .arg("--config")
             .arg("profile.dev.debug=false");

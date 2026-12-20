@@ -469,9 +469,9 @@ impl Product {
             return Err(Bypass::UntrimmedPaths);
         }
         // Reject native links and custom code generation throughout the graph.
-        // A build script below a library can also supply implicit link inputs.
+        // Script directives and generated files are checked at request time.
         for dep in dependencies::producers(runner, unit).ok_or(Bypass::Dependencies)? {
-            if dep.mode != CompileMode::Build
+            if (dep.mode != CompileMode::Build && !dep.mode.is_run_custom_build())
                 || dep.pkg.manifest().links().is_some()
                 || !dep.rustflags.is_empty()
                 || !dep.profile.rustflags.is_empty()
