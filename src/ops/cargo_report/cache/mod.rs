@@ -1,5 +1,6 @@
 //! Aggregate one invocation at a time. Keep private paths, local content
 //! identifiers and command lines out of all rendered representations.
+mod dashboard;
 mod estimates;
 mod model;
 mod totals;
@@ -52,6 +53,7 @@ pub enum CacheFormat {
     Summary,
     Misses,
     Json,
+    Html,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -598,6 +600,7 @@ pub fn report_cache(
         report.storage = Some(crate::shared_storage::inventory(&root)?);
     }
     match opts.format {
+        CacheFormat::Html => dashboard::render(&report),
         CacheFormat::Json => Ok(serde_json::to_string(&report)?),
         _ => Ok(report.text(&opts.format)),
     }

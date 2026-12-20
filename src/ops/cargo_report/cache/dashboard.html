@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; script-src 'sha256-{script_hash}'; style-src 'sha256-{style_hash}'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cargo cache history</title>
+<style>{style}</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Cargo cache history</h1>
+    <strong id="window"></strong>
+  </header>
+  <noscript>Enable JavaScript to explore this local report.</noscript>
+  <p id="notice" hidden></p>
+  <section>
+    <h2>Measured activity</h2>
+    <dl id="overview"></dl>
+    <div id="trend"></div>
+  </section>
+  <section id="model" hidden>
+    <h2>Modeled savings</h2>
+    <p>Low, median and high estimates use historical costs. Single observations cannot show variability. Unmatched jobs keep their measured durations.</p>
+    <dl id="savings"></dl>
+    <p id="coverage"></p>
+  </section>
+  <section>
+    <div class="toolbar">
+      <h2>Breakdown</h2>
+      <label>View
+        <select id="view">
+          <option value="groups"></option>
+          <option value="daily">Day</option>
+          <option value="misses">Miss or bypass reason</option>
+          <option value="reuse">Worktree reuse</option>
+        </select>
+      </label>
+      <label>Filter <input type="search" id="filter"></label>
+    </div>
+    <p id="status" role="status"></p>
+    <div id="scroll" role="region" aria-label="Scrollable breakdown" tabindex="0">
+      <table aria-label="Cache activity">
+        <thead><tr id="columns"></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+  </section>
+  <section id="store" hidden>
+    <h2>Current storage</h2>
+    <dl id="space"></dl>
+  </section>
+  <section id="diagnostics" hidden>
+    <h2>Cache health</h2>
+    <p id="health-coverage"></p>
+    <dl id="health"></dl>
+  </section>
+</main>
+<script type="application/json" id="report">{data}</script>
+<script>{script}</script>
+</body>
+</html>

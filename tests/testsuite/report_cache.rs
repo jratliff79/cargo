@@ -229,3 +229,42 @@ fn date_window_and_incomplete_history() {
     assert_eq!(month["groups"].as_array().unwrap().len(), 2);
     assert_eq!(month["daily"].as_array().unwrap().len(), 2);
 }
+
+#[cargo_test]
+fn offline_report_embeds_only_the_selected_redacted_summary() {
+    let p = project().file("src/lib.rs", "").build();
+    p.cargo("check -Zbuild-analysis")
+        .masquerade_as_nightly_cargo(&["build-analysis"])
+        .args(&[
+            "--config",
+            "storage.history=true",
+            "--config",
+            "storage.history-project='private-group'",
+        ])
+        .run();
+    let args = [
+        "--format",
+        "html",
+        "--group-by",
+        "project",
+        "--all-projects",
+        "--health",
+        "--estimates",
+        "--redact",
+    ];
+    let output = p
+        .cargo("report cache -Zbuild-analysis")
+        .masquerade_as_nightly_cargo(&["build-analysis"])
+        .args(&args)
+        .run();
+    let page = String::from_utf8(output.stdout).unwrap();
+    assert!(page.starts_with("<!doctype html>"));
+    assert!(!page.contains("private-group"));
+    assert!(!page.contains(&p.root().display().to_string()));
+    let (_, data) = page
+        .split_once(r#"<script type="application/json" id="report">"#)
+        .unwrap();
+    let (data, _) = data.split_once("</script>").unwrap();
+    let embedded: Value = serde_json::from_str(data).unwrap();
+    assert_eq!(embedded, report(&p, &args[2..]));
+}

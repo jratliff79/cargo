@@ -2552,6 +2552,18 @@ not measure a person's time saved. Ranges show sensitivity to the lower
 quartile, median and upper quartile of known costs. They are not confidence
 intervals. Validate important decisions with paired builds.
 
+#### Exploring and sharing a report
+
+Write an offline interactive report to a file. Open it locally in a
+browser with JavaScript enabled. Use the breakdown menu to compare daily
+totals, the selected grouping, miss and bypass reasons, and matches across
+worktrees. The page embeds the same aggregate data as `--format json` and
+loads no external scripts, styles or data.
+
+```console
+$ cargo +nightly report cache -Zbuild-analysis --project editor --estimates --health --storage --format html --redact >cache.html
+```
+
 For sharing, `--redact` assigns report-local aliases to project, workspace
 and package labels. Counts, dates, command names and timings remain visible.
 Review the report before sharing it. The report reads completed histories

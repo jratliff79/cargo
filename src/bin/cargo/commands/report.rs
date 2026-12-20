@@ -203,6 +203,7 @@ fn cache_opts(args: &ArgMatches) -> CargoResult<ops::ReportCacheOptions> {
         _ => unreachable!(),
     };
     let format = match args.get_one::<String>("format").unwrap().as_str() {
+        "html" => CacheFormat::Html,
         "json" => CacheFormat::Json,
         "text" if args.get_flag("misses") => CacheFormat::Misses,
         "text" => CacheFormat::Summary,
@@ -266,7 +267,7 @@ fn cache_cli() -> Command {
         )
         .arg(
             opt("format", "Select report format")
-                .value_parser(["text", "json"])
+                .value_parser(["text", "json", "html"])
                 .default_value("text"),
         )
         .arg(flag(
