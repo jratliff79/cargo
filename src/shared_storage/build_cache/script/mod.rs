@@ -204,6 +204,10 @@ fn relative(path: &Path) -> bool {
             .is_some_and(|s| !s.contains(['\n', '\r', '\0']))
 }
 
+const MAX_ENTRIES: usize = 4096;
+const MAX_GENERATED_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_STREAM_BYTES: usize = 1024 * 1024;
+
 #[derive(Default)]
 struct Tree {
     dirs: BTreeSet<PathBuf>,
@@ -219,7 +223,7 @@ impl Tree {
         for entry in walkdir::WalkDir::new(root).min_depth(1) {
             let entry = entry.ok()?;
             let path = entry.path().strip_prefix(root).ok()?;
-            if !relative(path) || tree.files.len() + tree.dirs.len() >= 4096 {
+            if !relative(path) || tree.files.len() + tree.dirs.len() >= MAX_ENTRIES {
                 return None;
             }
             if entry.file_type().is_dir() {
@@ -316,7 +320,7 @@ impl Request {
         if !supported(stdout, parsed)
             || !recipe.portable(stdout)
             || !recipe.portable(stderr)
-            || stdout.len() + stderr.len() > 1024 * 1024
+            || stdout.len() + stderr.len() > MAX_STREAM_BYTES
             || recipe.command_digest(cmd) != Some(self.digest)
         {
             return Ok(None);
@@ -328,7 +332,7 @@ impl Request {
         for name in tree.files {
             let path = recipe.out.join(&name);
             let metadata = path.symlink_metadata()?;
-            if metadata.permissions().readonly() || metadata.len() > 8 * 1024 * 1024 {
+            if metadata.permissions().readonly() || metadata.len() > MAX_GENERATED_BYTES {
                 return Ok(None);
             }
             let text = fs::read_to_string(&path)?;
@@ -359,5 +363,25 @@ impl Request {
                 env: manifest.env,
             },
         }))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_outputs_reject_windows_prefixes_devices_and_streams() {
+        for name in [
+            r"C:relative",
+            r"C:\absolute",
+            r"\\host\share\file",
+            r"dir\aux.txt",
+            r"dir\file:stream",
+            r"dir\name.",
+        ] {
+            assert!(!relative(Path::new(name)), "{name}");
+        }
+        assert!(relative(Path::new(r"generated\file.rs")));
     }
 }

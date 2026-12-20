@@ -561,6 +561,36 @@ mod tests {
     }
 
     #[test]
+    fn materialization_respects_destination_filesystem_aliases() -> CargoResult<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("store"))?;
+        let src = dir.path().join("source");
+        fs::write(&src, b"stored")?;
+        let object = store.store_object(&src, ContentHash::of_bytes(b"stored"))?;
+        // Probe the actual volume. Case sensitivity and Unicode normalization
+        // can differ between two volumes mounted on the same host.
+        for (existing, requested) in [
+            ("File", "file"),
+            ("caf\u{e9}", "cafe\u{301}"),
+            ("identical", "identical"),
+        ] {
+            let original = dir.path().join(existing);
+            let target = dir.path().join(requested);
+            fs::write(&original, b"keep")?;
+            let alias = target.try_exists()?;
+            let result = store.materialize_object(&object.file, &target);
+            if alias {
+                assert!(result.is_err());
+            } else {
+                result?;
+                assert_eq!(fs::read(target)?, b"stored");
+            }
+            assert_eq!(fs::read(original)?, b"keep");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn materialization_verifies_an_independent_copy() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("store")).unwrap();

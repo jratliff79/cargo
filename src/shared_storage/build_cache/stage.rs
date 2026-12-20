@@ -54,7 +54,11 @@ impl Request {
         };
         let recipe = &self.recipe;
         anyhow::ensure!(
-            recipe.outputs.iter().eq(manifest.files.keys()),
+            recipe
+                .outputs
+                .iter()
+                .map(|path| path.as_os_str())
+                .eq(manifest.files.keys().map(|path| path.as_os_str())),
             "unexpected compiler outputs"
         );
         let dir = tempfile::tempdir_in(recipe.output.parent().unwrap())?;
@@ -72,7 +76,8 @@ impl Request {
         }
         let contents = self.dep_info(&manifest, cmd, dep_info)?;
         let raw = dir.path().join(dep_info.file_name().unwrap());
-        fs::write(&raw, contents)?;
+        use std::io::Write as _;
+        fs::File::create_new(&raw)?.write_all(contents.as_bytes())?;
         if !self.unchanged() {
             return Ok(None);
         }

@@ -14,6 +14,17 @@ pub(crate) struct Staged {
     pub(crate) parsed: BuildOutput,
 }
 
+// A producer records every directory. Require its exact spelling before
+// materialization can create a parent implicitly. The filesystem still
+// checks aliases between two declared names when we create them.
+fn declared_path(path: &Path, dirs: &BTreeSet<PathBuf>) -> bool {
+    relative(path)
+        && path.components().collect::<PathBuf>().as_os_str() == path.as_os_str()
+        && path
+            .parent()
+            .is_some_and(|parent| parent.as_os_str().is_empty() || dirs.contains(parent))
+}
+
 impl Request {
     pub(crate) fn stage(
         &self,
@@ -40,6 +51,16 @@ impl Request {
             else {
                 continue;
             };
+            ensure!(
+                manifest.stdout.len() + manifest.stderr.len() <= MAX_STREAM_BYTES
+                    && manifest.dirs.len() + manifest.files.len() <= MAX_ENTRIES
+                    && manifest
+                        .dirs
+                        .iter()
+                        .chain(manifest.files.keys())
+                        .all(|name| declared_path(name, &manifest.dirs)),
+                "invalid cached script output"
+            );
             let parsed = parse(manifest.stdout.as_bytes())?;
             ensure!(
                 manifest.request == self.digest
@@ -56,15 +77,15 @@ impl Request {
             fs::create_dir(&out)?;
             fs::create_dir(root.path().join("run"))?;
             for dir in &manifest.dirs {
-                ensure!(relative(dir), "invalid cached directory");
                 fs::create_dir(out.join(dir))?;
             }
             for (name, file) in &manifest.files {
-                ensure!(relative(name), "invalid cached file");
                 let path = out.join(name);
                 store.materialize_object(file, &path)?;
+                let metadata = path.symlink_metadata()?;
                 ensure!(
-                    !path.metadata()?.permissions().readonly()
+                    metadata.len() <= MAX_GENERATED_BYTES
+                        && !metadata.permissions().readonly()
                         && recipe.portable(&fs::read_to_string(&path)?),
                     "unsupported generated file"
                 );
@@ -134,6 +155,25 @@ fn install(root: &Path, out: &Path, run: &Path) -> CargoResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_outputs_require_declared_parent_spelling() {
+        let dirs = BTreeSet::from([PathBuf::from("A"), PathBuf::from("A").join("child")]);
+        assert!(declared_path(Path::new("root.rs"), &dirs));
+        assert!(declared_path(&Path::new("A").join("x"), &dirs));
+        assert!(declared_path(
+            &Path::new("A").join("child").join("x"),
+            &dirs
+        ));
+        assert!(!declared_path(&Path::new("a").join("y"), &dirs));
+        assert!(!declared_path(
+            &Path::new("A").join("missing").join("x"),
+            &dirs
+        ));
+        for invalid in ["A//x", "A/./x", "A/../x", "A/x/"] {
+            assert!(!declared_path(Path::new(invalid), &dirs), "{invalid}");
+        }
+    }
 
     #[test]
     fn failed_last_rename_restores_both_directories() {
