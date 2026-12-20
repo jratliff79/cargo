@@ -172,7 +172,8 @@ fn garbage(
             .map(|(h, p)| (Record::Manifest(h), p)),
     );
     let mut live = BTreeSet::new();
-    let mut retained_indexes = BTreeSet::new();
+    let mut retained_uploads = BTreeSet::new();
+    let has_outbox = layout.root.join(".outbox").try_exists()?;
     let mut remaining = limit.unwrap_or(u64::MAX);
     for root in roots {
         if cutoff.is_some_and(|cutoff| root.used < cutoff) || remaining == 0 {
@@ -198,8 +199,14 @@ fn garbage(
             }
         }
         if fits {
-            if let RootKind::Named(hash) = root.kind {
-                retained_indexes.insert(hash);
+            if has_outbox && let RootKind::Named(key) = root.kind {
+                // A bounded index can drop an old manifest without evicting
+                // the index. Another key retaining it cannot revive the upload.
+                for record in &closure {
+                    if let Record::Manifest(entry) = record {
+                        retained_uploads.insert((key, *entry));
+                    }
+                }
             }
             live.extend(closure);
             remaining = budget;
@@ -212,7 +219,9 @@ fn garbage(
             remove.push(path);
         }
     }
-    tier::collect_obsolete_intents(&layout.root, &retained_indexes, &mut remove)?;
+    if has_outbox {
+        tier::collect_obsolete_intents(&layout.root, &retained_uploads, &mut remove)?;
+    }
     Ok(remove)
 }
 
@@ -463,7 +472,10 @@ mod tests {
         fs::create_dir_all(index.parent().unwrap()).unwrap();
         fs::write(
             &index,
-            serde_json::to_vec(&store::Index::default()).unwrap(),
+            serde_json::to_vec(&store::Index {
+                candidates: vec![store::Candidate::unconditional(key)],
+            })
+            .unwrap(),
         )
         .unwrap();
         let outbox = dir.path().join(".outbox").join(key.to_string());

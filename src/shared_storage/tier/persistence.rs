@@ -66,12 +66,12 @@ impl Intent {
     }
 }
 
-/// Replay requires the original index. Reclaim intents for evicted roots
+/// Replay requires the original manifest in its index. Reclaim stale intents
 /// even for destinations that Cargo no longer contacts. The collector holds
 /// the exclusive store lock, so there are no writers or retries in progress.
 pub(in crate::shared_storage) fn collect_obsolete_intents(
     root: &Path,
-    retained: &BTreeSet<ContentHash>,
+    retained: &BTreeSet<(ContentHash, ContentHash)>,
     remove: &mut Vec<PathBuf>,
 ) -> CargoResult<()> {
     let dir = root.join(".outbox");
@@ -101,7 +101,7 @@ pub(in crate::shared_storage) fn collect_obsolete_intents(
         };
         if let Ok(intent) = serde_json::from_slice::<Intent>(&bytes)
             && path.file_stem() == Some(ContentHash::of_bytes(&bytes).to_hex().as_str().as_ref())
-            && !retained.contains(&intent.key.as_hash())
+            && !retained.contains(&(intent.key.as_hash(), intent.entry))
         {
             remove.push(entry.into_path());
         }
@@ -2114,6 +2114,38 @@ mod tests {
             assert_eq!(report.objects, 1);
             assert_eq!(report.manifests, 1);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn gc_reclaims_displaced_intents_after_publication_releases_the_store() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let local = tmp.path().join("local");
+        let path = tmp.path().join("provider");
+        let store = Store::open(&local)?;
+        let layout = store.layout.clone();
+        let key = LookupKey::from_hash(ContentHash::of_bytes(b"input"));
+        let outbox = Outbox::open(&store, &path, ContentHash::of_bytes(b"repository"))?;
+        let enqueue = |bytes: &[u8]| -> CargoResult<PathBuf> {
+            let item = candidate(&store, bytes);
+            store.update_index_with_limit(key, item.clone(), 1)?;
+            Ok(outbox.record(&Intent::new(key, &item)?)?.unwrap())
+        };
+        let old = enqueue(b"older")?;
+        let current = enqueue(b"newer")?;
+        let publisher = store.pin(key.as_hash())?;
+        drop(store);
+        assert!(crate::shared_storage::report(&local).is_err());
+        drop(publisher);
+        let _exclusive =
+            crate::shared_storage::locking::try_lock_exclusive(&layout.gc_lock)?.unwrap();
+        let removed = crate::shared_storage::garbage(&layout, None, None)?;
+        assert!(removed.contains(&old));
+        assert!(!removed.contains(&current));
+        assert!(
+            old.exists() && current.exists(),
+            "preview must preserve both requests"
+        );
         Ok(())
     }
 }
