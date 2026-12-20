@@ -356,7 +356,7 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
         return Err(Bypass::NativeLinks);
     }
     // Host links have already validated every producer in classify.
-    if product == Product::Library && dependencies::producers(runner, unit).is_none() {
+    if !product.links_host_tool() && dependencies::producers(runner, unit).is_none() {
         return Err(Bypass::Dependencies);
     }
     if compiler.wrapper.is_some() || compiler.workspace_wrapper.is_some() {
@@ -366,7 +366,7 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     if unit.profile.codegen_backend.is_some() || bcx.extra_args_for(unit).is_some() {
         return Err(Bypass::CompilerOptions);
     }
-    if unit.profile.incremental && product != Product::Library {
+    if unit.profile.incremental && product.links_host_tool() {
         return Err(Bypass::Incremental);
     }
     if bcx.gctx.cli_unstable().binary_dep_depinfo || bcx.gctx.cli_unstable().checksum_freshness {
@@ -423,7 +423,7 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
         for path in [bcx.ws.build_dir(), bcx.ws.target_dir()] {
             let path = path.into_path_unlocked();
             if path.starts_with(root) {
-                if product != Product::Library || path.parent() != Some(root) {
+                if product.links_host_tool() || path.parent() != Some(root) {
                     return Err(Bypass::PackageLayout);
                 }
                 excluded.push(path);
@@ -440,7 +440,7 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     } else {
         return Err(Bypass::SourceKind);
     };
-    if product != Product::Library {
+    if product.links_host_tool() {
         let id = runner
             .unit_cache
             .as_ref()
@@ -449,7 +449,7 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
         key.str_field("host-link-id", id);
     }
     match product {
-        Product::Library => {}
+        Product::Library | Product::Metadata => {}
         Product::BuildScript => key.str_field("product", "build-script"),
         Product::ProcMacro => key.str_field("product", "proc-macro"),
     }
@@ -466,16 +466,31 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Product {
     Library,
+    Metadata,
     BuildScript,
     ProcMacro,
 }
 
 impl Product {
+    fn links_host_tool(self) -> bool {
+        matches!(self, Self::BuildScript | Self::ProcMacro)
+    }
+
     fn classify(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Self, Bypass> {
-        if matches!(
-            unit.mode,
-            CompileMode::Build | CompileMode::Check { test: false }
-        ) && unit.target.is_lib()
+        // Check emits only metadata and dep-info, even for a test harness
+        // or executable. The full request distinguishes --test and crate
+        // type. Never admit a linked executable through this branch.
+        if unit.mode.is_check()
+            && !unit.target.is_custom_build()
+            && matches!(
+                unit.target.rustc_crate_types().as_slice(),
+                [CrateType::Lib | CrateType::Rlib | CrateType::Bin]
+            )
+        {
+            return Ok(Self::Metadata);
+        }
+        if unit.mode == CompileMode::Build
+            && unit.target.is_lib()
             && matches!(
                 unit.target.rustc_crate_types().as_slice(),
                 [CrateType::Lib | CrateType::Rlib]
@@ -537,6 +552,7 @@ impl Product {
 
     fn accepts(self, unit: &Unit, name: &Path) -> bool {
         match self {
+            Self::Metadata => name.extension().is_some_and(|ext| ext == "rmeta"),
             Self::Library => matches!(
                 name.extension().and_then(|ext| ext.to_str()),
                 Some("rlib" | "rmeta")
@@ -610,8 +626,7 @@ impl Recipe {
         for file in &*runner.outputs(unit).ok()? {
             // The target description lists a possible .dwp companion
             // even with split debuginfo disabled.
-            if product != Product::Library && file.flavor == crate::compiler::FileFlavor::DebugInfo
-            {
+            if product.links_host_tool() && file.flavor == crate::compiler::FileFlavor::DebugInfo {
                 continue;
             }
             let name = file.path.strip_prefix(&output).ok()?;
@@ -636,7 +651,9 @@ impl Recipe {
         } else {
             None
         };
-        let generated_root = if product == Product::Library
+        let generated_root = if !product.links_host_tool()
+            && unit.target.is_lib()
+            && !unit.mode.is_rustc_test()
             && matches!(unit.profile.trim_paths, TomlTrimPaths::All)
             && cache.generated_packages.contains(unit.pkg.name().as_str())
             && runner.bcx.ws.is_member(&unit.pkg)
@@ -696,8 +713,8 @@ impl Recipe {
             return Some(Compilation::Ready(self.ready(cmd)?));
         }
         // Never wait for object files, or restore on provisional evidence.
-        // Only pure library builds can use metadata for every extern.
-        if self.product != Product::Library {
+        // Only unlinked products can use metadata for every extern.
+        if self.product.links_host_tool() {
             return None;
         }
         let metadata = self.dependencies.metadata()?;
@@ -734,7 +751,7 @@ impl Recipe {
             hash.hash_field("dependencies", b"", dependencies.digest);
         }
         hash_arguments(&mut hash, cmd, &self)?;
-        if self.product != Product::Library {
+        if self.product.links_host_tool() {
             hash_linker(&mut hash, cmd, &self.sysroot, self.linker)?;
         }
         // Other environment reads are reported in dep-info by env!/option_env!.
@@ -866,7 +883,7 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
                 hash.str_field("arg", value);
             }
         } else if let Some(driver) = value.strip_prefix("linker=")
-            && recipe.product != Product::Library
+            && recipe.product.links_host_tool()
         {
             // Only accept an explicit selection of the same GNU driver
             // we fingerprint below. Preserve its spelling in the request.

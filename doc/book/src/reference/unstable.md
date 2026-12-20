@@ -2240,7 +2240,23 @@ $ cargo +nightly build -Zbuild-cache
 ```
 
 The experiment covers `build` and `check` for library
-dependencies. These may be registry libraries with a package checksum, or
+dependencies. It also covers metadata-only checks of binaries, examples,
+unit and integration tests, and benchmarks. For example, with a workspace
+that sets `trim-paths = "all"` in `[profile.dev]`,
+run the following command from two checkouts sharing a Cargo home.
+
+```console
+$ cargo +nightly check -Zbuild-cache --workspace --all-targets --message-format=json
+```
+
+Cargo distinguishes test harness checks from ordinary checks. The
+metadata from either check cannot replace linking an executable.
+`cargo test --no-run` and test runners still build their own harnesses.
+Tools that wrap the compiler, including Clippy, retain their normal checks.
+An editor that runs Cargo with a compiler wrapper
+can have different eligibility from a shell invocation.
+
+Library dependencies may be registry libraries with a package checksum, or
 Git libraries resolved to a full commit and workspace libraries with
 `trim-paths = "all"`. A workspace library can be a primary target, including
 at the workspace root. Target and build directories can be outside the
@@ -2416,7 +2432,8 @@ $ CARGO_LOG=cargo::build_cache_report=debug cargo +nightly build -Zbuild-cache 2
 
 Read the JSON following each `build-cache-unit-v1 ` marker. This target
 exposes package names, versions, target names, kinds and compile modes in
-`identity`. The numeric `identity.unit` is local to the graph. Compare
+`identity`. For check mode, `identity.test` distinguishes test harnesses
+from ordinary checks. The numeric `identity.unit` is local to the graph. Compare
 packages across builds by name, version, target and mode. Separate feature
 sets or profiles can produce multiple units. The records omit paths,
 arguments, environment values and cache keys. Other stderr messages can

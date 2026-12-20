@@ -10,7 +10,7 @@
 //! | Build script | Same stdout and generated files | Changed directives, files or missing evidence |
 //! | Build script executable | Completed Rust libraries | Changed source, artifact or toolchain |
 //! | Procedural macro | Declared expansion environment | Unknown runtime inputs |
-//! | Other targets | Never | Binaries, docs and script runs |
+//! | Check | Metadata-only tests and binaries | Linked applications and test harnesses |
 
 use cargo_test_support::{Execs, Project, git, project};
 
@@ -94,7 +94,7 @@ fn prefetch_starts_with_runnable_dependencies() {
                 .map(|(name, _)| name)
         })
         .collect();
-    assert_eq!(lookups, ["leaf", "mid"]);
+    assert_eq!(lookups, ["leaf", "mid", "app"]);
 }
 
 #[cargo_test]
@@ -1413,4 +1413,77 @@ fn macro_rechecks_indirect_outputs_and_rejects_native_directives() {
             .with_stdout_data(&format!("42 [ROOT]/{root}\n"))
             .run();
     }
+}
+
+#[cargo_test]
+fn check_all_targets_reuses_metadata_and_rechecks_test_inputs() {
+    let workspace = |dir: &str| {
+        project()
+            .at(dir)
+            .file(
+                "Cargo.toml",
+                r#"
+            [workspace]
+            members = ["app"]
+            resolver = "2"
+            [profile.dev]
+            trim-paths = "all"
+            incremental = false
+        "#,
+            )
+            .file(
+                "app/Cargo.toml",
+                r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2021"
+        "#,
+            )
+            .file("app/src/lib.rs", "pub fn value() -> u8 { 1 }")
+            .file("app/src/main.rs", "fn main() { let _ = app::value(); }")
+            .file(
+                "app/examples/demo.rs",
+                "fn main() { let _ = app::value(); }",
+            )
+            .file(
+                "app/tests/it.rs",
+                "#[test] fn check() { assert_eq!(app::value(), 1); }",
+            )
+            .file(
+                "app/benches/load.rs",
+                "#[test] fn bench() { assert_eq!(app::value(), 1); }",
+            )
+            .build()
+    };
+    let all = |p: &Project| {
+        let mut cmd = check(p);
+        cmd.args(&["--workspace", "--all-targets", "--message-format=json"])
+            .env("CARGO_LOG", "cargo::build_cache_report=debug");
+        cmd
+    };
+    let first = workspace("producer");
+    all(&first)
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name app [..]--test [..]")
+        .run();
+    let second = workspace("consumer");
+    all(&second)
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name [..]")
+        .with_stderr_contains(r#"[..]build-cache-summary-v1 [..]"installed":[..]"jobs":7[..]"#)
+        .run();
+    second
+        .cargo("test -v --workspace --no-run -Zbuild-cache")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name it [..]--test [..]")
+        .run();
+    let changed = workspace("changed");
+    changed.change_file(
+        "app/src/lib.rs",
+        r#"#[cfg(test)] compile_error!("test input changed"); pub fn value() -> u8 { 1 }"#,
+    );
+    all(&changed)
+        .with_status(101)
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name app [..]--test [..]")
+        .with_stdout_contains("[..]test input changed[..]")
+        .run();
 }
