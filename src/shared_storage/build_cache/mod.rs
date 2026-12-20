@@ -366,7 +366,7 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     if unit.profile.codegen_backend.is_some() || bcx.extra_args_for(unit).is_some() {
         return Err(Bypass::CompilerOptions);
     }
-    if unit.profile.incremental {
+    if unit.profile.incremental && product != Product::Library {
         return Err(Bypass::Incremental);
     }
     if bcx.gctx.cli_unstable().binary_dep_depinfo || bcx.gctx.cli_unstable().checksum_freshness {
@@ -560,6 +560,8 @@ pub(crate) struct Recipe {
     dependencies: dependencies::Inputs,
     /// The package's own script output, if the user permits relocation.
     generated_root: Option<PathBuf>,
+    /// Rustc's private incremental state never enters the cached outputs.
+    incremental: Option<PathBuf>,
     source: PathBuf,
     build: PathBuf,
     output: PathBuf,
@@ -651,6 +653,10 @@ impl Recipe {
         Some(Self {
             checkout,
             generated_root,
+            incremental: unit
+                .profile
+                .incremental
+                .then(|| runner.files().incremental_dir(unit).to_owned()),
             product,
             linker,
             excluded,
@@ -779,6 +785,7 @@ impl Recipe {
 fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -> Option<()> {
     let mut args = cmd.get_args();
     let mut portable = false;
+    let mut incremental = recipe.incremental.as_deref();
     while let Some(arg) = args.next() {
         let value = arg.to_str()?;
         if value == "--cfg" {
@@ -790,6 +797,13 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
             }
             hash.str_field("arg", value);
             hash.str_field("arg", cfg);
+        } else if let Some(dir) = value.strip_prefix("incremental=") {
+            // Only the exact directory chosen by Cargo may vary. The
+            // compiler will validate its own session on the next local edit.
+            if Path::new(dir) != incremental.take()? {
+                return None;
+            }
+            hash.field("incremental", b"");
         } else if value == "--out-dir" {
             if Path::new(args.next()?) != recipe.output {
                 return None;
@@ -873,6 +887,9 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
         } else {
             hash.str_field("arg", value);
         }
+    }
+    if incremental.is_some() {
+        return None;
     }
     // Even an empty rlib can embed absolute source paths in metadata.
     if !portable {

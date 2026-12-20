@@ -4,7 +4,7 @@
 //! | --- | --- | --- |
 //! | Registry library | Pinned source | Changed package, tool, flags or environment |
 //! | Git library | Same resolved commit | Different commit or source |
-//! | Path dependency | Trimmed workspace library | Untrimmed, incremental, wrapper |
+//! | Path dependency | Trimmed workspace library | Untrimmed, wrapper |
 //! | Explicit target | Object trimming at the same source path | Changed profile or target |
 //! | Transitive dependencies | Finished leaf outputs | Changed bytes or metadata only so far |
 //! | Build script | Same stdout and generated files | Changed directives, files or missing evidence |
@@ -123,6 +123,49 @@ fn path_and_finished_dependency_inputs() {
     check(&fixture("reverted", SOURCE))
         .with_stderr_does_not_contain(LEAF)
         .with_stderr_does_not_contain(MID)
+        .run();
+}
+
+#[cargo_test]
+fn incremental_session_stays_local_across_restore_edit_and_revert() {
+    let build = |p: &Project| {
+        let mut cmd = p.cargo("build -v -Zbuild-cache -Zfine-grain-locking");
+        cmd.masquerade_as_nightly_cargo(&["build-cache", "fine-grain-locking"])
+            .env("CARGO_INCREMENTAL", "1");
+        cmd
+    };
+    let writer = fixture("writer", SOURCE);
+    let reader = fixture("reader", SOURCE);
+    build(&writer).with_stderr_contains(LEAF).run();
+    build(&reader).with_stderr_does_not_contain(LEAF).run();
+    let sessions = || reader.glob("target/debug/incremental/leaf-*").count();
+    assert_eq!(sessions(), 0);
+    let verify = |n: u32| {
+        reader
+            .process(reader.bin("app"))
+            .with_stdout_data(&format!("{n} [ROOT]/reader\n"))
+            .run();
+    };
+    verify(42);
+    build(&reader)
+        .with_stderr_does_not_contain("[RUNNING] [..]")
+        .run();
+    reader.change_file("leaf/src/lib.rs", "pub const fn value()->u32 { 7 }");
+    build(&reader).with_stderr_contains(LEAF).run();
+    assert_eq!(sessions(), 1);
+    verify(7);
+    reader.change_file("leaf/src/lib.rs", SOURCE);
+    build(&reader).with_stderr_does_not_contain(LEAF).run();
+    assert_eq!(sessions(), 1);
+    verify(42);
+    reader.change_file("leaf/src/lib.rs", "pub const fn value()->u32 { 13 }");
+    build(&reader).with_stderr_contains(LEAF).run();
+    verify(13);
+
+    let separate = fixture("separate", SOURCE);
+    build(&separate)
+        .env("CARGO_INCREMENTAL", "0")
+        .with_stderr_contains(LEAF)
         .run();
 }
 

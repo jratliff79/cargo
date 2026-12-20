@@ -2239,7 +2239,7 @@ build directories. This option works independently of
 $ cargo +nightly build -Zbuild-cache
 ```
 
-The experiment covers `build` and `check` for non-incremental library
+The experiment covers `build` and `check` for library
 dependencies. These may be registry libraries with a package checksum, or
 Git libraries resolved to a full commit and workspace libraries with
 `trim-paths = "all"`. A workspace library can be a primary target, including
@@ -2247,6 +2247,11 @@ at the workspace root. Target and build directories can be outside the
 package or direct children of its root. Cargo omits these output directories
 from the package snapshot. Reading untracked source inputs there prevents
 publication.
+Incremental library compilations can share finished artifacts. Cargo
+keeps incremental and non-incremental results separate. It does not
+restore, erase, or upload rustc's incremental working directory. The first
+edit after restoring a library into a new worktree may therefore require
+a full local compilation. Later edits can use the local incremental state.
 Compilations with companion path mapping files still run normally. Explicit
 reads of `CARGO_MANIFEST_DIR` remain sensitive to relocation.
 With `trim-paths = "object"`, Cargo can reuse workspace
