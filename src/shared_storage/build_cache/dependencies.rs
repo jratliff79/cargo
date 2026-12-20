@@ -131,9 +131,13 @@ impl Inputs {
                 let id = runner.unit_cache.as_ref()?.macro_id.as_deref()?;
                 inputs.macro_identity = Some(ContentHash::of_bytes(id.as_bytes()));
                 let outputs = runner.outputs(dep).ok()?;
-                let mut libraries = outputs
-                    .iter()
-                    .filter(|output| output.flavor != crate::compiler::FileFlavor::DebugInfo);
+                let mut libraries = outputs.iter().filter(|output| {
+                    !matches!(
+                        output.flavor,
+                        crate::compiler::FileFlavor::DebugInfo
+                            | crate::compiler::FileFlavor::Unremap
+                    )
+                });
                 let path = &libraries.next()?.path;
                 if path.extension()? != "so" || libraries.next().is_some() {
                     return None;
@@ -144,6 +148,9 @@ impl Inputs {
                 inputs.artifacts.insert(path.clone(), relative.to_owned());
             } else {
                 for output in &*runner.outputs(dep).ok()? {
+                    if output.flavor == crate::compiler::FileFlavor::Unremap {
+                        continue;
+                    }
                     let path = &output.path;
                     if !matches!(path.extension()?.to_str()?, "rmeta" | "rlib") {
                         return None;

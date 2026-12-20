@@ -479,6 +479,60 @@ fn primary_compiler_override_runs_even_with_a_cached_library() {
 }
 
 #[cargo_test]
+fn debug_path_maps_use_local_paths_on_a_hit() {
+    for root in ["producer", "consumer"] {
+        let p = project()
+            .at(root)
+            .file(
+                "Cargo.toml",
+                r#"
+                [package]
+                name = "local_maps"
+                version = "0.1.0"
+                edition = "2021"
+                [profile.dev]
+                trim-paths = "all"
+                debug = "line-tables-only"
+            "#,
+            )
+            .file("src/lib.rs", SOURCE)
+            .file(
+                "src/main.rs",
+                "fn main() { println!(\"{}\", local_maps::value()); }",
+            )
+            .build();
+        let lib = "[RUNNING] [..]rustc --crate-name local_maps [..]--crate-type lib [..]";
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"]);
+        if root == "consumer" {
+            cmd.with_stderr_does_not_contain(lib);
+        } else {
+            cmd.with_stderr_contains(lib);
+        }
+        cmd.run();
+        let map = p
+            .glob("target/debug/build/local_maps/*/out/*.rlib.trim-paths.json")
+            .next()
+            .unwrap()
+            .unwrap();
+        let map = p.read_file(map);
+        let map: serde_json::Value = serde_json::from_str(&map).unwrap();
+        assert_eq!(map["workspace_root"], p.root().to_str().unwrap());
+        assert!(map["remaps"].as_array().unwrap().iter().any(|entry| {
+            entry["from"] == "/cargo/build-dir"
+                && entry["to"] == p.root().join("target").to_str().unwrap()
+        }));
+        p.process(p.bin("local_maps"))
+            .with_stdout_data("42\n")
+            .run();
+        p.cargo("build -v -Zbuild-cache")
+            .masquerade_as_nightly_cargo(&["build-cache"])
+            .with_stderr_does_not_contain("[RUNNING] [..]")
+            .run();
+    }
+}
+
+#[cargo_test]
 fn primary_workspace_library() {
     const APP: &str = "[RUNNING] [..]rustc --crate-name app [..]--crate-type lib [..]";
     for (root, source) in [

@@ -655,7 +655,7 @@ fn rustc(
         Bypass, Capture, Restore,
         report::{Decision, Miss, PublicationStatus, timer},
     };
-    let cache_recipe = if sbom.is_none() && unremap_content.is_none() {
+    let cache_recipe = if sbom.is_none() {
         crate::shared_storage::build_cache::Recipe::prepare(build_runner, unit)
     } else {
         Err(Bypass::AuxiliaryOutput)
@@ -693,6 +693,18 @@ fn rustc(
             add_custom_flags(&mut rustc, &script_outputs, script_metadatas)?;
         }
 
+        // Path maps are local to this invocation. Generate them even when
+        // restoring a library first built as a non-root dependency.
+        let write_unremap = |directory: &Path| -> CargoResult<()> {
+            if let Some(content) = &unremap_content {
+                for file in &unremap_files {
+                    let file = directory.join(file.strip_prefix(&root)?);
+                    tracing::debug!("writing unremap file to {}", file.display());
+                    paths::write_atomic(&file, content)?;
+                }
+            }
+            Ok(())
+        };
         let translate = |raw: &Path, dest: &Path| {
             fingerprint::translate_dep_info(
                 raw,
@@ -731,7 +743,7 @@ fn rustc(
             let staged = request.stage(&rustc, &rustc_dep_info_loc);
             let miss = match staged {
                 Ok(Restore::Staged(staged)) => {
-                    let message = staged.install(&root, &dep_info_loc, translate)?;
+                    let message = staged.install(&root, &dep_info_loc, translate, write_unremap)?;
                     paths::set_file_time_no_err(dep_info_loc, timestamp);
                     if let Some(line) = message {
                         on_stderr_line(
@@ -764,12 +776,7 @@ fn rustc(
             }
         }
 
-        if let Some(content) = &unremap_content {
-            for file in &unremap_files {
-                tracing::debug!("writing unremap file to {}", file.display());
-                paths::write_atomic(file, content)?;
-            }
-        }
+        write_unremap(&root)?;
 
         let command = state
             .measurement

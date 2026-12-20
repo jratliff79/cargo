@@ -624,6 +624,10 @@ impl Recipe {
         let output = runner.files().output_dir(unit);
         let mut outputs = BTreeSet::new();
         for file in &*runner.outputs(unit).ok()? {
+            // Cargo writes these independently from the current path mappings.
+            if file.flavor == crate::compiler::FileFlavor::Unremap {
+                continue;
+            }
             // The target description lists a possible .dwp companion
             // even with split debuginfo disabled.
             if product.links_host_tool() && file.flavor == crate::compiler::FileFlavor::DebugInfo {

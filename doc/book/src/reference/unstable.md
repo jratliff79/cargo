@@ -2268,7 +2268,8 @@ keeps incremental and non-incremental results separate. It does not
 restore, erase, or upload rustc's incremental working directory. The first
 edit after restoring a library into a new worktree may therefore require
 a full local compilation. Later edits can use the local incremental state.
-Compilations with companion path mapping files still run normally. Explicit
+For a root library with debug information Cargo recreates the
+`.trim-paths.json` companion file from the current checkout's paths. Explicit
 reads of `CARGO_MANIFEST_DIR` remain sensitive to relocation.
 With `trim-paths = "object"`, Cargo can reuse workspace
 libraries across output directories at the same source location, including

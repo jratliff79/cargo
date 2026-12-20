@@ -18,6 +18,7 @@ impl Staged {
         output: &Path,
         dep_info: &Path,
         translate: impl FnOnce(&Path, &Path) -> CargoResult<()>,
+        write_companions: impl FnOnce(&Path) -> CargoResult<()>,
     ) -> CargoResult<Option<String>> {
         match dep_info.symlink_metadata() {
             Ok(meta) => anyhow::ensure!(
@@ -31,6 +32,7 @@ impl Staged {
         let translated =
             tempfile::NamedTempFile::new_in(dep_info.parent().unwrap())?.into_temp_path();
         translate(&self.raw, &translated)?;
+        write_companions(self.dir.path())?;
         // The dirty job created an empty directory. One rename installs all
         // compiler outputs. No compiler may run after this mutation fails.
         fs::remove_dir(output)?;
