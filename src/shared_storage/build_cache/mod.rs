@@ -262,7 +262,7 @@ enum Bypass {
     NativeLinks,
     HostLinkIdentity,
     HostPlatform,
-    HostDebugInfo,
+    HostOutputLayout,
     HostDependency,
     OutputLayout,
     Wrapper,
@@ -463,8 +463,15 @@ impl Product {
         {
             return Err(Bypass::HostPlatform);
         }
-        if unit.profile.debuginfo.is_turned_on() {
-            return Err(Bypass::HostDebugInfo);
+        // GNU DWARF is embedded by default. Split debug companions
+        // and runtime paths require additional output and path checks.
+        if unit.profile.rpath
+            || unit
+                .profile
+                .split_debuginfo
+                .is_some_and(|mode| mode.as_str() != "off")
+        {
+            return Err(Bypass::HostOutputLayout);
         }
         if !matches!(unit.profile.trim_paths, TomlTrimPaths::All) {
             return Err(Bypass::UntrimmedPaths);
@@ -477,6 +484,12 @@ impl Product {
                 || !dep.rustflags.is_empty()
                 || !dep.profile.rustflags.is_empty()
                 || dep.profile.codegen_backend.is_some()
+                || dep
+                    .profile
+                    .split_debuginfo
+                    .is_some_and(|mode| mode.as_str() != "off")
+                || (dep.profile.debuginfo.is_turned_on()
+                    && !matches!(dep.profile.trim_paths, TomlTrimPaths::All))
                 || runner.bcx.extra_args_for(dep).is_some()
             {
                 return Err(Bypass::HostDependency);
@@ -549,7 +562,7 @@ impl Recipe {
         let mut outputs = BTreeSet::new();
         for file in &*runner.outputs(unit).ok()? {
             // The target description lists a possible .dwp companion
-            // even when debuginfo is disabled for the host compilation.
+            // even with split debuginfo disabled.
             if product != Product::Library && file.flavor == crate::compiler::FileFlavor::DebugInfo
             {
                 continue;

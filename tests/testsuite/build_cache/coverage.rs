@@ -1050,3 +1050,39 @@ fn generated_source_preserves_out_dir_and_invalidation() {
         .with_stderr_contains(LEAF)
         .run();
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn embedded_host_debug_info_is_profile_specific() {
+    for profile in ["dev", "release"] {
+        for role in ["producer", "consumer", "changed"] {
+            let root = format!("{profile}-{role}");
+            let p = macro_project(&root, 42);
+            p.change_file("mid/src/lib.rs", "pub fn value()->u32 { leaf::value!() }");
+            let mut cmd = p.cargo("build -v -Zbuild-cache");
+            let debug = if role == "changed" { 1 } else { 2 };
+            cmd.masquerade_as_nightly_cargo(&["build-cache"])
+                .arg("--profile")
+                .arg(profile)
+                .arg("--config")
+                .arg(format!("profile.{profile}.trim-paths='all'"))
+                .arg("--config")
+                .arg(format!("profile.{profile}.build-override.debug={debug}"))
+                .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture");
+            if role == "consumer" {
+                cmd.with_stderr_does_not_contain(LEAF);
+            } else {
+                cmd.with_stderr_contains(LEAF);
+            }
+            cmd.with_stderr_contains(MID).run();
+            let bin = if profile == "dev" {
+                p.bin("app")
+            } else {
+                p.release_bin("app")
+            };
+            p.process(bin)
+                .with_stdout_data(&format!("42 [ROOT]/{root}\n"))
+                .run();
+        }
+    }
+}
