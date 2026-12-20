@@ -108,11 +108,84 @@ pub(in crate::shared_storage) fn collect_obsolete_intents(
     Ok(())
 }
 
+#[derive(Default)]
+enum Turn {
+    #[default]
+    Fresh,
+    Recovered,
+}
+
+#[derive(Default)]
+struct Backlog {
+    // Includes in-flight and deferred entries. A peer may create the
+    // same intent after our scan without ever delivering it.
+    owned: BTreeSet<PathBuf>,
+    fresh: VecDeque<PathBuf>,
+    recovered: VecDeque<PathBuf>,
+    turn: Turn,
+    overflow: Option<PathBuf>,
+}
+
+impl Backlog {
+    fn scan(dir: &Path) -> io::Result<Self> {
+        let mut recovered = VecDeque::new();
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "json") {
+                recovered.push_back(path);
+                if recovered.len() > MAX_PENDING {
+                    break;
+                }
+            }
+        }
+        // Vary the first retry across short commands, including when one
+        // permanently unavailable item sits at the head of the directory.
+        recovered.make_contiguous().shuffle(&mut rand::rng());
+        let overflow = if recovered.len() > MAX_PENDING {
+            recovered.pop_back()
+        } else {
+            None
+        };
+        Ok(Self {
+            recovered,
+            overflow,
+            ..Self::default()
+        })
+    }
+
+    fn track_recovered(mut self) -> Self {
+        self.owned.extend(self.recovered.iter().cloned());
+        self
+    }
+
+    fn len(&self) -> usize {
+        self.fresh.len() + self.recovered.len()
+    }
+
+    fn pop(&mut self) -> Option<PathBuf> {
+        let path = match self.turn {
+            Turn::Fresh => self
+                .fresh
+                .pop_front()
+                .or_else(|| self.recovered.pop_front()),
+            Turn::Recovered => self
+                .recovered
+                .pop_front()
+                .or_else(|| self.fresh.pop_front()),
+        };
+        self.turn = match self.turn {
+            Turn::Fresh => Turn::Recovered,
+            Turn::Recovered => Turn::Fresh,
+        };
+        path
+    }
+}
+
 struct Outbox {
     dir: PathBuf,
     repository: ContentHash,
     pending: AtomicUsize,
-    ready: Mutex<VecDeque<PathBuf>>,
+    ready: Mutex<Backlog>,
     // The stripes cover only this process. Conditional writes still
     // protect against other clients and repository replacement.
     publishers: [Mutex<()>; 64],
@@ -130,17 +203,7 @@ impl Outbox {
             .join(".outbox")
             .join(id.finalize().to_hex().as_str());
         paths::create_dir_all(&dir)?;
-        let mut ready: VecDeque<_> = fs::read_dir(&dir)?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-            .take(MAX_PENDING)
-            .collect();
-        // A slow or permanently unavailable member must not consume
-        // every short build's retry budget in directory iteration order.
-        if ready.len() > 1 {
-            ready.make_contiguous().shuffle(&mut rand::rng());
-        }
+        let ready = Backlog::scan(&dir)?.track_recovered();
         Ok(Self {
             dir,
             repository,
@@ -151,43 +214,65 @@ impl Outbox {
     }
 
     fn record(&self, intent: &Intent) -> CargoResult<Option<PathBuf>> {
-        if self
-            .pending
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < MAX_PENDING).then_some(n + 1)
-            })
-            .is_err()
+        let data = serde_json::to_vec(intent)?;
+        let path = self
+            .dir
+            .join(format!("{}.json", ContentHash::of_bytes(&data)));
         {
-            anyhow::bail!("storage outbox full");
+            let mut ready = self.ready.lock().unwrap();
+            if ready.owned.contains(&path) {
+                return Ok(None);
+            }
+            ensure!(ready.owned.len() < MAX_PENDING, "storage outbox full");
+            ready.owned.insert(path.clone());
+            self.pending.fetch_add(1, Ordering::Relaxed);
         }
-        let result = (|| {
-            let data = serde_json::to_vec(intent)?;
-            let path = self
-                .dir
-                .join(format!("{}.json", ContentHash::of_bytes(&data)));
+        // Reserve the slot before staging, but do not hold the queue lock
+        // through file I/O. Adopt a peer's identical durable request.
+        let persist = || -> CargoResult<()> {
             let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
             tmp.write_all(&data)?;
             match tmp.persist_noclobber(&path) {
-                Ok(_) => Ok(Some(path)),
-                Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+                Ok(_) => Ok(()),
+                Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
                 Err(e) => Err(e.into()),
             }
-        })();
-        if !matches!(result, Ok(Some(_))) {
+        };
+        persist().inspect_err(|_| self.release(&path))?;
+        Ok(Some(path))
+    }
+
+    fn release(&self, path: &Path) {
+        let mut ready = self.ready.lock().unwrap();
+        if ready.owned.remove(path) {
             self.pending.fetch_sub(1, Ordering::Relaxed);
         }
-        result
     }
 
     fn next(&self) -> Option<PathBuf> {
-        self.ready.lock().unwrap().pop_front()
+        let mut ready = self.ready.lock().unwrap();
+        if let Some(path) = ready.pop() {
+            return Some(path);
+        }
+        // Multiple processes can collectively exceed one writer's window.
+        // Only rescan after the previous window was fully acknowledged.
+        // A failed item must never cause an unbounded retry loop.
+        if ready.overflow.is_some() && self.pending.load(Ordering::Relaxed) == 0 {
+            let Ok(next) = Backlog::scan(&self.dir) else {
+                self.pending.fetch_add(1, Ordering::Relaxed);
+                return None;
+            };
+            self.pending.fetch_add(next.len(), Ordering::Relaxed);
+            *ready = next.track_recovered();
+            return ready.pop();
+        }
+        None
     }
 
     fn acknowledge(&self, path: &Path) {
-        if fs::remove_file(path).is_ok() {
-            let _ = self
-                .pending
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        // A peer sharing the same home can acknowledge the very same file.
+        if !fs::remove_file(path).is_err_and(|e| e.kind() != io::ErrorKind::NotFound) {
+            self.release(path);
         }
     }
 
@@ -703,7 +788,7 @@ impl Persistence {
             // channel already guarantees a wakeup. The durable intent
             // survives shutdown even if no more messages are processed.
             let mut ready = outbox.ready.lock().unwrap();
-            ready.push_back(path);
+            ready.fresh.push_back(path);
             if ready.len() == 1
                 && let Some(tx) = self.queue.lock().unwrap().as_ref()
             {
@@ -1432,6 +1517,53 @@ mod tests {
         assert_eq!(totals.blob_writes, 2);
         assert_eq!(totals.reused_uploads, 2);
         assert_eq!(totals.index_writes, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn backlogs_give_new_and_recovered_work_a_turn() {
+        let mut ready = Backlog::default();
+        ready.fresh.extend(["one".into(), "two".into()]);
+        ready.recovered.extend(["old".into(), "older".into()]);
+        for name in ["one", "old", "two", "older"] {
+            assert_eq!(ready.pop().unwrap(), Path::new(name));
+        }
+    }
+
+    #[test]
+    fn adopt_an_unacknowledged_intent_created_after_open() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(&tmp.path().join("local"))?;
+        let path = tmp.path().join("tier");
+        let id = ContentHash::of_bytes(b"repository");
+        let worker = Outbox::open(&store, &path, id)?;
+        let peer = Outbox::open(&store, &path, id)?;
+        let item = candidate(&store, b"payload");
+        let intent = Intent::new(LookupKey::from_hash(id), &item)?;
+        let file = peer.record(&intent)?.unwrap();
+        drop(peer);
+        assert_eq!(worker.record(&intent)?, Some(file.clone()));
+        assert!(worker.record(&intent)?.is_none());
+        assert_eq!(worker.pending.load(Ordering::Relaxed), 1);
+        worker.acknowledge(&file);
+        assert_eq!(worker.pending.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn acknowledgement_by_a_peer_releases_capacity() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(&tmp.path().join("local"))?;
+        let path = tmp.path().join("tier");
+        let id = ContentHash::of_bytes(b"repository");
+        let a = Outbox::open(&store, &path, id)?;
+        let item = candidate(&store, b"payload");
+        let intent = Intent::new(LookupKey::from_hash(id), &item)?;
+        let file = a.record(&intent)?.unwrap();
+        let b = Outbox::open(&store, &path, id)?;
+        a.acknowledge(&file);
+        b.acknowledge(&b.next().unwrap());
+        assert_eq!(b.pending.load(Ordering::Relaxed), 0);
         Ok(())
     }
 
