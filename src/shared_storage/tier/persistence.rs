@@ -713,6 +713,7 @@ impl Tier for Transfer<'_> {
 }
 
 pub(crate) struct Persistence {
+    prefetch_timeout: Duration,
     queue: Mutex<Option<SyncSender<Work>>>,
     consumers: OnceLock<Arc<Consumers>>,
     unqueued: AtomicUsize,
@@ -725,11 +726,13 @@ pub(crate) struct Persistence {
 
 impl Persistence {
     pub(crate) fn start(gctx: &GlobalContext, store: Arc<Store>) -> CargoResult<Option<Self>> {
+        let prefetch_timeout =
+            super::config::timeout(gctx, "prefetch-timeout-ms", PREFETCH, 10_000)?;
         let worker = match Destination::configured(gctx)? {
             Some(Destination::Directory(dir)) => {
                 let path = dir.join("cargo").join("v1");
                 let tier = Box::new(Directory::new(&path));
-                Self::spawn(store, path, tier)
+                Self::spawn(store, path, tier, prefetch_timeout)
             }
             #[cfg(unix)]
             Some(Destination::Service { endpoint, command }) if gctx.network_allowed() => {
@@ -737,8 +740,14 @@ impl Persistence {
                     endpoint.clone(),
                     store.layout.staging.clone(),
                     command,
+                    super::config::timeout(
+                        gctx,
+                        "request-timeout-ms",
+                        super::ipc::DEFAULT_TIMEOUT,
+                        5000,
+                    )?,
                 );
-                Self::spawn(store, endpoint, Box::new(tier))
+                Self::spawn(store, endpoint, Box::new(tier), prefetch_timeout)
             }
             _ => return Ok(None),
         };
@@ -751,7 +760,12 @@ impl Persistence {
         }
     }
 
-    fn spawn(store: Arc<Store>, path: PathBuf, mut tier: Box<dyn Tier>) -> CargoResult<Self> {
+    fn spawn(
+        store: Arc<Store>,
+        path: PathBuf,
+        mut tier: Box<dyn Tier>,
+        prefetch_timeout: Duration,
+    ) -> CargoResult<Self> {
         let (tx, rx) = mpsc::sync_channel(CHANNEL);
         let (finish, done) = mpsc::sync_channel(1);
         let outbox = Arc::new(OnceLock::new());
@@ -775,6 +789,7 @@ impl Persistence {
             })?;
         Ok(Self {
             reads,
+            prefetch_timeout,
             queue: Mutex::new(Some(tx)),
             consumers: OnceLock::new(),
             unqueued: AtomicUsize::new(0),
@@ -816,7 +831,7 @@ impl Persistence {
         jobs: u32,
         interested: impl Fn(LookupKey, &Candidate) -> bool + Send + Sync + 'static,
     ) {
-        let deadline = Instant::now() + PREFETCH;
+        let deadline = Instant::now() + self.prefetch_timeout;
         let mut consumers = Consumers::default();
         let keys: Vec<_> = keys.filter(|&key| consumers.register(key)).collect();
         let consumers = Arc::new(consumers);
@@ -1741,7 +1756,7 @@ mod tests {
         let last = keys[INITIAL_LOOKUPS];
         let item = candidate(&source, b"payload");
         publish(&mut remote, &source.layout, last, item)?;
-        let worker = Persistence::spawn(store.clone(), path.clone(), Box::new(remote))?;
+        let worker = Persistence::spawn(store.clone(), path.clone(), Box::new(remote), PREFETCH)?;
         let (resume, hold) = mpsc::channel();
         let (started, waiting) = mpsc::channel();
         let hold = Mutex::new(hold);
@@ -2024,8 +2039,14 @@ mod tests {
             queue.record(&Intent::new(key, &item)?)?;
             keys.push(key);
         }
-        let start =
-            || Persistence::spawn(store.clone(), path.clone(), Box::new(Directory::new(&path)));
+        let start = || {
+            Persistence::spawn(
+                store.clone(),
+                path.clone(),
+                Box::new(Directory::new(&path)),
+                PREFETCH,
+            )
+        };
         let first = start()?;
         let second = start()?;
         std::thread::scope(|scope| {
@@ -2062,8 +2083,12 @@ mod tests {
             outbox.record(&Intent::new(key, &item)?)?.unwrap();
             keys.push(key);
         }
-        let worker =
-            Persistence::spawn(store.clone(), path.clone(), Box::new(Directory::new(&path)))?;
+        let worker = Persistence::spawn(
+            store.clone(),
+            path.clone(),
+            Box::new(Directory::new(&path)),
+            PREFETCH,
+        )?;
         worker.prefetch(&store, std::iter::empty());
         worker.finish(Duration::from_secs(5))?;
         drop(worker);
@@ -2097,6 +2122,7 @@ mod tests {
                 store.clone(),
                 remote.clone(),
                 Box::new(Directory::new(&remote)),
+                PREFETCH,
             )?;
             worker.prefetch(&store, keys.iter().copied());
             worker.finish(Duration::from_secs(15))?;

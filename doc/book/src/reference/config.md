@@ -802,6 +802,8 @@ select where Cargo sends build products or source snapshots.
 | [`storage.dir`](unstable.md#sharing-compiled-libraries-through-a-directory) | `CARGO_STORAGE_DIR` | Absolute path to a shared directory |
 | [`storage.endpoint`](unstable.md#sharing-compiled-libraries-through-a-local-service) | `CARGO_STORAGE_ENDPOINT` | Absolute path to a Unix domain socket |
 | [`storage.provider`](unstable.md#named-storage-providers) | `CARGO_STORAGE_PROVIDER` | Select one named provider |
+| [`storage.request-timeout-ms`](unstable.md#storage-timeouts) | `CARGO_STORAGE_REQUEST_TIMEOUT_MS` | Allow 1 to 5,000 ms per service operation |
+| [`storage.prefetch-timeout-ms`](unstable.md#storage-timeouts) | `CARGO_STORAGE_PREFETCH_TIMEOUT_MS` | Allow 1 to 10,000 ms for initial lookups |
 | [`storage.build-cache-wait`](unstable.md#waiting-for-build-cache-publication) | `CARGO_STORAGE_BUILD_CACHE_WAIT` | Wait 1 to 300 seconds for build publication |
 
 Set only one of the first three options across all configuration sources.

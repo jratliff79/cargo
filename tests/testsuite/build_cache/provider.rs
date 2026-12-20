@@ -46,6 +46,7 @@ pub(super) enum Fault {
 
 #[derive(Default)]
 struct State {
+    max_timeout_ms: Option<u64>,
     requests: BTreeMap<String, usize>,
     fault: Option<Fault>,
 }
@@ -152,6 +153,10 @@ impl Server {
             repository,
             listener: Some(listener),
         }
+    }
+
+    pub(super) fn allow_timeout_ms(&self, ms: u64) {
+        self.repository.state.lock().unwrap().max_timeout_ms = Some(ms);
     }
 
     pub(super) fn fault(&self, fault: Fault) {
@@ -290,7 +295,8 @@ impl Repository {
             }
             assert_eq!(headers["connect-protocol-version"], "1");
             assert_eq!(headers["content-type"], "application/proto");
-            assert!((1..=200).contains(&headers["connect-timeout-ms"].parse().unwrap()));
+            let limit = self.state.lock().unwrap().max_timeout_ms.unwrap_or(200);
+            assert!((1..=limit).contains(&headers["connect-timeout-ms"].parse().unwrap()));
             let len = headers["content-length"].parse::<usize>().unwrap();
             assert!(len <= FRAME);
             let mut body = vec![0; len];

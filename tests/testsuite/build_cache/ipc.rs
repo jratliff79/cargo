@@ -283,6 +283,57 @@ fn ambiguous_or_offline_endpoints_get_no_requests() {
 }
 
 #[cargo_test]
+fn user_can_allow_more_time_for_a_slow_service() {
+    library();
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("socket");
+    let server = Server::start(&socket, &paths::root().join("remote"));
+    build(&app("producer"), &socket)
+        .arg("--config")
+        .arg("storage.build-cache-wait=10")
+        .run();
+    evict();
+    server.allow_timeout_ms(2000);
+    server.fault(Fault::Delay(Duration::from_millis(350)));
+    build(&app("consumer"), &socket)
+        .arg("--config")
+        .arg("storage.request-timeout-ms=2000")
+        .env("CARGO_STORAGE_PREFETCH_TIMEOUT_MS", "5000")
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .run();
+}
+
+#[cargo_test]
+fn project_cannot_extend_storage_deadlines() {
+    library();
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("socket");
+    let server = Server::start(&socket, &paths::root().join("remote"));
+    let p = app("untrusted");
+    for (key, maximum) in [("request-timeout-ms", 5000), ("prefetch-timeout-ms", 10000)] {
+        p.change_file(".cargo/config.toml", &format!("[storage]\n{key} = 1000\n"));
+        build(&p, &socket)
+            .with_status(101)
+            .with_stderr_contains(&format!(
+                "[ERROR] storage.{key} must be configured by the user"
+            ))
+            .run();
+        p.change_file(".cargo/config.toml", "");
+        for bad in [0, maximum + 1] {
+            build(&p, &socket)
+                .arg("--config")
+                .arg(format!("storage.{key}={bad}"))
+                .with_status(101)
+                .with_stderr_contains(&format!(
+                    "[ERROR] storage.{key} must be between 1 and {maximum} milliseconds"
+                ))
+                .run();
+        }
+    }
+    assert_eq!(server.count("GetCapabilities"), 0);
+}
+
+#[cargo_test]
 fn provider_name_and_arguments_require_user_authority() {
     library();
     let p = app("untrusted");

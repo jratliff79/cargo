@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{bail, ensure};
 
@@ -67,6 +68,27 @@ fn path(gctx: &GlobalContext, key: &[&str]) -> CargoResult<Option<PathBuf>> {
         key.join(".")
     );
     Ok(Some(path))
+}
+
+/// A project cannot change how long a caller waits for a storage service.
+pub(super) fn timeout(
+    gctx: &GlobalContext,
+    key: &str,
+    default: Duration,
+    maximum_ms: u32,
+) -> CargoResult<Duration> {
+    let Some(ms) = gctx.get::<Option<Value<u32>>>(["storage", key])? else {
+        return Ok(default);
+    };
+    ensure!(
+        trusted(gctx, &ms.definition),
+        "storage.{key} must be configured by the user"
+    );
+    ensure!(
+        (1..=maximum_ms).contains(&ms.val),
+        "storage.{key} must be between 1 and {maximum_ms} milliseconds"
+    );
+    Ok(Duration::from_millis(ms.val.into()))
 }
 
 /// A workspace cannot force callers to wait for a remote publication.

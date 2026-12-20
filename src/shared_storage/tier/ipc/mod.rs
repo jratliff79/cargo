@@ -21,7 +21,7 @@ use crate::CargoResult;
 use crate::shared_storage::read_limited;
 use crate::shared_storage::store::MAX_INDEX;
 
-const TIMEOUT: Duration = Duration::from_millis(200);
+pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_FAILURES: usize = 3;
 
 fn remaining(deadline: Instant) -> io::Result<Duration> {
@@ -137,17 +137,24 @@ pub(super) struct Client {
     command: Option<Command>,
     connection: Option<Connection>,
     repository: Option<String>,
+    timeout: Duration,
     failures: usize,
 }
 
 impl Client {
-    pub(super) fn new(endpoint: PathBuf, staging: PathBuf, command: Option<Command>) -> Self {
+    pub(super) fn new(
+        endpoint: PathBuf,
+        staging: PathBuf,
+        command: Option<Command>,
+        timeout: Duration,
+    ) -> Self {
         Self {
             endpoint,
             staging,
             command,
             connection: None,
             repository: None,
+            timeout,
             failures: 0,
         }
     }
@@ -267,20 +274,25 @@ impl From<Blob> for Key {
 
 impl Tier for Client {
     fn fork(&self) -> Option<Box<dyn Tier>> {
-        let mut client = Self::new(self.endpoint.clone(), self.staging.clone(), None);
+        let mut client = Self::new(
+            self.endpoint.clone(),
+            self.staging.clone(),
+            None,
+            self.timeout,
+        );
         client.repository = Some(self.repository.clone()?);
         Some(Box::new(client))
     }
 
     fn repository(&mut self) -> CargoResult<Option<ContentHash>> {
-        let session = &self.connect(Instant::now() + TIMEOUT)?.session;
+        let session = &self.connect(Instant::now() + self.timeout)?.session;
         Ok(session
             .writable()
             .then(|| ContentHash::of_bytes(session.repository.as_bytes())))
     }
 
     fn get(&mut self, blob: Blob, into: &mut File) -> CargoResult<Fetch> {
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = Instant::now() + self.timeout;
         let Some(download) = self.get_item(blob.into(), deadline)? else {
             return Ok(Fetch::Missing);
         };
@@ -295,7 +307,7 @@ impl Tier for Client {
     }
 
     fn put(&mut self, blob: Blob, source: &Path) -> CargoResult<()> {
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = Instant::now() + self.timeout;
         let dir = self.stage()?;
         let path = dir.path().join(FILE);
         let mut file = File::create_new(&path)?;
@@ -312,7 +324,7 @@ impl Tier for Client {
     }
 
     fn read(&mut self, key: LookupKey) -> CargoResult<Option<Root>> {
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = Instant::now() + self.timeout;
         let Some(download) = self.get_item(Key::Index(key.to_string()), deadline)? else {
             return Ok(None);
         };
@@ -331,7 +343,7 @@ impl Tier for Client {
         expected: Option<&str>,
         bytes: &[u8],
     ) -> CargoResult<Publication> {
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = Instant::now() + self.timeout;
         let dir = self.stage()?;
         File::create_new(dir.path().join(FILE))?.write_all(bytes)?;
         let result = self.send(

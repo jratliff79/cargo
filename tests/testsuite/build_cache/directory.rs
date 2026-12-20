@@ -17,6 +17,8 @@ fn storage_directory_after_local_eviction() {
             .env("CARGO_STORAGE_DIR", &shared)
             .env("LIB_INPUT", "first")
             .arg("--config")
+            .arg("storage.prefetch-timeout-ms=5000")
+            .arg("--config")
             .arg(r#"profile.dev.trim-paths="all""#);
         command
     };
@@ -81,7 +83,11 @@ fn storage_directory_after_local_eviction() {
 
     local.rm_rf();
     shared.join("cargo/v1/objects").rm_rf();
+    // The next build loses the local outbox and must recover the repair
+    // from the shared directory, even on a slow filesystem.
     build(&app("missing"))
+        .arg("--config")
+        .arg("storage.build-cache-wait=15")
         .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
         .run();
     local.rm_rf();
@@ -166,4 +172,53 @@ fn storage_summary_contains_counters_without_cache_identifiers() {
     assert!(summary["totals"]["bytes_written"].as_u64().unwrap() > 0);
     assert!(!payload.contains("private"));
     assert!(!payload.contains("regdep"));
+}
+
+#[cargo_test]
+fn switching_named_providers_after_local_eviction() {
+    Package::new("regdep", "0.1.0")
+        .file(
+            "src/lib.rs",
+            r#"pub fn value() -> &'static str { env!("INPUT") }"#,
+        )
+        .publish();
+    let build = |project: &Project, provider: &str, input: &str| {
+        let mut cmd = project.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .env("INPUT", input)
+            .env("CARGO_STORAGE_PROVIDER", provider)
+            .env("CARGO_STORAGE_BUILD_CACHE_WAIT", "15")
+            .arg("--config")
+            .arg(r#"profile.dev.trim-paths="all""#);
+        for name in ["first", "second"] {
+            let dir = paths::root().join(name);
+            cmd.arg("--config")
+                .arg(format!("storage.providers.{name}.dir={dir:?}"));
+        }
+        cmd
+    };
+    for (name, input) in [("first", "alpha"), ("second", "beta")] {
+        build(&app(&format!("seed-{name}")), name, input)
+            .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
+            .run();
+        assert!(paths::root().join(name).join("cargo/v1/index").is_dir());
+        paths::cargo_home().join("storage").rm_rf();
+    }
+    for (name, input) in [("first", "alpha"), ("second", "beta")] {
+        let consumer = app(&format!("consumer-{name}"));
+        build(&consumer, name, input)
+            .arg("--offline")
+            .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
+            .with_stderr_contains("[RUNNING] [..]rustc --crate-name app [..]")
+            .run();
+        consumer
+            .process(consumer.bin("app"))
+            .with_stdout_data(format!("{input}\n"))
+            .run();
+        build(&consumer, name, input)
+            .arg("--frozen")
+            .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name [..]")
+            .run();
+        paths::cargo_home().join("storage").rm_rf();
+    }
 }

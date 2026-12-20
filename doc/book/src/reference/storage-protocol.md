@@ -40,7 +40,9 @@ positive token limit up to the offered limit. Measure encoded message
 bodies separately from the staged file. Tokens are opaque, nonempty UTF-8
 strings without control characters. Compare tokens exactly.
 
-Cargo applies a 200 ms operation budget. Bound connection establishment,
+Cargo applies a 200 ms operation budget by default. The user can
+[configure timeouts](unstable.md#storage-timeouts) up to 5,000 ms per
+operation. The service can enforce a shorter limit. Bound connection establishment,
 request and response I/O, and retries by the time remaining. The peer
 must tolerate a client closing the connection and removing the staging
 directory during an operation. A lost write response leaves completion

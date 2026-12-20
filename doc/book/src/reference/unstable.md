@@ -2335,7 +2335,7 @@ time spent on each operation, including failures. At most four concurrent
 readers prefetch later results, bounded by the build's job count. Cargo
 reduces concurrency on sustained latency, falling throughput with rising
 latency, or repeated failures. Bytes count payloads, excluding framing.
-Cargo waits up to 250 ms for the first four lookups. It can continue
+By default Cargo waits up to 250 ms for the first four lookups. It can continue
 prefetching in groups of 128 while compilation runs. Cargo ranks up to
 4,096 pending keys at a time and admits another key as each read starts.
 The first reads favor ready units with more transitive consumers,
@@ -2441,6 +2441,28 @@ existing entries and receives no uploads. The identity returned by the
 service and the endpoint path scope pending uploads. Selecting a different
 destination leaves the old queue untouched.
 
+### Storage timeouts
+
+On a slower service you can extend the budget for one operation and the
+time Cargo waits for initial lookups independently. For example, set these
+values in `$CARGO_HOME/config.toml` if the service accepts two-second
+requests.
+
+```toml
+[storage]
+request-timeout-ms = 2000
+prefetch-timeout-ms = 5000
+```
+
+`request-timeout-ms` accepts 1 to 5,000 milliseconds and defaults to 200.
+It covers connection establishment, startup if needed, and request and
+response I/O. `prefetch-timeout-ms` accepts 1 to 10,000 milliseconds and
+defaults to 250. The latter bounds the caller's initial wait across requests.
+An artifact can require several requests. Longer waits can delay a local
+build when a service is unavailable. Neither setting changes the publication
+wait. Cargo accepts these settings only from the user, environment or
+command line.
+
 ### Waiting for build cache publication
 
 By default Cargo makes a best effort to publish reusable results and leaves
@@ -2514,7 +2536,7 @@ fails and the build continues locally. Other Unix platforms can connect to
 a running service. They ignore the startup command.
 
 The program should stay in the foreground and become ready for Connect
-requests within the initial 200 ms operation budget. Cargo attempts to stop
+requests within the operation budget (200 ms by default). Cargo attempts to stop
 a new process that fails readiness. A ready service can outlive Cargo and
 manages its own lifetime. Use `CARGO_LOG=cargo::shared_storage=debug`
 to inspect client failures, cancellation and shutdown counters.
