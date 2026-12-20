@@ -92,6 +92,7 @@ pub(crate) enum Event {
         flush_us: u64,
     },
     End {
+        health: Option<Box<super::health::Health>>,
         success: bool,
         elapsed_us: u64,
         dropped: u64,
@@ -184,6 +185,7 @@ impl GlobalContext {
             .spawn(move || record(&dir, timestamp_ms, settings, header, events))
         {
             Ok(handle) => {
+                self.storage_health.enable();
                 self.cache_analysis = Some(Session {
                     sink: Sink {
                         sender,
@@ -208,6 +210,7 @@ impl GlobalContext {
         };
         let sink = &session.sink;
         let _ = sink.sender.send(Event::End {
+            health: Some(Box::new(self.storage_health.take())),
             success,
             elapsed_us: micros(sink.start.elapsed()),
             dropped: sink.dropped.load(Ordering::Relaxed),
@@ -360,6 +363,7 @@ mod tests {
             };
             if len > 10 {
                 tx.send(Event::End {
+                    health: None,
                     success: true,
                     dropped: 0,
                     elapsed_us: 0,

@@ -16,15 +16,24 @@ use self::totals::Totals;
 use crate::shared_storage::analysis::{self, Dependency, Event, UnitRecord};
 use crate::shared_storage::build_cache::report::{Decision, PublicationStatus};
 use crate::shared_storage::keys::ContentHash;
+use crate::shared_storage::{StorageInventory, health::Health};
 use crate::workspace::Workspace;
 use crate::{CargoResult, GlobalContext};
 
 pub struct ReportCacheOptions {
+    pub health: CacheDetail,
+    pub storage: CacheDetail,
     pub days: u32,
     pub scope: CacheScope,
     pub group_by: CacheGrouping,
     pub labels: CacheLabels,
     pub format: CacheFormat,
+}
+
+#[derive(PartialEq)]
+pub enum CacheDetail {
+    Omit,
+    Include,
 }
 
 pub enum CacheScope {
@@ -69,6 +78,7 @@ struct Run {
     elapsed_us: u64,
     dropped: u64,
     activity: Totals,
+    health: Option<Box<Health>>,
 }
 
 impl Run {
@@ -145,10 +155,12 @@ impl Run {
                     run.activity.transfer(totals, pending, unqueued, flush_us);
                 }
                 Event::End {
+                    health,
                     success,
                     elapsed_us,
                     dropped,
                 } => {
+                    run.health = health;
                     run.success = success;
                     run.elapsed_us = elapsed_us;
                     run.dropped = dropped;
@@ -169,6 +181,11 @@ struct Row {
 
 #[derive(Serialize)]
 struct Report {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    health: Option<Health>,
+    health_runs: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    storage: Option<StorageInventory>,
     schema: u32,
     days: u32,
     group_by: CacheGrouping,
@@ -182,6 +199,8 @@ struct Report {
 
 #[derive(Default)]
 struct Aggregate {
+    health: Health,
+    health_runs: usize,
     skipped: usize,
     totals: Totals,
     groups: BTreeMap<String, Totals>,
@@ -228,6 +247,10 @@ impl Aggregate {
             CacheGrouping::Day => Some(day.clone()),
             CacheGrouping::Package | CacheGrouping::Mode => None,
         };
+        if let Some(health) = run.health {
+            self.health.add(&health);
+            self.health_runs += 1;
+        }
         let mut totals = run.activity;
         totals.runs = 1;
         totals.failed_runs = usize::from(!run.success);
@@ -308,6 +331,9 @@ impl Aggregate {
         let mut misses = rows(self.misses);
         misses.sort_by_key(|r| std::cmp::Reverse(r.totals.command_us));
         Report {
+            health: (opts.health == CacheDetail::Include).then_some(self.health),
+            health_runs: self.health_runs,
+            storage: None,
             schema: 1,
             days: opts.days,
             group_by: opts.group_by,
@@ -426,6 +452,74 @@ impl Report {
             )
             .unwrap();
         }
+        if let Some(h) = &self.health {
+            writeln!(
+                out,
+                "\nLocal storage observations in {} runs",
+                self.health_runs
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "Objects · {} corrupt, {} repairs, {} missing",
+                h.object_corruptions, h.object_repairs, h.missing_objects
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "Manifests · {} corrupt, {} repairs, {} missing",
+                h.manifest_corruptions, h.manifest_repairs, h.missing_manifests
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "{} invalid indexes, {} read failures, {} write failures",
+                h.invalid_indexes, h.read_failures, h.write_failures
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "Collections · {} started, {} busy, {} failed, {} roots evicted",
+                h.gc_runs, h.gc_skipped_busy, h.gc_failures, h.evicted_roots
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "Removed {} records ({} content bytes)",
+                h.removed_records, h.removed_content_bytes
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "Transfers · {} pending, {} unqueued, {} failed reads, {} deadlines",
+                t.pending,
+                t.unqueued,
+                t.transfers.get("failed_reads").copied().unwrap_or_default(),
+                t.transfers.get("deadlines").copied().unwrap_or_default()
+            )
+            .unwrap();
+        }
+        if let Some(storage) = &self.storage {
+            let local = &storage.storage;
+            writeln!(
+                out,
+                "\nCurrent Cargo home · {} objects, {} manifests, {} content bytes",
+                local.objects, local.manifests, local.content_bytes
+            )
+            .unwrap();
+            if let Some(bytes) = storage.allocated_content_bytes {
+                writeln!(out, "Allocated content · {bytes} bytes").unwrap();
+            }
+            writeln!(
+                out,
+                "References · {} bytes, {} unique bytes, {} missing records",
+                storage.referenced_content_bytes,
+                storage.unique_referenced_content_bytes,
+                storage.missing_records
+            )
+            .unwrap();
+            writeln!(out, "{} pending uploads", local.pending_uploads).unwrap();
+        }
         out
     }
 }
@@ -477,7 +571,15 @@ pub fn report_cache(
             }
         }
     }
-    let report = aggregate.finish(&opts);
+    let mut report = aggregate.finish(&opts);
+    if opts.storage == CacheDetail::Include {
+        let root = gctx
+            .cargo_home()
+            .as_path_unlocked()
+            .join("storage")
+            .join(crate::compiler::shared_storage::VERSION);
+        report.storage = Some(crate::shared_storage::inventory(&root)?);
+    }
     match opts.format {
         CacheFormat::Json => Ok(serde_json::to_string(&report)?),
         _ => Ok(report.text(&opts.format)),

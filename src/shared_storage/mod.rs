@@ -9,6 +9,9 @@
 
 pub(crate) mod analysis;
 pub(crate) mod build_cache;
+pub(crate) mod health;
+mod inventory;
+pub use inventory::{StorageInventory, inventory};
 pub(crate) mod keys;
 pub(crate) mod layout;
 pub(crate) mod locking;
@@ -41,19 +44,21 @@ use crate::workspace::gc::GcOpts;
 /// Staging, locks and provider data are excluded.
 #[derive(Debug, Default, serde::Serialize)]
 pub struct StorageReport {
-    build_roots: usize,
-    named_roots: usize,
-    objects: usize,
-    manifests: usize,
-    content_bytes: u64,
-    pending_uploads: usize,
+    pub build_roots: usize,
+    pub named_roots: usize,
+    pub objects: usize,
+    pub manifests: usize,
+    pub content_bytes: u64,
+    pub pending_uploads: usize,
 }
 
 /// Publish durable requests for the selected destination without resolving
 /// a workspace or opening the cache for collection.
 pub fn flush(gctx: &crate::GlobalContext, root: &Path) -> CargoResult<()> {
     let wait = tier::publication_wait(gctx)?.unwrap_or(std::time::Duration::from_secs(30));
-    let store = std::sync::Arc::new(store::Store::open(root)?);
+    let mut store = store::Store::open_with_health(root, &gctx.storage_health)?;
+    store.observer = gctx.cache_observer().cloned();
+    let store = std::sync::Arc::new(store);
     let worker = tier::Persistence::start(gctx, store)?.ok_or_else(|| {
         anyhow::anyhow!("storage publication requires an enabled storage destination")
     })?;
@@ -63,38 +68,29 @@ pub fn flush(gctx: &crate::GlobalContext, root: &Path) -> CargoResult<()> {
 /// Sample one consistent, idle store without opening a provider or decoding
 /// user-controlled manifests. Never create a missing cache for a report.
 pub fn report(root: &Path) -> CargoResult<StorageReport> {
-    if !root.try_exists()? {
-        return Ok(StorageReport::default());
-    }
-    check_directory(root)?;
-    let layout = SharedStorageLayout::new(root);
-    let Some(_exclusive) = locking::try_lock_exclusive(&layout.gc_lock)? else {
-        anyhow::bail!("shared storage is in use, try again when builds have finished");
-    };
-    let objects = entries(&layout.objects)?;
-    let manifests = entries(&layout.manifests)?;
-    let mut content_bytes = 0u64;
-    for path in objects.values().chain(manifests.values()) {
-        content_bytes = content_bytes.saturating_add(path.symlink_metadata()?.len());
-    }
-    Ok(StorageReport {
-        build_roots: entries(&layout.build_index)?.len(),
-        named_roots: entries_with_suffix(&layout.index, ".json")?.len(),
-        objects: objects.len(),
-        manifests: manifests.len(),
-        content_bytes,
-        pending_uploads: tier::pending_uploads(root)?,
-    })
+    inventory::report(root)
 }
 
 /// Collect shared storage without holding the package cache lock.
 pub fn collect(root: &Path, opts: &GcOpts, clean: &mut CleanContext<'_>) -> CargoResult<()> {
+    collect_inner(root, opts, clean).inspect_err(|_| {
+        if !clean.dry_run {
+            clean.gctx.storage_health.record(|h| h.gc_failures += 1);
+        }
+    })
+}
+
+fn collect_inner(root: &Path, opts: &GcOpts, clean: &mut CleanContext<'_>) -> CargoResult<()> {
+    let health = &clean.gctx.storage_health;
     if !root.try_exists()? {
         return Ok(());
     }
     check_directory(root)?;
     let layout = SharedStorageLayout::new(root);
     let Some(_exclusive) = locking::try_lock_exclusive(&layout.gc_lock)? else {
+        if !clean.dry_run {
+            health.record(|h| h.gc_skipped_busy += 1);
+        }
         tracing::debug!("shared storage in use, skipping collection");
         return Ok(());
     };
@@ -102,7 +98,21 @@ pub fn collect(root: &Path, opts: &GcOpts, clean: &mut CleanContext<'_>) -> Carg
     let cutoff = opts
         .max_shared_storage_age
         .map(|age| now.saturating_sub(age.as_millis()));
-    clean.remove_paths(&garbage(&layout, cutoff, opts.max_shared_storage_size)?)
+    let paths = garbage(&layout, cutoff, opts.max_shared_storage_size)?;
+    if clean.dry_run || !health.enabled() {
+        return clean.remove_paths(&paths);
+    }
+    health.record(|h| h.gc_runs += 1);
+    clean.remove_paths_observed(&paths, |path, meta| {
+        if path.starts_with(&layout.index) || path.starts_with(&layout.build_index) {
+            health.record(|h| h.evicted_roots += 1);
+        } else if path.starts_with(&layout.objects) || path.starts_with(&layout.manifests) {
+            health.record(|h| {
+                h.removed_records += 1;
+                h.removed_content_bytes = h.removed_content_bytes.saturating_add(meta.len());
+            });
+        }
+    })
 }
 
 struct Root {
@@ -454,6 +464,11 @@ mod tests {
             .values()
             .map(|path| path.metadata().unwrap().len())
             .sum();
+        let usage = inventory(dir.path()).unwrap();
+        assert_eq!(usage.storage.content_bytes, total);
+        assert_eq!(usage.unique_referenced_content_bytes, total);
+        assert_eq!(usage.referenced_content_bytes, total + 6);
+        assert_eq!(usage.missing_records, 0);
         assert!(garbage(&layout, None, Some(total)).unwrap().is_empty());
         for removed in [
             garbage(&layout, Some(2), None),
@@ -464,6 +479,66 @@ mod tests {
             assert!(!removed.contains(&layout.object_path(member)));
         }
         assert_eq!(garbage(&layout, None, Some(0)).unwrap().len(), 7);
+    }
+
+    #[test]
+    fn inventory_and_collection_count_only_local_records() -> CargoResult<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("store");
+        assert_eq!(inventory(&root)?.storage.objects, 0);
+        assert!(!root.exists());
+        let store = store::Store::open(&root)?;
+        let layout = store.layout.clone();
+        let gctx = crate::GlobalContext::default()?;
+        gctx.storage_health.enable();
+        let opts = GcOpts {
+            max_shared_storage_size: Some(0),
+            ..GcOpts::default()
+        };
+        let mut clean = CleanContext::new(&gctx);
+        assert!(inventory(&root).is_err());
+        collect(&root, &opts, &mut clean)?;
+        assert_eq!(gctx.storage_health.take().gc_skipped_busy, 1);
+
+        let orphan = put(&layout.objects, b"orphan");
+        let key = keys::LookupKey::from_hash(orphan);
+        let path = layout.index_entry(key);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&path, b"unknown")?;
+        drop(store);
+        assert_eq!(report(&root)?.named_roots, 1);
+        assert!(inventory(&root).is_err());
+        assert!(collect(&root, &GcOpts::default(), &mut clean).is_err());
+        assert_eq!(gctx.storage_health.take().gc_failures, 1);
+        fs::write(
+            path,
+            serde_json::to_vec(&store::Index {
+                candidates: vec![store::Candidate::unconditional(orphan)],
+            })?,
+        )?;
+        let usage = inventory(&root)?;
+        assert_eq!(usage.missing_records, 1);
+        assert_eq!(usage.unique_referenced_content_bytes, 0);
+        assert_eq!(usage.storage.content_bytes, 6);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = layout.object_path(orphan).metadata()?;
+            assert_eq!(usage.allocated_content_bytes, Some(meta.blocks() * 512));
+        }
+        fs::write(layout.staging.join("partial"), b"staged")?;
+        clean.dry_run = true;
+        collect(&root, &opts, &mut clean)?;
+        assert_eq!(gctx.storage_health.take().gc_runs, 0);
+        clean.dry_run = false;
+        collect(&root, &opts, &mut clean)?;
+        let gc = gctx.storage_health.take();
+        assert_eq!(gc.gc_runs, 1);
+        assert_eq!(gc.evicted_roots, 1);
+        assert_eq!(gc.removed_records, 1);
+        assert_eq!(gc.removed_content_bytes, 6);
+        assert_eq!(inventory(&root)?.storage.content_bytes, 0);
+        Ok(())
     }
 
     #[test]

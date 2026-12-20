@@ -15,6 +15,7 @@ use cargo_util::paths;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use super::health::Recorder;
 use super::keys::{ContentHash, InputDigest, LookupKey, RootedPath};
 use super::layout::SharedStorageLayout;
 use super::{check_directory, check_partition, locking, open_regular, read_limited};
@@ -209,10 +210,15 @@ pub(crate) struct Store {
     pub(crate) observer: Option<super::analysis::Sink>,
     pub(crate) layout: SharedStorageLayout,
     pub(super) pin: EntryPin,
+    health: Recorder,
 }
 
 impl Store {
     pub(crate) fn open(root: &Path) -> CargoResult<Self> {
+        Self::open_with_health(root, &Recorder::default())
+    }
+
+    pub(crate) fn open_with_health(root: &Path, health: &Recorder) -> CargoResult<Self> {
         paths::create_dir_all(root)?;
         let layout = SharedStorageLayout::new(root);
         check_directory(&layout.root)?;
@@ -234,6 +240,7 @@ impl Store {
         Ok(Self {
             layout,
             pin,
+            health: health.clone(),
             observer: None,
         })
     }
@@ -242,14 +249,45 @@ impl Store {
         Ok(self.pin.clone())
     }
 
+    /// Check a bounded source snapshot before handing it to the consumer.
+    pub(super) fn read_object(&self, hash: ContentHash, limit: u64) -> Option<Vec<u8>> {
+        let path = self.layout.object_path(hash);
+        let bytes = read_limited(&path, limit)
+            .inspect_err(|err| self.object_read_error(err))
+            .ok()?;
+        self.matches_object(hash, ContentHash::of_bytes(&bytes))
+            .then_some(bytes)
+    }
+
+    fn matches_object(&self, expected: ContentHash, actual: ContentHash) -> bool {
+        if actual != expected {
+            self.health.record(|h| h.object_corruptions += 1);
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn object_present(&self, hash: ContentHash) -> bool {
         let path = self.layout.object_path(hash);
         check_partition(&path)
             .and_then(|()| file_hash(&path))
-            .is_ok_and(|actual| actual == hash)
+            .inspect_err(|err| self.object_read_error(err))
+            .is_ok_and(|actual| self.matches_object(hash, actual))
+    }
+
+    fn object_read_error(&self, err: &io::Error) {
+        self.health.record(|h| match err.kind() {
+            io::ErrorKind::NotFound => h.missing_objects += 1,
+            _ => h.read_failures += 1,
+        });
     }
 
     pub(crate) fn store_object(&self, src: &Path, hash: ContentHash) -> CargoResult<StoredObject> {
+        self.install_object(src, hash)
+            .inspect_err(|_| self.health.record(|h| h.write_failures += 1))
+    }
+
+    fn install_object(&self, src: &Path, hash: ContentHash) -> CargoResult<StoredObject> {
         let metadata = src.symlink_metadata()?;
         ensure!(metadata.is_file(), "expected regular file");
         #[cfg(unix)]
@@ -267,6 +305,9 @@ impl Store {
             Err(e) => return Err(e.into()),
         };
         if existing != Some(hash) {
+            if existing.is_some() {
+                self.health.record(|h| h.object_corruptions += 1);
+            }
             let mut staged = self.stage()?;
             let mut source = open_regular(src)?.take(metadata.len().saturating_add(1));
             ensure!(
@@ -279,6 +320,7 @@ impl Store {
                 // leaves any build hard-linked to the old inode untouched.
                 if file_hash(&dst)? == damaged {
                     staged.into_temp_path().persist(&dst)?;
+                    self.health.record(|h| h.object_repairs += 1);
                 }
             } else {
                 install(staged, &dst)?;
@@ -302,12 +344,14 @@ impl Store {
         let parent = dst.parent().unwrap();
         paths::create_dir_all(parent)?;
         let src = self.layout.object_path(file.hash);
-        check_partition(&src)?;
-        let source = open_regular(&src)?;
+        let source = check_partition(&src)
+            .and_then(|()| open_regular(&src))
+            .inspect_err(|err| self.object_read_error(err))?;
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        let hasher = materialize_and_hash(source, tmp.as_file_mut())?;
+        let hasher = materialize_and_hash(source, tmp.as_file_mut())
+            .inspect_err(|_| self.health.record(|h| h.read_failures += 1))?;
         ensure!(
-            ContentHash::from_blake3(hasher.finalize()) == file.hash,
+            self.matches_object(file.hash, ContentHash::from_blake3(hasher.finalize())),
             "invalid stored object"
         );
         let tmp = tmp.into_temp_path();
@@ -329,6 +373,11 @@ impl Store {
         &self,
         manifest: &T,
     ) -> CargoResult<(ContentHash, EntryPin)> {
+        self.install_manifest(manifest)
+            .inspect_err(|_| self.health.record(|h| h.write_failures += 1))
+    }
+
+    fn install_manifest<T: Serialize>(&self, manifest: &T) -> CargoResult<(ContentHash, EntryPin)> {
         let bytes = encode_manifest(manifest)?;
         let _: ManifestFiles = decode_manifest(&bytes)?;
         let hash = ContentHash::of_bytes(&bytes);
@@ -350,7 +399,10 @@ impl Store {
         }
         let installation = match matches() {
             Ok(true) => return Ok((hash, self.pin.clone())),
-            Ok(false) => Installation::Repair,
+            Ok(false) => {
+                self.health.record(|h| h.manifest_corruptions += 1);
+                Installation::Repair
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Installation::New,
             Err(e) => return Err(e.into()),
         };
@@ -360,6 +412,7 @@ impl Store {
             Installation::New => install(staged, &path)?,
             Installation::Repair if !matches()? => {
                 staged.into_temp_path().persist(&path)?;
+                self.health.record(|h| h.manifest_repairs += 1);
             }
             Installation::Repair => {}
         }
@@ -377,20 +430,39 @@ impl Store {
         match read_limited(&self.layout.manifest_path(hash), MAX_MANIFEST) {
             Ok(bytes) if ContentHash::of_bytes(&bytes) == hash => match decode_manifest(&bytes) {
                 Ok(manifest) => LoadedManifest::Found(self.pin.clone(), manifest),
-                Err(_) => LoadedManifest::Corrupted,
+                Err(_) => {
+                    self.health.record(|h| h.read_failures += 1);
+                    LoadedManifest::Corrupted
+                }
             },
-            Ok(_) => LoadedManifest::Corrupted,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => LoadedManifest::Missing,
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => LoadedManifest::Corrupted,
-            Err(e) => LoadedManifest::Unavailable(e),
+            Ok(_) => {
+                self.health.record(|h| h.manifest_corruptions += 1);
+                LoadedManifest::Corrupted
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.health.record(|h| h.missing_manifests += 1);
+                LoadedManifest::Missing
+            }
+            Err(e) => {
+                self.health.record(|h| h.read_failures += 1);
+                match e.kind() {
+                    io::ErrorKind::InvalidData => LoadedManifest::Corrupted,
+                    _ => LoadedManifest::Unavailable(e),
+                }
+            }
         }
     }
 
     pub(super) fn current_index(&self, key: LookupKey) -> CargoResult<Index> {
         match read_limited(&self.layout.index_entry(key), MAX_INDEX) {
-            Ok(bytes) => decode_index(&bytes),
+            Ok(bytes) => {
+                decode_index(&bytes).inspect_err(|_| self.health.record(|h| h.invalid_indexes += 1))
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Index::default()),
-            Err(e) => Err(e.into()),
+            Err(e) => {
+                self.health.record(|h| h.read_failures += 1);
+                Err(e.into())
+            }
         }
     }
 
@@ -410,6 +482,11 @@ impl Store {
         key: LookupKey,
         edit: impl FnOnce(Index) -> Index,
     ) -> CargoResult<()> {
+        self.write_index(key, edit)
+            .inspect_err(|_| self.health.record(|h| h.write_failures += 1))
+    }
+
+    fn write_index(&self, key: LookupKey, edit: impl FnOnce(Index) -> Index) -> CargoResult<()> {
         let _lock = self.lock_index(key)?;
         let index = edit(self.current_index(key)?);
         let bytes = serde_json::to_vec(&index)?;
@@ -563,6 +640,74 @@ mod tests {
             request: Some(ContentHash::of_bytes(&[condition])),
             ..Candidate::unconditional(ContentHash::of_bytes(&[output]))
         }
+    }
+
+    #[test]
+    fn health_separates_missing_damaged_and_unreadable_records() -> CargoResult<()> {
+        let dir = tempfile::tempdir()?;
+        let recorder = Recorder::default();
+        let hash = ContentHash::of_bytes(b"stored");
+        let disabled = Store::open_with_health(dir.path(), &recorder)?;
+        recorder.enable();
+        let store = Store::open_with_health(dir.path(), &recorder)?;
+        assert!(!disabled.object_present(hash));
+        assert!(!store.object_present(hash));
+        assert!(matches!(
+            store.load_manifest::<ManifestFiles>(hash),
+            LoadedManifest::Missing
+        ));
+        let key = LookupKey::from_hash(hash);
+        assert!(store.read_index(key).candidates.is_empty());
+        let index = store.layout.index_entry(key);
+        create_partition(&index)?;
+        fs::write(index, b"unsupported")?;
+        assert!(store.read_index(key).candidates.is_empty());
+
+        let src = dir.path().join("input");
+        fs::write(&src, b"stored")?;
+        let object = store.store_object(&src, hash)?;
+        assert_eq!(store.read_object(hash, 6).unwrap(), b"stored");
+        fs::write(store.layout.object_path(hash), b"bad")?;
+        assert!(store.read_object(hash, 6).is_none());
+        assert!(
+            store
+                .materialize_object(&object.file, &dir.path().join("copy"))
+                .is_err()
+        );
+        store.store_object(&src, hash)?;
+        assert!(store.object_present(hash));
+        assert!(
+            store
+                .store_object(&src, ContentHash::of_bytes(b"other"))
+                .is_err()
+        );
+
+        let manifest = serde_json::json!({"files":{}});
+        let (id, _pin) = store.write_manifest(&manifest)?;
+        // Correct digest but incompatible payload type.
+        assert!(matches!(
+            store.load_manifest::<u64>(id),
+            LoadedManifest::Corrupted
+        ));
+        fs::write(store.layout.manifest_path(id), b"bad")?;
+        assert!(matches!(
+            store.load_manifest::<ManifestFiles>(id),
+            LoadedManifest::Corrupted
+        ));
+        store.write_manifest(&manifest)?;
+
+        let counts = recorder.take();
+        assert_eq!(counts.missing_objects, 1);
+        assert_eq!(counts.missing_manifests, 1);
+        assert_eq!(counts.invalid_indexes, 1);
+        assert_eq!(counts.object_corruptions, 3);
+        assert_eq!(counts.object_repairs, 1);
+        assert_eq!(counts.manifest_corruptions, 2);
+        assert_eq!(counts.manifest_repairs, 1);
+        assert_eq!(counts.write_failures, 1);
+        assert_eq!(counts.read_failures, 1);
+        assert_eq!(recorder.take().object_corruptions, 0);
+        Ok(())
     }
 
     #[test]

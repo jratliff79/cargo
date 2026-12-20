@@ -123,10 +123,7 @@ impl SourceCache {
             {
                 continue;
             }
-            let path = self.store.layout.object_path(file.hash);
-            if let Ok(bytes) = super::read_limited(&path, limit)
-                && ContentHash::of_bytes(&bytes) == file.hash
-            {
+            if let Some(bytes) = self.store.read_object(file.hash, limit) {
                 self.store.touch_index(key);
                 tracing::debug!(%key, "loaded source snapshot");
                 return Some(bytes);

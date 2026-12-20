@@ -141,7 +141,8 @@ fn corrupt_metadata_falls_back_before_installation() {
         .publish();
     let build = |p: &Project| {
         let mut cmd = p.cargo("build -v -Zbuild-cache");
-        cmd.masquerade_as_nightly_cargo(&["build-cache"]);
+        cmd.masquerade_as_nightly_cargo(&["build-cache", "build-analysis"])
+            .args(&["-Zbuild-analysis", "--config", "storage.history=true"]);
         cmd
     };
     let seed = app("seed");
@@ -169,6 +170,14 @@ fn corrupt_metadata_falls_back_before_installation() {
     build(&app("third"))
         .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
         .run();
+    let output = second
+        .cargo("report cache -Zbuild-analysis --health --all-projects --format json")
+        .masquerade_as_nightly_cargo(&["build-analysis"])
+        .run();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["health"]["object_corruptions"].as_u64().unwrap() > 0);
+    assert_eq!(report["health"]["object_repairs"], 1);
+    assert_eq!(report["totals"]["installed"], 1);
 }
 
 #[cargo_test]

@@ -117,6 +117,18 @@ fn reuse_across_worktrees() {
         .sum();
     assert_eq!(runs, 3);
 
+    assert!(team.get("storage").is_none());
+    assert!(team.get("health").is_none());
+    let detail = report(&producer, &["--all-projects", "--storage", "--health"]);
+    assert_eq!(detail["health_runs"], 3);
+    assert_eq!(detail["health"]["object_corruptions"], 0);
+    assert_eq!(detail["storage"]["missing_records"], 0);
+    assert!(
+        detail["storage"]["storage"]["content_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
     let worktrees = report(&producer, &["--project", "team", "--group-by", "worktree"]);
     assert_eq!(worktrees["groups"].as_array().unwrap().len(), 2);
     assert_eq!(worktrees["totals"], *totals);

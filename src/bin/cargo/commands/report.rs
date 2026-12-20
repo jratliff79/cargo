@@ -213,7 +213,16 @@ fn cache_opts(args: &ArgMatches) -> CargoResult<ops::ReportCacheOptions> {
     } else {
         CacheLabels::Original
     };
+    let detail = |name: &str| {
+        if args.get_flag(name) {
+            ops::CacheDetail::Include
+        } else {
+            ops::CacheDetail::Omit
+        }
+    };
     Ok(ops::ReportCacheOptions {
+        health: detail("health"),
+        storage: detail("storage"),
         days,
         scope,
         labels,
@@ -226,6 +235,14 @@ fn cache_cli() -> Command {
     subcommand("cache")
         .about("Summarize local cache history (unstable)")
         .arg_manifest_path()
+        .arg(flag(
+            "health",
+            "Show local integrity and collection observations",
+        ))
+        .arg(flag(
+            "storage",
+            "Scan all shared storage in the current Cargo home",
+        ))
         .arg(
             opt("since", "Look back a number of days")
                 .value_name("DAYS")

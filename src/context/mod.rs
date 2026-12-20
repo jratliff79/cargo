@@ -239,6 +239,7 @@ pub struct GlobalContext {
     pub(crate) cache_analysis: Option<crate::shared_storage::analysis::Session>,
     source_cache: OnceLock<Option<crate::shared_storage::source::SourceCache>>,
     publication_waited: Mutex<Duration>,
+    pub(crate) storage_health: crate::shared_storage::health::Recorder,
     shared_store: OnceLock<Option<Arc<crate::shared_storage::store::Store>>>,
     /// The global cache tracker is a database used to track disk cache usage.
     global_cache_tracker: OnceLock<Mutex<GlobalCacheTracker>>,
@@ -356,6 +357,7 @@ impl GlobalContext {
             cache_analysis: None,
             source_cache: Default::default(),
             publication_waited: Default::default(),
+            storage_health: Default::default(),
             shared_store: Default::default(),
             global_cache_tracker: Default::default(),
             deferred_global_last_use: Default::default(),
@@ -891,7 +893,10 @@ impl GlobalContext {
                     .as_path_unlocked()
                     .join("storage")
                     .join(shared_storage::VERSION);
-                match crate::shared_storage::store::Store::open(&root) {
+                match crate::shared_storage::store::Store::open_with_health(
+                    &root,
+                    &self.storage_health,
+                ) {
                     Ok(mut store) => {
                         store.observer = self.cache_observer().cloned();
                         Some(Arc::new(store))

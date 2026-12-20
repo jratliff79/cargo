@@ -2177,6 +2177,25 @@ staging space and provider data are excluded. Disk usage can differ due to
 compression, hard links and copy-on-write. The report does not verify file
 contents and cannot be combined with collection limits.
 
+The detailed local inventory also traces the records reachable from each root.
+For example, if two roots share a 10 MiB object, it contributes 20 MiB to
+`referenced_content_bytes` and 10 MiB to `unique_referenced_content_bytes`.
+Repeated references within one root count once. The difference measures
+logical sharing across roots. On Unix, `allocated_content_bytes` sums file
+blocks once per inode, including unreferenced content. Shared extents can
+still overlap. Other platforms report `null`. Missing or damaged manifests
+can hide further references, so `missing_records` covers only distinct
+absent records that Cargo could identify.
+
+Local cache health counters count events. Reading a damaged object and
+then replacing it can record two observations of corruption and one repair.
+A mismatch between stored and expected contents counts as corruption.
+Missing files, unreadable records and unrecognized index formats have
+separate counters. A missing file alone cannot establish an eviction.
+During collection, `evicted_roots` counts removed indexes and
+`removed_content_bytes` counts logical object and manifest lengths removed,
+even if other links keep the space allocated. Dry runs record no removals.
+
 After an interrupted build, retry with the same Cargo home. Cargo verifies
 restored files and can replace damaged objects and manifests on republication.
 If repeated failures point to this cache, compare a clean uncached build
@@ -2484,6 +2503,22 @@ publication outcomes and a worktree reuse table. An install can match
 both an import and an earlier publication in another checkout. These
 associations use the same manifest digest and do not identify the writer
 that supplied the bytes. A prefetch alone never counts as an install.
+
+Use `--health` for recorded integrity checks, repairs, transfer failures
+and collection activity. A single damaged file can be encountered several
+times. Missing content, failed reads and verified mismatches are separate
+observations. Counts cover local named records checked by the build and
+source caches. Provider-side repair, the provider's own collection and
+legacy build object checks are outside this scope.
+
+Use `--storage` when no builds are using the store. This scans the entire
+current Cargo home storage version once, independently of report filters.
+It reports logical content, allocated blocks where available, bytes
+referenced across roots, unique referenced bytes and missing records.
+The difference between referenced and unique bytes measures duplicate
+logical references. Physical savings depend on filesystem behavior.
+Invalid manifests can hide further references. The scan never contacts a
+provider or repairs data.
 
 For sharing, `--redact` assigns report-local aliases to project, workspace
 and package labels. Counts, dates, command names and timings remain visible.

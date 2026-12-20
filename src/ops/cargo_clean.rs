@@ -427,6 +427,14 @@ impl<'gctx> CleanContext<'gctx> {
     }
 
     pub fn rm_rf(&mut self, path: &Path) -> CargoResult<()> {
+        self.rm_rf_observed(path, &mut |_, _| {})
+    }
+
+    fn rm_rf_observed(
+        &mut self,
+        path: &Path,
+        removed: &mut dyn FnMut(&Path, &fs::Metadata),
+    ) -> CargoResult<()> {
         let meta = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(e) => {
@@ -447,9 +455,9 @@ impl<'gctx> CleanContext<'gctx> {
         }
         self.progress.display_now()?;
 
-        let mut rm_file = |path: &Path, meta: Result<std::fs::Metadata, _>| {
-            if let Ok(meta) = meta {
-                self.total_bytes_removed += count_bytes(&mut self.seen_file_ids, path, &meta);
+        let mut rm_file = |path: &Path, meta: Option<&fs::Metadata>| -> CargoResult<()> {
+            if let Some(meta) = meta {
+                self.total_bytes_removed += count_bytes(&mut self.seen_file_ids, path, meta);
             }
             self.num_files_removed += 1;
             if !self.dry_run {
@@ -459,7 +467,11 @@ impl<'gctx> CleanContext<'gctx> {
         };
 
         if !meta.is_dir() {
-            return rm_file(path, Ok(meta));
+            rm_file(path, Some(&meta))?;
+            if !self.dry_run {
+                removed(path, &meta);
+            }
+            return Ok(());
         }
 
         for entry in walkdir::WalkDir::new(path).contents_first(true) {
@@ -484,7 +496,7 @@ impl<'gctx> CleanContext<'gctx> {
                     paths::remove_dir_all(entry.path())?;
                 }
             } else {
-                rm_file(entry.path(), entry.metadata())?;
+                rm_file(entry.path(), entry.metadata().ok().as_ref())?;
             }
         }
 
@@ -528,13 +540,22 @@ impl<'gctx> CleanContext<'gctx> {
     /// generate an error. This only generates an error for other issues, like
     /// not being able to write to the console.
     pub fn remove_paths(&mut self, paths: &[PathBuf]) -> CargoResult<()> {
+        self.remove_paths_observed(paths, |_, _| {})
+    }
+
+    /// Observe successful top-level file removals, including partial sweeps.
+    pub(crate) fn remove_paths_observed(
+        &mut self,
+        paths: &[PathBuf],
+        mut removed: impl FnMut(&Path, &fs::Metadata),
+    ) -> CargoResult<()> {
         let num_paths = paths
             .iter()
             .map(|path| walkdir::WalkDir::new(path).into_iter().count())
             .sum();
         self.progress = Box::new(CleaningFolderBar::new(self.gctx, num_paths));
         for path in paths {
-            self.rm_rf(path)?;
+            self.rm_rf_observed(path, &mut removed)?;
         }
         Ok(())
     }
