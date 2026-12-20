@@ -379,3 +379,66 @@ fn external_reads_are_not_shared() {
             .run();
     }
 }
+
+#[cargo_test]
+fn cache_report_distinguishes_local_freshness_from_installed_results() {
+    Package::new("regdep", "0.1.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 42 }")
+        .publish();
+    let run = |dir: &str, expected: &str| {
+        let output = app(dir)
+            .cargo("build -Zbuild-cache")
+            .masquerade_as_nightly_cargo(&["build-cache"])
+            .env("CARGO_LOG", "cargo::build_cache_report=debug")
+            .env("PRIVATE_VALUE", "private-value")
+            .run();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let records = |prefix: &str| {
+            stderr
+                .lines()
+                .filter_map(|line| {
+                    let (_, json) = line.split_once(prefix)?;
+                    assert!(!json.contains("private-value"));
+                    assert!(!json.contains(dir));
+                    Some(serde_json::from_str::<serde_json::Value>(json).unwrap())
+                })
+                .collect::<Vec<_>>()
+        };
+        let units = records("build-cache-unit-v1 ");
+        assert_eq!(units.len(), 2, "{stderr}");
+        assert_eq!(units[0]["identity"]["package"], "regdep");
+        assert_eq!(units[0]["decision"]["outcome"], expected);
+        assert_eq!(units[0]["success"], true);
+        let timings = &units[0]["timings"];
+        assert!(timings["request_us"].is_number());
+        if expected == "installed" {
+            assert_eq!(timings["command_us"], 0);
+            assert_eq!(timings["record_us"], 0);
+            assert!(timings["restore_us"].as_u64().unwrap() > 0);
+        } else {
+            assert_eq!(units[0]["publication"], "local");
+            assert_eq!(units[0]["decision"]["reason"], "empty-index");
+            assert!(timings["command_us"].as_u64().unwrap() > 0);
+        }
+        let totals = records("build-cache-summary-v1 ");
+        assert_eq!(totals.len(), 1);
+        assert_eq!(totals[0][expected]["jobs"], 1);
+        assert_eq!(totals[0][expected]["job_us"], units[0]["job_us"]);
+        assert_eq!(units[1]["decision"]["reason"], "executable-link-inputs");
+    };
+    run("private-producer", "miss");
+    run("private-consumer", "installed");
+    let output = app("private-warm");
+    output
+        .cargo("build -Zbuild-cache")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .env("CARGO_LOG", "cargo::storage_summary=debug")
+        .with_stderr_does_not_contain("[..]build-cache-unit-v1 [..]")
+        .run();
+    output
+        .cargo("build -Zbuild-cache")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .env("CARGO_LOG", "cargo::build_cache_report=debug")
+        .with_stderr_contains(r#"[..]build-cache-summary-v1 [..]"fresh":[..]"jobs":2[..]"#)
+        .run();
+}

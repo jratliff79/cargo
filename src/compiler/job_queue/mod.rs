@@ -1619,8 +1619,12 @@ impl<'gctx> DrainState<'gctx> {
         let build = matches!(job, ReadyJob::Build { .. });
         let rmeta_required = build_runner.rmeta_required(unit);
         let warning_handling = self.warning_handling;
+        let measurement =
+            crate::shared_storage::build_cache::report::Measurement::start(build_runner, unit);
         let doit = move |diag_dedupe| {
-            let state = JobState::new(id, messages, diag_dedupe, rmeta_required, warning_handling);
+            let mut state =
+                JobState::new(id, messages, diag_dedupe, rmeta_required, warning_handling);
+            state.measurement = measurement;
             state.run_to_finish(job);
         };
         if build {

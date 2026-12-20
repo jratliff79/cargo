@@ -10,6 +10,7 @@ pub(crate) mod lease;
 mod memo;
 mod options;
 mod prefetch;
+pub(crate) mod report;
 pub(crate) mod script;
 mod stage;
 mod toolchain;
@@ -28,6 +29,7 @@ use cargo_util_schemas::core::CrateType;
 use cargo_util_schemas::manifest::TomlTrimPaths;
 use serde::{Deserialize, Serialize};
 
+use self::report::{Miss, PublicationStatus};
 use super::keys::{ContentHash, InputDigest, LookupKey, RootedPath};
 use super::store::{Candidate, CandidateEnv, CandidateFile, LoadedManifest, Store, StoredFile};
 use super::tier::Persistence;
@@ -50,18 +52,25 @@ pub(crate) struct Admission<'a> {
 }
 
 impl Admission<'_> {
-    pub(crate) fn hit(self) {
+    pub(crate) fn hit(self, report: Option<&report::Measurement>) {
+        if let Some(report) = report {
+            report.decide(report::Decision::Installed);
+        }
         self.outcomes.hits.fetch_add(1, Ordering::Relaxed);
         tracing::trace!(key = %self.key, "build cache installed");
     }
 
-    pub(crate) fn miss(self) {
+    pub(crate) fn miss(self, report: Option<&report::Measurement>, reason: report::Miss) {
+        if let Some(report) = report {
+            report.decide(report::Decision::Miss(reason));
+        }
         self.outcomes.misses.fetch_add(1, Ordering::Relaxed);
         tracing::trace!(key = %self.key, "build cache executing");
     }
 }
 
 pub(crate) struct UnitCache {
+    report: Option<Arc<report::Report>>,
     host_link_id: Option<String>,
     excluded: BTreeSet<String>,
     compilations: Outcomes,
@@ -91,6 +100,7 @@ impl Drop for UnitCache {
 impl UnitCache {
     pub(crate) fn new(store: Arc<Store>, gctx: &GlobalContext) -> CargoResult<Self> {
         Ok(Self {
+            report: report::Report::enabled(),
             host_link_id: super::tier::host_link_id(gctx)?,
             excluded: gctx
                 .get::<Option<Vec<String>>>(["storage", "build-cache-exclude"])?
@@ -254,8 +264,13 @@ impl UnitCache {
 
 /// The first rule that excludes a unit. Avoid logging the command,
 /// source paths or inherited environment when explaining a bypass.
-#[derive(Debug)]
-enum Bypass {
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Bypass {
+    AuxiliaryOutput,
+    ScriptPolicy,
+    RequestRejected,
+    UnsupportedCommand,
     ExcludedPackage,
     ExecutableLinkInputs,
     TargetKind,
@@ -536,19 +551,22 @@ pub(crate) struct Recipe {
 }
 
 impl Recipe {
-    pub(crate) fn prepare(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
-        let cache = runner.unit_cache.clone()?;
+    pub(crate) fn prepare(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Self, Bypass> {
+        let cache = runner
+            .unit_cache
+            .clone()
+            .ok_or(Bypass::UnsupportedCommand)?;
         let lookup = lookup(runner, unit).and_then(|lookup| {
             Self::from_lookup(runner, unit, cache, lookup).ok_or(Bypass::OutputLayout)
         });
         match lookup {
             Ok(recipe) => {
                 tracing::trace!(key = %recipe.key, package = %unit.pkg.name(), target = %unit.target.name(), mode = ?unit.mode, kind = ?unit.target.kind(), "build cache eligible");
-                Some(recipe)
+                Ok(recipe)
             }
             Err(reason) => {
                 tracing::trace!(?reason, package = %unit.pkg.name(), target = %unit.target.name(), mode = ?unit.mode, kind = ?unit.target.kind(), "build cache bypass");
-                None
+                Err(reason)
             }
         }
     }
@@ -1080,6 +1098,16 @@ fn visit_inputs(
     Some(count)
 }
 
+pub(crate) enum Restore<T> {
+    Staged(T),
+    Miss(Miss),
+}
+
+pub(crate) enum Capture {
+    Prepared(Publication),
+    Rejected(PublicationStatus),
+}
+
 pub(crate) enum Compilation {
     Ready(Request),
     Pipelined {
@@ -1105,10 +1133,10 @@ impl Compilation {
         &self,
         cmd: &ProcessBuilder,
         dep_info: &Path,
-    ) -> CargoResult<Option<stage::Staged>> {
+    ) -> CargoResult<Restore<stage::Staged>> {
         match self {
             Self::Ready(request) => request.stage(cmd, dep_info),
-            Self::Pipelined { .. } => Ok(None),
+            Self::Pipelined { .. } => Ok(Restore::Miss(Miss::Pipelined)),
         }
     }
 
@@ -1117,7 +1145,7 @@ impl Compilation {
         cmd: &ProcessBuilder,
         dep_info: &Path,
         started: filetime::FileTime,
-    ) -> CargoResult<Option<Publication>> {
+    ) -> CargoResult<Capture> {
         let request = match self {
             Self::Ready(request) => request,
             Self::Pipelined {
@@ -1126,13 +1154,13 @@ impl Compilation {
                 sources,
             } => {
                 let Some(request) = recipe.ready(cmd) else {
-                    return Ok(None);
+                    return Ok(Capture::Rejected(PublicationStatus::PipelineInputs));
                 };
                 if request.sources.files != sources.files
                     || request.sources.links != sources.links
                     || request.recipe.dependencies.metadata() != Some(metadata)
                 {
-                    return Ok(None);
+                    return Ok(Capture::Rejected(PublicationStatus::PipelineInputs));
                 }
                 tracing::trace!("build cache verified completed pipeline inputs");
                 request
@@ -1244,28 +1272,37 @@ impl Request {
             )
     }
 
-    fn lookup(&self, cmd: &ProcessBuilder) -> Option<Manifest> {
+    fn lookup(&self, cmd: &ProcessBuilder) -> Result<Manifest, Miss> {
+        let mut reason = Miss::EmptyIndex;
         let store = &self.recipe.cache.store;
         for candidate in store.read_index(self.recipe.key).candidates {
             let digest = self.input_digest(&candidate.files);
-            if candidate.request != Some(digest)
-                || candidate.env.iter().any(|env| {
-                    !valid_env_name(&env.name) || env.value_hash != env_digest(cmd, &env.name)
-                })
-            {
+            if candidate.request != Some(digest) {
+                if matches!(reason, Miss::EmptyIndex) {
+                    reason = Miss::RequestMismatch;
+                }
                 continue;
             }
+            if candidate.env.iter().any(|env| {
+                !valid_env_name(&env.name) || env.value_hash != env_digest(cmd, &env.name)
+            }) {
+                if !matches!(reason, Miss::ManifestUnavailable) {
+                    reason = Miss::EnvironmentMismatch;
+                }
+                continue;
+            }
+            reason = Miss::ManifestUnavailable;
             if let LoadedManifest::Found(_pin, manifest) =
                 store.load_manifest::<Manifest>(candidate.entry)
                 && manifest.request == digest
                 && manifest.inputs == candidate.files
                 && manifest.env == candidate.env
             {
-                return Some(manifest);
+                return Ok(manifest);
             }
         }
         tracing::trace!(key = %self.recipe.key, "build cache miss");
-        None
+        Err(reason)
     }
 
     pub(crate) fn record(
@@ -1273,20 +1310,20 @@ impl Request {
         cmd: &ProcessBuilder,
         dep_info: &Path,
         started: filetime::FileTime,
-    ) -> CargoResult<Option<Publication>> {
+    ) -> CargoResult<Capture> {
         let recipe = &self.recipe;
         let Some(diagnostics) = Diagnostics::read(&recipe.messages) else {
-            return Ok(None);
+            return Ok(Capture::Rejected(PublicationStatus::Diagnostics));
         };
         if !self.unchanged() {
-            return Ok(None);
+            return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
         }
         let dep = fingerprint::parse_rustc_dep_info(dep_info)?;
         let mut inputs = Vec::new();
         for path in dep.files.keys() {
             let path = recipe.cwd.join(path);
             if paths::mtime(&path)? >= started {
-                return Ok(None);
+                return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
             }
             // OUT_DIR can be nested in the package. Prefer the verified
             // build tree and retain the exact OUT_DIR environment read.
@@ -1305,7 +1342,7 @@ impl Request {
                     digest,
                 )
             } else {
-                return Ok(None);
+                return Ok(Capture::Rejected(PublicationStatus::UnverifiedInput));
             };
             inputs.push(CandidateFile {
                 path,
@@ -1313,7 +1350,7 @@ impl Request {
             });
         }
         if inputs.is_empty() {
-            return Ok(None);
+            return Ok(Capture::Rejected(PublicationStatus::MissingInputs));
         }
         inputs.sort_by(|a, b| a.path.cmp(&b.path));
         let mut env = Vec::new();
@@ -1321,7 +1358,7 @@ impl Request {
             if !valid_env_name(&name)
                 || cmd.get_env(&name).as_deref() != value.as_deref().map(std::ffi::OsStr::new)
             {
-                return Ok(None);
+                return Ok(Capture::Rejected(PublicationStatus::EnvironmentMismatch));
             }
             env.push(CandidateEnv {
                 value_hash: env_digest(cmd, &name),
@@ -1334,10 +1371,10 @@ impl Request {
         for name in &recipe.outputs {
             let path = recipe.output.join(name);
             if !path.symlink_metadata()?.is_file() {
-                return Ok(None);
+                return Ok(Capture::Rejected(PublicationStatus::OutputLayout));
             }
             let Some(hash) = artifact_digest(&path, recipe)? else {
-                return Ok(None);
+                return Ok(Capture::Rejected(PublicationStatus::EmbeddedPath));
             };
             let object = store.store_object(&path, hash)?;
             files.insert(name.clone(), object.file);
@@ -1350,7 +1387,7 @@ impl Request {
             env,
         };
         let (entry, _pin) = store.write_manifest(&manifest)?;
-        Ok(Some(Publication {
+        Ok(Capture::Prepared(Publication {
             cache: recipe.cache.clone(),
             key: recipe.key,
             candidate: Candidate {
@@ -1412,7 +1449,7 @@ pub(crate) struct Publication {
 }
 
 impl Publication {
-    pub(crate) fn publish(self) {
+    pub(crate) fn publish(self) -> PublicationStatus {
         let upload = self
             .cache
             .persistence
@@ -1420,11 +1457,16 @@ impl Publication {
             .map(|_| self.candidate.clone());
         if let Err(error) = self.cache.store.update_index(self.key, self.candidate) {
             tracing::debug!(%error, "failed to publish cached compilation");
-        } else if let Some(candidate) = upload
-            && let Some(tier) = &self.cache.persistence
-            && tier.schedule(self.key, &candidate).is_err()
-        {
+            return PublicationStatus::IndexError;
+        }
+        let (Some(candidate), Some(tier)) = (upload, &self.cache.persistence) else {
+            return PublicationStatus::Local;
+        };
+        if tier.schedule(self.key, &candidate).is_err() {
             tracing::debug!("could not queue storage upload");
+            PublicationStatus::QueueError
+        } else {
+            PublicationStatus::Submitted
         }
     }
 }

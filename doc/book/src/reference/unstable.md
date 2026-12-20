@@ -2370,6 +2370,67 @@ and misses when an eligible request falls back to execution. Locally fresh
 units and unsupported commands count as neither. A hit saves one command,
 even if a later step in the build fails.
 
+### Measuring build cache effectiveness
+
+Run a producer, a build in another checkout and a warm repeat with the
+same flags. Capture stderr separately for each invocation. For example:
+
+```console
+$ CARGO_LOG=cargo::build_cache_report=debug cargo +nightly build -Zbuild-cache 2>producer.log
+```
+
+Read the JSON following each `build-cache-unit-v1 ` marker. This target
+exposes package names, versions, target names, kinds and compile modes in
+`identity`. The numeric `identity.unit` is local to the graph. Compare
+packages across builds by name, version, target and mode. Separate feature
+sets or profiles can produce multiple units. The records omit paths,
+arguments, environment values and cache keys. Other stderr messages can
+include private information.
+
+`decision.outcome` records the action taken for each dispatched job:
+
+* `fresh` reuses local outputs, including work completed by a concurrent build.
+* `bypass` gives the exclusion in `decision.reason`. For example,
+  `request-rejected` means Cargo could not verify the final request.
+* `miss` runs an eligible command. For compiler candidates Cargo reports
+  the furthest match, from `empty-index` through `request-mismatch`,
+  `environment-mismatch` and `manifest-unavailable`. A request includes
+  compiler, arguments, dependencies and source snapshots. Other reasons
+  include `changed-inputs`, `stage-error`, `no-match` for scripts and
+  `pipelined` when dependencies are still producing objects.
+* `installed` replaces one compiler or build script command.
+* `undecided` includes other jobs and failures before a decision.
+
+`success` describes the job result. A later failure can follow an installation.
+`job_us` measures elapsed microseconds from dispatch through job completion.
+`decision_us` measures the portion through the decision, including startup,
+final command preparation and any synchronous lookup and installation.
+It is zero for undecided jobs. Within `timings`, `request_us` covers final
+request verification, `restore_us` covers lookup through staging and
+installation, `command_us` covers compiler or script execution, and
+`record_us` covers capturing a result. Skipped phases report zero.
+Background transfers overlap jobs. Use the separate storage summary for
+worker totals because several units can share a transfer.
+
+`publication` reports local publication (`local`), submission to the storage
+worker (`submitted`), or a reason Cargo could not record or publish an
+eligible result, such as `embedded-path`, `unverified-input` or
+`diagnostics`. Submission does not confirm delivery. A null value means
+no publication decision was recorded.
+
+The `build-cache-summary-v1 ` JSON groups job counts (`jobs`) and sums of both
+durations by outcome. Absent groups have zero jobs. Divide installed jobs
+by installed plus missed jobs to measure reuse among eligible commands
+when that denominator is positive. Group misses and bypasses by package
+and sort by total job time to identify expensive work across a large graph.
+Retries can dispatch a unit again. Parallel jobs overlap, so use a separate
+wall clock for build duration and compare repeated runs to measure savings.
+For example, group compiler and script time by package and target kind:
+
+```console
+$ sed -n 's/^.*build-cache-unit-v1 //p' producer.log | jq -s 'group_by(.identity.package,.identity.kind) | map({package: .[0].identity.package, kind: .[0].identity.kind, command_us: map(.timings.command_us) | add}) | sort_by(.command_us) | reverse'
+```
+
 For packages that cost less to compile than to verify and transfer, set
 `storage.build-cache-exclude` to a list of exact package names. For example,
 `cargo build -Zbuild-cache --config 'storage.build-cache-exclude=["tiny"]'`

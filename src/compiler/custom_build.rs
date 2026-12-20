@@ -375,7 +375,12 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
     tracing::debug!("preparing build script command for {}", unit.pkg);
     assert!(unit.mode.is_run_custom_build());
     let bcx = &build_runner.bcx;
-    let recipe = crate::shared_storage::build_cache::script::Recipe::prepare(build_runner, unit);
+    use crate::shared_storage::build_cache::{
+        Bypass,
+        report::{Decision, Miss, PublicationStatus, timer},
+    };
+    let recipe = crate::shared_storage::build_cache::script::Recipe::prepare(build_runner, unit)
+        .ok_or(Bypass::ScriptPolicy);
     let dependencies = build_runner.unit_deps(unit);
     let build_script_unit = build_script_unit(build_runner, unit);
     let script_dir = build_runner.files().build_script_dir(build_script_unit);
@@ -609,7 +614,19 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
         }
 
         // Only the fully assembled command under write admission is authoritative.
-        let request = recipe.and_then(|recipe| recipe.request(&cmd));
+        let prepare = state
+            .measurement
+            .as_ref()
+            .map(|r| timer(&r.timings.request_us));
+        let request = recipe
+            .and_then(|recipe| recipe.request(&cmd).ok_or(Bypass::RequestRejected))
+            .inspect_err(|&reason| {
+                if let Some(report) = &state.measurement {
+                    report.decide(Decision::Bypass(reason));
+                }
+            })
+            .ok();
+        drop(prepare);
 
         let timestamp = paths::set_invocation_time(&timestamp_file)?;
         let prefix = format!("[{} {}] ", id.name(), id.version());
@@ -636,7 +653,11 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             Ok(())
         };
         if let Some(request) = &request {
-            match request.stage(&cmd, &run_files.root, parse) {
+            let _restore = state
+                .measurement
+                .as_ref()
+                .map(|r| timer(&r.timings.restore_us));
+            let miss = match request.stage(&cmd, &run_files.root, parse) {
                 Ok(Some(staged)) => {
                     BuildScriptRunFiles::new(staged.run_dir()).write(
                         staged.stdout.as_bytes(),
@@ -645,7 +666,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                         timestamp,
                     )?;
                     staged.install(&script_out_dir, &run_files.root)?;
-                    request.outcomes().hit();
+                    request.outcomes().hit(state.measurement.as_deref());
                     tracing::trace!(%id, "restored cached build script");
                     if extra_verbose {
                         for line in staged.stdout.lines() {
@@ -657,15 +678,22 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                     }
                     return finish(staged.parsed);
                 }
-                Ok(None) => {}
-                Err(error) => tracing::debug!(%error, "ignoring cached build script"),
-            }
-            request.outcomes().miss();
+                Ok(None) => Miss::NoMatch,
+                Err(error) => {
+                    tracing::debug!(%error, "ignoring cached build script");
+                    Miss::StageError
+                }
+            };
+            request.outcomes().miss(state.measurement.as_deref(), miss);
         }
 
         state.running(&cmd);
         let mut log_messages_in_case_of_panic = Vec::new();
         let span = tracing::debug_span!("build_script", process = cmd.to_string());
+        let command = state
+            .measurement
+            .as_ref()
+            .map(|r| timer(&r.timings.command_us));
         let (stats, output) = span.in_scope(|| {
             let (stats, result) = cmd.exec_with_streaming(
                 &mut |stdout| {
@@ -716,6 +744,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             (stats, result)
         });
 
+        drop(command);
         if let Some(peak_memory) = stats.peak_rss {
             state.peak_memory(peak_memory);
         }
@@ -757,12 +786,26 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
         let parsed_output = parse(&output.stdout)?;
 
         if let Some(request) = request {
+            let _record = state
+                .measurement
+                .as_ref()
+                .map(|r| timer(&r.timings.record_us));
             match request.record(&cmd, &output.stdout, &output.stderr, &parsed_output) {
                 Ok(Some(publication)) => state.cache_publication.set(Some(Box::new(publication))),
                 Ok(None) => {
+                    if let Some(report) = &state.measurement {
+                        report
+                            .publication
+                            .set(Some(PublicationStatus::UnsupportedScript));
+                    }
                     tracing::trace!("script cache bypass: unsupported effects or changed inputs")
                 }
-                Err(error) => tracing::debug!(%error, "failed to cache build script output"),
+                Err(error) => {
+                    if let Some(report) = &state.measurement {
+                        report.publication.set(Some(PublicationStatus::RecordError));
+                    }
+                    tracing::debug!(%error, "failed to cache build script output");
+                }
             }
         }
         finish(parsed_output)

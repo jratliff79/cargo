@@ -48,9 +48,10 @@ impl Request {
         &self,
         cmd: &ProcessBuilder,
         dep_info: &Path,
-    ) -> CargoResult<Option<Staged>> {
-        let Some(manifest) = self.lookup(cmd) else {
-            return Ok(None);
+    ) -> CargoResult<Restore<Staged>> {
+        let manifest = match self.lookup(cmd) {
+            Ok(manifest) => manifest,
+            Err(reason) => return Ok(Restore::Miss(reason)),
         };
         let recipe = &self.recipe;
         anyhow::ensure!(
@@ -79,10 +80,10 @@ impl Request {
         use std::io::Write as _;
         fs::File::create_new(&raw)?.write_all(contents.as_bytes())?;
         if !self.unchanged() {
-            return Ok(None);
+            return Ok(Restore::Miss(Miss::ChangedInputs));
         }
         recipe.cache.store.touch_index(recipe.key);
-        Ok(Some(Staged {
+        Ok(Restore::Staged(Staged {
             dir,
             raw,
             diagnostics: manifest.diagnostics,

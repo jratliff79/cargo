@@ -651,10 +651,14 @@ fn rustc(
         output_options.show_diagnostics = false;
     }
     // Restoring a library must never bypass an auxiliary output.
+    use crate::shared_storage::build_cache::{
+        Bypass, Capture, Restore,
+        report::{Decision, Miss, PublicationStatus, timer},
+    };
     let cache_recipe = if sbom.is_none() && unremap_content.is_none() {
         crate::shared_storage::build_cache::Recipe::prepare(build_runner, unit)
     } else {
-        None
+        Err(Bypass::AuxiliaryOutput)
     };
     let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
     return Ok(Work::new(move |state| {
@@ -703,14 +707,30 @@ fn rustc(
                 &env_config,
             )
         };
-        let request = cache_recipe.and_then(|recipe| recipe.request(&rustc));
+        let prepare = state
+            .measurement
+            .as_ref()
+            .map(|r| timer(&r.timings.request_us));
+        let request = cache_recipe
+            .and_then(|recipe| recipe.request(&rustc).ok_or(Bypass::RequestRejected))
+            .inspect_err(|&reason| {
+                if let Some(report) = &state.measurement {
+                    report.decide(Decision::Bypass(reason));
+                }
+            })
+            .ok();
+        drop(prepare);
         // An edit during the last input check must be newer than the
         // dep-info timestamp, just like an edit while rustc is running.
         let timestamp = paths::set_invocation_time(&timestamp_file)?;
         if let Some(request) = &request {
+            let _restore = state
+                .measurement
+                .as_ref()
+                .map(|r| timer(&r.timings.restore_us));
             let staged = request.stage(&rustc, &rustc_dep_info_loc);
-            match staged {
-                Ok(Some(staged)) => {
+            let miss = match staged {
+                Ok(Restore::Staged(staged)) => {
                     let message = staged.install(&root, &dep_info_loc, translate)?;
                     paths::set_file_time_no_err(dep_info_loc, timestamp);
                     if let Some(line) = message {
@@ -723,14 +743,17 @@ fn rustc(
                             &mut output_options,
                         )?;
                     }
-                    request.outcomes().hit();
+                    request.outcomes().hit(state.measurement.as_deref());
                     tracing::trace!(%package_id, "restored cached compilation");
                     return Ok(());
                 }
-                Ok(None) => {}
-                Err(error) => tracing::debug!(%error, "failed to stage cached compilation"),
-            }
-            request.outcomes().miss();
+                Ok(Restore::Miss(miss)) => miss,
+                Err(error) => {
+                    tracing::debug!(%error, "failed to stage cached compilation");
+                    Miss::StageError
+                }
+            };
+            request.outcomes().miss(state.measurement.as_deref(), miss);
         }
         state.running(&rustc);
         if let Some(sbom) = sbom {
@@ -748,6 +771,10 @@ fn rustc(
             }
         }
 
+        let command = state
+            .measurement
+            .as_ref()
+            .map(|r| timer(&r.timings.command_us));
         let (stats, result) = exec.exec(
             &rustc,
             package_id,
@@ -766,6 +793,7 @@ fn rustc(
             },
             capture_rusage,
         );
+        drop(command);
         let result = result
             .map_err(|e| {
                 if output_options.errors_seen == 0 {
@@ -820,12 +848,25 @@ fn rustc(
             // modified in the middle of the build.
             paths::set_file_time_no_err(dep_info_loc, timestamp);
             if let Some(request) = request {
+                let _record = state
+                    .measurement
+                    .as_ref()
+                    .map(|r| timer(&r.timings.record_us));
                 match request.record(&rustc, &rustc_dep_info_loc, timestamp) {
-                    Ok(Some(publication)) => {
+                    Ok(Capture::Prepared(publication)) => {
                         state.cache_publication.set(Some(Box::new(publication)))
                     }
-                    Ok(None) => {}
-                    Err(error) => tracing::debug!(%error, "failed to record compilation inputs"),
+                    Ok(Capture::Rejected(reason)) => {
+                        if let Some(report) = &state.measurement {
+                            report.publication.set(Some(reason));
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(report) = &state.measurement {
+                            report.publication.set(Some(PublicationStatus::RecordError));
+                        }
+                        tracing::debug!(%error, "failed to record compilation inputs");
+                    }
                 }
             }
         }

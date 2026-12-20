@@ -55,6 +55,8 @@ pub struct JobState<'a, 'gctx> {
     /// messages back to the main thread.
     id: JobId,
 
+    pub(in crate::compiler) measurement:
+        Option<Box<crate::shared_storage::build_cache::report::Measurement>>,
     metadata: Cell<MetadataState>,
     /// A compiled library is discoverable only after the local write succeeds.
     pub(in crate::compiler) cache_publication:
@@ -80,6 +82,7 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
             output,
             id,
             cache_publication: Cell::new(None),
+            measurement: None,
             metadata: Cell::new(if rmeta_required {
                 MetadataState::Required
             } else {
@@ -185,7 +188,15 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
             self.messages
                 .push(Message::Finish(self.id, Artifact::All, err));
         });
+        if matches!(job, ReadyJob::Reuse { .. })
+            && let Some(report) = &self.measurement
+        {
+            report.decide(crate::shared_storage::build_cache::report::Decision::Fresh);
+        }
         let result = job.run(&self);
+        if let Some(report) = &self.measurement {
+            report.finish(result.is_ok());
+        }
 
         // Fresh jobs do not run rustc but must still unblock their consumers.
         if self.metadata.get() == MetadataState::Required && result.is_ok() {
