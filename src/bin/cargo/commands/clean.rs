@@ -133,6 +133,13 @@ pub fn cli() -> Command {
                     .value_name("SIZE")
                     .value_parser(parse_human_size),
                 )
+                .arg(
+                    flag(
+                        "storage-flush",
+                        "Publish pending shared storage uploads without collecting (unstable)",
+                    )
+                    .conflicts_with("storage-report"),
+                )
                 .arg(flag(
                     "storage-report",
                     "Print local shared storage usage as JSON without collecting (unstable)",
@@ -227,6 +234,24 @@ fn gc(gctx: &GlobalContext, args: &ArgMatches) -> CliResult {
     };
     if let Some(age) = duration_opt("max-download-age") {
         gc_opts.set_max_download_age(age);
+    }
+    if args.flag("storage-flush") {
+        if args.dry_run() {
+            return Err(
+                anyhow::anyhow!("`--storage-flush` cannot be combined with `--dry-run`").into(),
+            );
+        }
+        if gc_opts.is_download_cache_opt_set() || gc_opts.is_shared_storage_opt_set() {
+            return Err(anyhow::anyhow!(
+                "`--storage-flush` cannot be combined with collection limits"
+            )
+            .into());
+        }
+        let root = gctx.shared_storage_dir().ok_or_else(|| {
+            anyhow::anyhow!("`--storage-flush` requires `-Zshared-object-storage`")
+        })?;
+        cargo::shared_storage::flush(gctx, &root)?;
+        return Ok(());
     }
     if args.flag("storage-report") {
         if gc_opts.is_download_cache_opt_set() || gc_opts.is_shared_storage_opt_set() {

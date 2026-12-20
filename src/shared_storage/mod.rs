@@ -47,6 +47,17 @@ pub struct StorageReport {
     content_bytes: u64,
 }
 
+/// Publish durable requests for the selected destination without resolving
+/// a workspace or opening the cache for collection.
+pub fn flush(gctx: &crate::GlobalContext, root: &Path) -> CargoResult<()> {
+    let wait = tier::publication_wait(gctx)?.unwrap_or(std::time::Duration::from_secs(30));
+    let store = std::sync::Arc::new(store::Store::open(root)?);
+    let worker = tier::Persistence::start(gctx, store)?.ok_or_else(|| {
+        anyhow::anyhow!("storage publication requires an enabled storage destination")
+    })?;
+    worker.finish(wait)
+}
+
 /// Sample one consistent, idle store without opening a provider or decoding
 /// user-controlled manifests. Never create a missing cache for a report.
 pub fn report(root: &Path) -> CargoResult<StorageReport> {

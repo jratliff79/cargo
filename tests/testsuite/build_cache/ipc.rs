@@ -146,6 +146,47 @@ fn unavailable_conditional_writes_preserve_the_transport_retry_limit() {
 }
 
 #[cargo_test]
+fn standalone_flush_replays_without_loading_a_project() {
+    library();
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("socket");
+    let repo = paths::root().join("shared");
+    let producer = app("producer");
+    let server = Server::start(&socket, &repo);
+    server.fault(Fault::RejectWrites);
+    build(&producer, &socket).run();
+    assert_eq!(server.count("PutIf"), 0);
+    drop(server);
+    let server = Server::start(&socket, &repo);
+    let flush = || {
+        let mut cmd = producer.cargo("clean gc -Zgc -Zshared-object-storage --storage-flush");
+        cmd.masquerade_as_nightly_cargo(&["gc", "shared-object-storage"])
+            .cwd(paths::root())
+            .env("CARGO_STORAGE_ENDPOINT", &socket);
+        cmd
+    };
+    flush()
+        .arg("--offline")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] storage publication requires an enabled storage destination")
+        .run();
+    flush()
+        .arg("--dry-run")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] `--storage-flush` cannot be combined with `--dry-run`")
+        .run();
+    assert_eq!(server.count("GetCapabilities"), 0);
+    flush().run();
+    assert_eq!(server.count("PutIf"), 1);
+    flush().run();
+    assert_eq!(server.count("PutIf"), 1);
+    evict();
+    build(&app("fresh"), &socket)
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .run();
+}
+
+#[cargo_test]
 fn requested_publication_reports_failure_and_replays_after_restart() {
     library();
     let temp = tempfile::tempdir().unwrap();

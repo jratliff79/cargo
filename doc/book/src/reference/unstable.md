@@ -2411,6 +2411,19 @@ check covers queued build results for this destination. It neither makes
 every unit eligible nor guarantees retention or a future hit. Source
 snapshots are published independently.
 
+To retry queued uploads without building or collecting anything, select the
+same destination and use the same Cargo home. This also works outside a
+workspace.
+
+```console
+$ cargo +nightly clean gc -Zgc -Zshared-object-storage --storage-flush
+```
+
+This command waits up to 30 seconds by default. Set
+`storage.build-cache-wait` to change the deadline. A service must be
+writable and online. Offline and frozen commands never contact a service.
+The command cannot be combined with `--dry-run`, collection limits or `--storage-report`.
+
 ### Named storage providers
 
 You can name a provider in `$CARGO_HOME/config.toml`. Select it with

@@ -806,7 +806,11 @@ impl Persistence {
         if self.stop.set(started + wait).is_err() {
             return Ok(());
         }
-        self.queue.lock().unwrap().take();
+        // A standalone flush may have no preceding fetch or schedule.
+        // If the channel is full, any queued message also drains the outbox.
+        if let Some(tx) = self.queue.lock().unwrap().take() {
+            let _ = tx.try_send(Work::Publish);
+        }
         let totals = self
             .done
             .lock()
