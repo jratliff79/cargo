@@ -116,6 +116,13 @@ enum Turn {
 }
 
 #[derive(Default)]
+enum Window {
+    #[default]
+    Complete,
+    Partial,
+}
+
+#[derive(Default)]
 struct Backlog {
     // Includes in-flight and deferred entries. A peer may create the
     // same intent after our scan without ever delivering it.
@@ -123,7 +130,7 @@ struct Backlog {
     fresh: VecDeque<PathBuf>,
     recovered: VecDeque<PathBuf>,
     turn: Turn,
-    overflow: Option<PathBuf>,
+    window: Window,
 }
 
 impl Backlog {
@@ -141,14 +148,15 @@ impl Backlog {
         // Vary the first retry across short commands, including when one
         // permanently unavailable item sits at the head of the directory.
         recovered.make_contiguous().shuffle(&mut rand::rng());
-        let overflow = if recovered.len() > MAX_PENDING {
-            recovered.pop_back()
+        let window = if recovered.len() > MAX_PENDING {
+            recovered.truncate(MAX_PENDING);
+            Window::Partial
         } else {
-            None
+            Window::Complete
         };
         Ok(Self {
             recovered,
-            overflow,
+            window,
             ..Self::default()
         })
     }
@@ -257,7 +265,7 @@ impl Outbox {
         // Multiple processes can collectively exceed one writer's window.
         // Only rescan after the previous window was fully acknowledged.
         // A failed item must never cause an unbounded retry loop.
-        if ready.overflow.is_some() && self.pending.load(Ordering::Relaxed) == 0 {
+        if matches!(ready.window, Window::Partial) && self.pending.load(Ordering::Relaxed) == 0 {
             let Ok(next) = Backlog::scan(&self.dir) else {
                 self.pending.fetch_add(1, Ordering::Relaxed);
                 return None;
@@ -1607,6 +1615,69 @@ mod tests {
         assert_eq!(totals.index_writes, MAX_WRITERS * 2);
         assert_eq!(totals.blob_writes, MAX_WRITERS * 3);
         assert_eq!(totals.retries, MAX_WRITERS * 4);
+    }
+
+    #[test]
+    fn recovered_work_refills_a_full_window_after_acknowledgement() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(&tmp.path().join("local"))?;
+        let path = tmp.path().join("tier");
+        let id = ContentHash::of_bytes(b"repository");
+        let dir = Outbox::open(&store, &path, id)?.dir;
+        for n in 0..MAX_PENDING + 3 {
+            fs::write(dir.join(format!("{n}.json")), [])?;
+        }
+        let queue = Outbox::open(&store, &path, id)?;
+        assert_eq!(queue.pending.load(Ordering::Relaxed), MAX_PENDING);
+        let held = queue.next().unwrap();
+        while let Some(path) = queue.next() {
+            queue.acknowledge(&path);
+        }
+        assert_eq!(fs::read_dir(&dir)?.count(), 4);
+        queue.acknowledge(&held);
+        let mut more = 0;
+        while let Some(path) = queue.next() {
+            more += 1;
+            queue.acknowledge(&path);
+        }
+        assert_eq!(more, 3);
+        assert_eq!(queue.pending.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn two_recovering_workers_publish_only_complete_roots() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(&tmp.path().join("local"))?);
+        let path = tmp.path().join("tier");
+        let mut target = Directory::new(&path);
+        let id = target.repository()?.unwrap();
+        let queue = Outbox::open(&store, &path, id)?;
+        let mut keys = Vec::new();
+        for n in 0..16_u32 {
+            let data = n.to_le_bytes();
+            let key = LookupKey::from_hash(ContentHash::of_bytes(&data));
+            let item = candidate(&store, &data);
+            store.update_index(key, item.clone())?;
+            queue.record(&Intent::new(key, &item)?)?;
+            keys.push(key);
+        }
+        let start =
+            || Persistence::spawn(store.clone(), path.clone(), Box::new(Directory::new(&path)));
+        let first = start()?;
+        let second = start()?;
+        std::thread::scope(|scope| {
+            let peer = scope.spawn(|| first.finish(Duration::from_secs(10)));
+            second.finish(Duration::from_secs(10))?;
+            peer.join().unwrap()
+        })?;
+        let consumer = Store::open(&tmp.path().join("consumer"))?;
+        for key in keys {
+            let restored = fetch(&mut target, &consumer, key, |_, _| true)?;
+            assert_eq!(restored.candidates, store.current_index(key)?.candidates);
+        }
+        assert_eq!(fs::read_dir(&queue.dir)?.count(), 0);
+        Ok(())
     }
 
     #[test]
