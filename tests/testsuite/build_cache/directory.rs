@@ -132,3 +132,38 @@ fn project_cannot_select_storage_directory() {
         .with_stderr_contains("[ERROR] storage.build-cache-wait must be between 1 and 300 seconds")
         .run();
 }
+
+#[cargo_test]
+fn storage_summary_contains_counters_without_cache_identifiers() {
+    Package::new("regdep", "0.1.0")
+        .file(
+            "src/lib.rs",
+            r#"pub fn value() -> &'static str { "private-input" }"#,
+        )
+        .publish();
+    let result = app("producer")
+        .cargo("build -Zbuild-cache --config storage.build-cache-wait=15")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .env(
+            "CARGO_STORAGE_DIR",
+            paths::root().join("private-destination"),
+        )
+        .env("CARGO_LOG", "cargo::storage_summary=debug")
+        .arg("--config")
+        .arg(r#"profile.dev.trim-paths="all""#)
+        .run();
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    let mut summaries = stderr
+        .lines()
+        .filter_map(|line| line.split_once("storage-summary-v1 "));
+    let (_, payload) = summaries.next().unwrap();
+    assert!(summaries.next().is_none());
+    let summary: serde_json::Value = serde_json::from_str(payload).unwrap();
+    assert_eq!(summary["writable"], true);
+    assert_eq!(summary["pending"], 0);
+    assert_eq!(summary["unqueued"], 0);
+    assert_eq!(summary["totals"]["index_writes"], 1);
+    assert!(summary["totals"]["bytes_written"].as_u64().unwrap() > 0);
+    assert!(!payload.contains("private"));
+    assert!(!payload.contains("regdep"));
+}

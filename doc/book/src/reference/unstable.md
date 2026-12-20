@@ -2305,6 +2305,17 @@ rechecks the result before use. Builds can still do duplicate work if
 inputs differ, the wait expires or coordination is unavailable. A common
 provider alone does not coordinate builds with separate Cargo homes.
 
+For per-worker counters, set `CARGO_LOG=cargo::storage_summary=debug`.
+Read the JSON object following `storage-summary-v1 ` on stderr. Ignore
+unknown fields. The record contains no paths, package names or cache keys.
+`writable` indicates whether Cargo opened an outbox. `pending` counts
+outstanding intents and `unqueued` counts failed attempts to enqueue.
+`totals` contains worker counts, including `index_reads`, `index_writes`,
+`blob_reads`, `blob_writes`, `bytes_read`, `bytes_written`, `misses`,
+`conflicts` and `uploads`. If no worker result arrived, `totals` is null.
+A build without a storage worker has no such record. A successful prefetch
+does not guarantee that Cargo reused a compilation.
+
 Use `-v` to see which commands actually run. With
 `CARGO_LOG=cargo::shared_storage=trace`, Cargo also reports skipped
 lookups, hashing and storage transfers. The `build cache bypass` event

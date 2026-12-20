@@ -459,7 +459,7 @@ impl Ready {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize)]
 struct Totals {
     offered: usize,
     batches: usize,
@@ -901,6 +901,18 @@ impl Persistence {
             .map_or(0, |queue| queue.pending.load(Ordering::Relaxed));
         let unqueued = self.unqueued.load(Ordering::Relaxed);
         tracing::debug!(?totals, pending, unqueued, elapsed = ?started.elapsed(), "storage flush");
+        // Use a separate target so collecting counters doesn't require logs
+        // that include paths, lookup keys or package names.
+        tracing::debug!(
+            target: "cargo::storage_summary",
+            "storage-summary-v1 {}",
+            serde_json::json!({
+                "pending": pending,
+                "unqueued": unqueued,
+                "writable": self.outbox.get().is_some(),
+                "totals": totals.as_ref().ok(),
+            })
+        );
         ensure!(
             totals.is_ok(),
             "storage publication did not finish within {} seconds",
