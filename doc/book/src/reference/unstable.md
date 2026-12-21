@@ -2306,11 +2306,20 @@ names are `mold`, `lld`, and `bfd`. These compilations do not invoke the
 native linker. Cargo compares the exact spelling and order of the flags,
 including flags supplied by a profile. Other rustflags prevent reuse.
 
-Cargo can reuse libraries whose dependencies include Rust libraries and
-build scripts. It compares the finished dependencies' artifacts,
-script directives and generated files by content. Generated sources listed
-in compiler dep-info must belong to a verified script output tree. By
-default, a generated read binds the result to the exact build directory.
+Cargo checks the files visible to each compilation. On Unix, eligible
+libraries and metadata checks use exact direct and transitive Rust metadata
+and finished procedural macro binaries. On a miss Cargo projects indirect
+search paths into temporary directories containing only these inputs, in
+the same order. It keeps full dependency archives for links. It checks the
+consumer's own script directives and generated files. An upstream library's
+private generated files do not affect a metadata-only consumer.
+
+A consumer can restore or compile as soon as its metadata is ready. If it
+finishes before a producer, its candidate remains private until the producers
+succeed and Cargo verifies the inputs again. A failed or abandoned attempt
+discards pending candidates. Generated reads in compiler dep-info must belong
+to a verified script output tree. By default such a read binds the result to
+the physical build directory.
 
 To reuse code generated in a different worktree, set
 `storage.build-cache-generated` to a comma-separated string of audited
@@ -2320,19 +2329,30 @@ uses `OUT_DIR` only to locate its own generated files. It must never
 compute a value from the absolute directory name or use literal paths
 to read generated inputs. Breaking this promise can silently reuse stale
 code. Full path trimming is required. Cargo checks the current script
-output and reconstructs local dep-info. When building a selected library
-Cargo waits for its dependencies to finish before starting the library.
-This permits verification across generated dependency chains at the cost
-of some parallelism on a cold build. It does not enable replay of the
-build script itself.
+output and reconstructs local dep-info. This permission is independent of
+build script replay.
 
-When only metadata is available, Cargo can start the compiler immediately to preserve pipelining.
-If the dependencies finish before that compilation ends, Cargo can record
-the result after verifying the original metadata against the finished files.
-Cargo compiles other units normally. Compiler wrappers, custom rustflags,
-and inputs outside the package can also prevent reuse. Cargo checks the
-compiler, command, package contents, and environment variables reported
-by rustc before accepting a match.
+For a registry library or procedural macro, use `NAME@DIGEST` in the same
+setting. Review the source and generated files before granting permission.
+With `CARGO_LOG=cargo::shared_storage::build_cache=trace`, look for
+`generated source pin` in a first build. The 64 lowercase hex characters
+bind the release checksum and every unpacked source file. An edit or new
+release requires another review. A bare member name cannot authorize a
+registry package. Host link and macro restrictions still apply.
+
+Cargo checks the compiler, command, package contents and environment variables
+reported by rustc. It preserves parent-relative includes in local dep-info and
+checks the cancelled directories on publication and restore. A missing
+directory, root escape or symlink traversal prevents reuse. Cargo ignores
+its own terminal width only for replayable compilations. Silence and
+structured unused-extern reports are supported. Rendered warnings prevent
+publication.
+
+Local cache history can identify the first differing compiler request
+component, such as a dependency, command argument, source or generated path.
+Cargo keeps up to 4096 diagnostic records of prefix digests locally. Missing
+records produce a generic request mismatch. Diagnostic records never
+authorize a restore or supply paths or environment values to the report.
 
 By default, Cargo links host executables and procedural macros normally.
 On `x86_64-unknown-linux-gnu`, users with a reproducible native toolchain
@@ -2350,9 +2370,11 @@ dependencies. Change it whenever any input changes. Omit this setting when
 inputs can change independently. Reusing an identifier for different
 native inputs can cause a stale executable to be restored.
 The compilation can depend on completed Rust libraries, including transitive
-dependencies with build scripts. Native links declared in a manifest,
-script directives such as `rustc-link-lib` and custom compiler options
-prevent reuse.
+dependencies with build scripts. A `links` namespace used only for metadata
+is supported. Native library directives, search paths, link arguments and
+unverified overrides prevent reuse. An incremental host tool can reuse
+its finished executable or macro library under the same link contract.
+Its incremental session stays local.
 Scripts still run under the usual freshness rules. Only share linked outputs between
 hosts with the same system libraries and default linker installation.
 An explicit selection of `cc` or its absolute path is supported when
@@ -2744,6 +2766,30 @@ directives of workspace dependency build scripts that affect the generator.
 Path dependencies must be inside the workspace and fit the input limits.
 Artifact dependencies and custom lockfile paths cause a bypass. The digest
 does not authorize any additional packages or external watches.
+
+#### Planning generator reuse
+
+Cargo can omit a pinned generator's executable and private prerequisites
+when a local candidate matches the current command, environment, declared
+inputs and graph. Shared prerequisites remain scheduled for other consumers.
+A workspace dependency script whose output must be read prevents this early
+lookup. A worker checks all output objects and reparses the directives
+under ordinary write admission. If the candidate disappears or validation
+fails, Cargo drains the attempt and retries with the complete graph.
+
+Use `@closure-DIGEST` in place of `@DIGEST` only when you can vouch for
+**every step in the generator dependency graph**. This includes deterministic
+workspace dependency scripts. All their inputs and effects must be covered
+by the declared sources, explicit tool inputs and your digest. No skipped
+command may have required side effects. The result must be independent of
+the job count and build directory. Cargo can then use this evidence before
+building the workspace dependency scripts, and omits `NUM_JOBS` from the
+command identity. It still validates explicit environment watches. Change
+the digest whenever the toolchain, native environment or an otherwise
+untracked input changes. Omit this permission if in doubt.
+
+The cache report counts skipped generator prerequisites separately from
+installed results. Skipped work is excluded from the hit-rate denominator.
 
 ### Choosing a trust boundary
 
