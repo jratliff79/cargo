@@ -778,3 +778,72 @@ fn generator_pruning_preserves_compiler_warnings() {
         .run();
     }
 }
+
+#[cfg(unix)]
+#[cargo_test]
+fn pruned_build_script_replays_unused_dependencies() {
+    let tool = paths::root().join("tool");
+    std::fs::write(&tool, "1").unwrap();
+    for root in ["seed", "reuse"] {
+        let p = generator(root, "schema", "a");
+        p.change_file(
+            "generator/build.rs",
+            &p.read_file("generator/build.rs")
+                .replace("helper::VALUE", "\"a\""),
+        );
+        p.change_file(
+            "generator/Cargo.toml",
+            &(p.read_file("generator/Cargo.toml")
+                + "\n[lints.cargo]\nunused_dependencies='warn'\n"),
+        );
+        let pin = blake3::hash(b"toolchain");
+        let mut cmd = p.cargo("build --all-targets -p generator -v -Zbuild-cache");
+        cmd.arg(format!(
+            "-Zbuild-cache-script=generator@{pin}:schema:config:{}",
+            tool.display()
+        ))
+        .masquerade_as_nightly_cargo(&["build-cache", "build-cache-script"])
+        .env("GENERATOR_TOOL", &tool)
+        .with_stderr_contains("[WARNING] unused dependency `helper`");
+        if root == "reuse" {
+            cmd.with_stderr_does_not_contain("[COMPILING] helper [..]");
+        }
+        cmd.run();
+    }
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn implementation_pin_keeps_registry_dependency_scripts() {
+    cargo_test_support::registry::Package::new("registry_helper", "1.0.0")
+        .file("src/lib.rs", "pub fn library() {}")
+        .file("build.rs", "fn main() {}")
+        .publish();
+    let tool = paths::root().join("tool");
+    std::fs::write(&tool, "1").unwrap();
+    for root in ["seed", "reuse"] {
+        let p = generator(root, "schema", "a");
+        p.change_file(
+            "generator/Cargo.toml",
+            &(p.read_file("generator/Cargo.toml") + "\nregistry_helper='=1.0.0'\n"),
+        );
+        let pin = blake3::hash(b"toolchain");
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.arg(format!(
+            "-Zbuild-cache-script=generator@{pin}:schema:config:{}",
+            tool.display()
+        ))
+        .masquerade_as_nightly_cargo(&["build-cache", "build-cache-script"])
+        .env(
+            "CARGO_LOG",
+            "cargo::shared_storage::build_cache::script=trace",
+        )
+        .env("GENERATOR_TOOL", &tool)
+        .with_stderr_contains("[RUNNING] [..]/registry_helper/[..]/out/build_script_build[..]")
+        .with_stderr_does_not_contain("[..]verified generator plan[..]");
+        if root == "seed" {
+            cmd.with_stderr_contains(RECORDED);
+        }
+        cmd.run();
+    }
+}
