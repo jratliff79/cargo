@@ -1583,3 +1583,46 @@ fn check_all_targets_reuses_metadata_and_rechecks_test_inputs() {
         .with_stdout_contains("[..]test input changed[..]")
         .run();
 }
+
+#[cargo_test]
+fn worktree_terminal_formatting() {
+    const WIDTH: &str = "__CARGO_TEST_TTY_WIDTH_DO_NOT_USE_THIS";
+    check(&fixture("wide", SOURCE))
+        .env(WIDTH, "236")
+        .with_stderr_contains(LEAF)
+        .run();
+    check(&fixture("narrow", SOURCE))
+        .env(WIDTH, "76")
+        .with_stderr_does_not_contain(LEAF)
+        .run();
+    check(&fixture("pipe", SOURCE))
+        .env_remove(WIDTH)
+        .with_stderr_does_not_contain(LEAF)
+        .run();
+    check(&fixture("cfg", SOURCE))
+        .env("RUSTFLAGS", "--cfg other")
+        .with_stderr_contains(LEAF)
+        .run();
+}
+
+#[cargo_test]
+fn worktree_parent_include() {
+    let make = |name: &str, contents: &str| {
+        let p = fixture(
+            name,
+            r#"pub fn value()->u32 { include_str!("../README.md").len() as u32 }"#,
+        );
+        p.change_file("leaf/README.md", contents);
+        p
+    };
+    check(&make("first", "old"))
+        .with_stderr_contains(LEAF)
+        .run();
+    let restored = make("other path", "old");
+    check(&restored).with_stderr_does_not_contain(LEAF).run();
+    restored.change_file("leaf/README.md", "new bytes");
+    check(&restored).with_stderr_contains(LEAF).run();
+    check(&make("reverted", "old"))
+        .with_stderr_does_not_contain(LEAF)
+        .run();
+}

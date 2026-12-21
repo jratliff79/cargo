@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::compiler::DiagnosticWidth;
 use cargo_util::collections::HashSet;
 use cargo_util::{ProcessBuilder, paths};
 use cargo_util_schemas::core::CrateType;
@@ -622,6 +623,7 @@ pub(crate) struct Recipe {
     target_libdir: PathBuf,
     trim: TomlTrimPaths,
     messages: PathBuf,
+    diagnostic_width: Option<DiagnosticWidth>,
 }
 
 impl Recipe {
@@ -727,11 +729,17 @@ impl Recipe {
                 .sysroot_target_libdir
                 .clone(),
             trim: unit.profile.trim_paths.clone(),
+            diagnostic_width: None,
             messages: runner.files().message_cache_path(unit),
         })
     }
 
-    pub(crate) fn request(self, cmd: &ProcessBuilder) -> Option<Compilation> {
+    pub(crate) fn request(
+        mut self,
+        cmd: &ProcessBuilder,
+        width: Option<DiagnosticWidth>,
+    ) -> Option<Compilation> {
+        self.diagnostic_width = width;
         let key = self.key;
         let request = self.prepare_request(cmd);
         if request.is_none() {
@@ -776,7 +784,7 @@ impl Recipe {
             &self.target_libdir,
             &self.cache.store.layout.root,
         )?;
-        let mut hash = KeyHasher::new("rustc-request-v1");
+        let mut hash = KeyHasher::new("rustc-request-v2");
         hash.hash_field("index", b"", self.key.as_hash());
         hash.hash_field("compiler", b"", compiler);
         if !self.dependencies.is_empty() {
@@ -832,7 +840,15 @@ impl Recipe {
 // Normalize only complete arguments in positions controlled by Cargo. Literal
 // user strings cannot collide with a path by spelling a replacement token.
 fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -> Option<()> {
-    let mut args = cmd.get_args();
+    // Only silent compilations and structured unused-extern reports
+    // are replayable. No rendered warning can depend on this width.
+    let mut args = cmd.get_args().enumerate().filter_map(|(position, arg)| {
+        (!recipe
+            .diagnostic_width
+            .as_ref()
+            .is_some_and(|width| width.matches(position, arg)))
+        .then_some(arg)
+    });
     let mut portable = false;
     let mut incremental = recipe.incremental.as_deref();
     while let Some(arg) = args.next() {
@@ -948,6 +964,47 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
         }
     }
     Some(())
+}
+
+/// Keep rustc's spelling in dep-info, but look up the bytes by the name
+/// visited during the tree walk. In particular, a/../b requires a real,
+/// searchable directory a. A lexical pop alone would accept a missing
+/// directory or change the meaning of a symlink.
+fn verified_input<'a>(
+    root: &Path,
+    relative: &Path,
+    files: &'a BTreeMap<PathBuf, ContentHash>,
+) -> Option<&'a ContentHash> {
+    use std::path::Component;
+    if relative.to_str()?.contains(['\r', '\n', '\0']) {
+        return None;
+    }
+    if let Some(digest) = files.get(relative) {
+        return Some(digest);
+    }
+    let mut resolved = PathBuf::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => resolved.push(name),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if resolved.as_os_str().is_empty()
+                    || !root.join(&resolved).symlink_metadata().ok()?.is_dir()
+                    || !resolved.pop()
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let digest = files.get(&resolved)?;
+    // The original traversal must succeed too (including execute access).
+    root.join(relative)
+        .metadata()
+        .ok()?
+        .is_file()
+        .then_some(digest)
 }
 
 fn file_digest(path: &Path) -> Option<ContentHash> {
@@ -1501,14 +1558,15 @@ impl Request {
             // OUT_DIR can be nested in the package. Prefer the verified
             // build tree when validating generated files.
             let (path, digest) = if let Ok(relative) = path.strip_prefix(&recipe.build)
-                && let Some(digest) = self.dependencies.generated.get(relative)
+                && let Some(digest) =
+                    verified_input(&recipe.build, relative, &self.dependencies.generated)
             {
                 (
                     RootedPath::Build(paths::path2bytes(relative)?.to_vec()),
                     digest,
                 )
             } else if let Ok(relative) = path.strip_prefix(&recipe.package)
-                && let Some(digest) = self.sources.files.get(relative)
+                && let Some(digest) = verified_input(&recipe.package, relative, &self.sources.files)
             {
                 (
                     RootedPath::Pkg(paths::path2bytes(relative)?.to_vec()),
@@ -1719,6 +1777,32 @@ mod tests {
         if path.metadata().unwrap().uid() != 0 {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o645)).unwrap();
             assert!(!can_execute(&path));
+        }
+    }
+
+    #[test]
+    fn cancelled_directory_must_be_real_and_confined() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("input"), "ok").unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        let files = BTreeMap::from([(PathBuf::from("input"), ContentHash::of_bytes(b"ok"))]);
+        let accepts = |path: &str| verified_input(root, Path::new(path), &files).is_some();
+        assert!(accepts("src/../input"));
+        for path in [
+            "../input",
+            "src/../../input",
+            "missing/../input",
+            "input/../input",
+            "/input",
+        ] {
+            assert!(!accepts(path), "{path}");
+        }
+        #[cfg(unix)]
+        {
+            fs::remove_dir(root.join("src")).unwrap();
+            std::os::unix::fs::symlink(root, root.join("src")).unwrap();
+            assert!(!accepts("src/../input"));
         }
     }
 

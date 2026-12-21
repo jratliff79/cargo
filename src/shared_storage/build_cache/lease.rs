@@ -107,7 +107,9 @@ fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> 
                 else {
                     return false;
                 };
-                paths::bytes2path(path).is_ok_and(|path| sources.get(&path) == Some(hash))
+                paths::bytes2path(path).is_ok_and(|path| {
+                    super::verified_input(&recipe.package, &path, &sources) == Some(hash)
+                })
             });
             if matches
                 && candidate.env.iter().all(|env| {

@@ -111,7 +111,8 @@ impl Request {
                 RootedPath::Pkg(bytes) => {
                     let relative = Path::new(std::str::from_utf8(bytes)?);
                     anyhow::ensure!(
-                        self.sources.files.get(relative) == Some(digest),
+                        verified_input(&self.recipe.package, relative, &self.sources.files)
+                            == Some(digest),
                         "unknown source"
                     );
                     let path = self.recipe.package.join(relative);
@@ -124,7 +125,8 @@ impl Request {
                 RootedPath::Build(bytes) => {
                     let relative = Path::new(std::str::from_utf8(bytes)?);
                     anyhow::ensure!(
-                        self.dependencies.generated.get(relative) == Some(digest),
+                        verified_input(&self.recipe.build, relative, &self.dependencies.generated)
+                            == Some(digest),
                         "unknown generated source"
                     );
                     self.recipe.build.join(relative)

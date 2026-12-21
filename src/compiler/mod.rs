@@ -569,7 +569,7 @@ fn rustc(
     mut output_options: OutputOptions,
 ) -> CargoResult<Work> {
     debug!("preparing rustc command for {}", unit.pkg);
-    let mut rustc = prepare_rustc(build_runner, unit)?;
+    let (mut rustc, diagnostic_width) = prepare_rustc(build_runner, unit)?;
 
     let name = unit.pkg.name();
 
@@ -724,7 +724,11 @@ fn rustc(
             .as_ref()
             .map(|r| timer(&r.timings.request_us));
         let request = cache_recipe
-            .and_then(|recipe| recipe.request(&rustc).ok_or(Bypass::RequestRejected))
+            .and_then(|recipe| {
+                recipe
+                    .request(&rustc, diagnostic_width)
+                    .ok_or(Bypass::RequestRejected)
+            })
             .inspect_err(|&reason| {
                 if let Some(report) = &state.measurement {
                     report.decide(Decision::Bypass(reason));
@@ -1128,7 +1132,10 @@ where
 /// completion of other units will be added later in runtime, such as flags
 /// from build scripts.
 #[tracing::instrument(skip_all)]
-fn prepare_rustc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<ProcessBuilder> {
+fn prepare_rustc(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> CargoResult<(ProcessBuilder, Option<DiagnosticWidth>)> {
     let gctx = build_runner.bcx.gctx;
     let is_primary = build_runner.is_primary_package(unit);
     let is_workspace = build_runner.bcx.ws.is_member(&unit.pkg);
@@ -1136,7 +1143,7 @@ fn prepare_rustc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
     let mut base = build_runner
         .compilation
         .rustc_process(unit, is_primary, is_workspace)?;
-    build_base_args(build_runner, &mut base, unit)?;
+    let diagnostic_width = build_base_args(build_runner, &mut base, unit)?;
     if unit.pkg.manifest().is_embedded() {
         if !gctx.cli_unstable().script {
             anyhow::bail!(
@@ -1201,7 +1208,7 @@ fn prepare_rustc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
     // `unused_dependencies` tracking
     base.arg("--force-warn=unused_crate_dependencies");
 
-    Ok(base)
+    Ok((base, diagnostic_width))
 }
 
 /// Prepares flags and environments we can compute for a `rustdoc` invocation
@@ -1596,6 +1603,19 @@ fn add_allow_features(build_runner: &BuildRunner<'_, '_>, cmd: &mut ProcessBuild
     }
 }
 
+/// Tracks only the formatting option added by Cargo. An identical argument
+/// from a user, script or executor is still part of the compiler request.
+pub(crate) struct DiagnosticWidth {
+    position: usize,
+    argument: String,
+}
+
+impl DiagnosticWidth {
+    pub(crate) fn matches(&self, position: usize, argument: &std::ffi::OsStr) -> bool {
+        self.position == position && argument == self.argument.as_str()
+    }
+}
+
 /// Adds [`--error-format`] to the command to execute.
 ///
 /// Cargo always uses JSON output. This has several benefits, such as being
@@ -1606,7 +1626,10 @@ fn add_allow_features(build_runner: &BuildRunner<'_, '_>, cmd: &mut ProcessBuild
 /// which Cargo will extract and display to the user.
 ///
 /// [`--error-format`]: https://doc.rust-lang.org/nightly/rustc/command-line-arguments.html#--error-format-control-how-errors-are-produced
-fn add_error_format_and_color(build_runner: &BuildRunner<'_, '_>, cmd: &mut ProcessBuilder) {
+fn add_error_format_and_color(
+    build_runner: &BuildRunner<'_, '_>,
+    cmd: &mut ProcessBuilder,
+) -> Option<DiagnosticWidth> {
     let enable_timings =
         build_runner.bcx.gctx.cli_unstable().section_timings && build_runner.bcx.logger.is_some();
     if enable_timings {
@@ -1640,15 +1663,23 @@ fn add_error_format_and_color(build_runner: &BuildRunner<'_, '_>, cmd: &mut Proc
     cmd.arg(json);
 
     let gctx = build_runner.bcx.gctx;
-    if let Some(width) = gctx.shell().err_width().diagnostic_terminal_width() {
-        cmd.arg(format!("--diagnostic-width={width}"));
-    }
+    let diagnostic_width = gctx
+        .shell()
+        .err_width()
+        .diagnostic_terminal_width()
+        .map(|width| {
+            let position = cmd.get_args().count();
+            let argument = format!("--diagnostic-width={width}");
+            cmd.arg(&argument);
+            DiagnosticWidth { position, argument }
+        });
 
     if gctx.shell().hyperlinks()
         && features::is_nightly_toolchain(&build_runner.bcx.rustc().version)
     {
         cmd.arg("-Zterminal-urls=yes");
     }
+    diagnostic_width
 }
 
 /// Adds essential rustc flags and environment variables to the command to execute.
@@ -1656,7 +1687,7 @@ fn build_base_args(
     build_runner: &BuildRunner<'_, '_>,
     cmd: &mut ProcessBuilder,
     unit: &Unit,
-) -> CargoResult<()> {
+) -> CargoResult<Option<DiagnosticWidth>> {
     assert!(!unit.mode.is_run_custom_build());
 
     let bcx = build_runner.bcx;
@@ -1686,7 +1717,7 @@ fn build_base_args(
     edition.cmd_edition_arg(cmd);
 
     add_path_args(bcx.ws, unit, cmd);
-    add_error_format_and_color(build_runner, cmd);
+    let diagnostic_width = add_error_format_and_color(build_runner, cmd);
     add_allow_features(build_runner, cmd);
 
     let mut contains_dy_lib = false;
@@ -1892,7 +1923,7 @@ fn build_base_args(
         cmd.arg("-Z").arg(format!("hint-msrv={version}"));
     }
 
-    Ok(())
+    Ok(diagnostic_width)
 }
 
 /// All active features for the unit passed as `--cfg features=<feature-name>`.
