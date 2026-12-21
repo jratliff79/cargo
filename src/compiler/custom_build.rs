@@ -422,6 +422,28 @@ pub(super) fn plan_generators(runner: &mut BuildRunner<'_, '_>) -> usize {
         }
         stack.extend(bcx.unit_graph[unit].iter().map(|dep| &dep.unit));
     }
+    // Multiple generators can share dependencies. Scheduled units will
+    // report for themselves, and each skipped unit must report only once.
+    let reports: HashMap<_, _> = runner
+        .planned_scripts
+        .values_mut()
+        .flat_map(|plan| plan.reports.drain(..))
+        .collect();
+    if !reports.is_empty() {
+        for (unit, index) in &bcx.unit_to_index {
+            if !seen.contains(index)
+                && let Some(names) = reports.get(index)
+            {
+                runner.unused_dep_state.record_unused_externs_for_unit(
+                    unit,
+                    names
+                        .iter()
+                        .map(|name| crate::util::interning::InternedString::new(name))
+                        .collect(),
+                );
+            }
+        }
+    }
     let skipped = bcx.unit_graph.len().saturating_sub(seen.len());
     tracing::debug!(skipped, "planned generator prerequisites");
     skipped
@@ -576,7 +598,10 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
     let dependencies = build_runner.unit_deps(unit);
     let script_out_dir = build_runner.files().out_dir(unit);
     let mut cmd = script_command(build_runner, unit)?;
-    let planned = build_runner.planned_scripts.get(unit).copied();
+    let planned = build_runner
+        .planned_scripts
+        .get(unit)
+        .map(|plan| plan.entry);
 
     let any_build_script_metadata = bcx.gctx.cli_unstable().any_build_script_metadata;
 

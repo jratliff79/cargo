@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BuildRunner, Candidate, CandidateEnv, ContentHash, KeyHasher, LookupKey, Publication,
-    StoredFile, Unit, UnitCache, digest_with_buffer, env_digest, file_digest, valid_env_name,
+    StoredFile, Unit, UnitCache, UnitIndex, digest_with_buffer, env_digest, file_digest,
+    valid_env_name,
 };
 use crate::CargoResult;
 use crate::compiler::BuildOutput;
@@ -27,7 +28,13 @@ use crate::compiler::BuildOutput;
 enum Generator {
     Executable(PathBuf),
     Pinned(generator::Dependencies),
-    Closed,
+    Closed(generator::Dependencies),
+}
+
+pub(crate) struct Planned {
+    pub(crate) entry: ContentHash,
+    pub(crate) dep_info: Vec<PathBuf>,
+    pub(crate) reports: Vec<(UnitIndex, Vec<String>)>,
 }
 
 pub(crate) struct Recipe {
@@ -97,7 +104,7 @@ impl Recipe {
                 }
                 GeneratorPin::Closure(id) => {
                     key.hash_field("closed-generator", b"", id);
-                    Generator::Closed
+                    Generator::Closed(dependencies)
                 }
             };
             key.str_field(
@@ -146,18 +153,20 @@ impl Recipe {
     /// Planning may cut the executable edge only for an independently
     /// reproducible generator. This probe never installs an output. The
     /// worker must resolve the very same manifest under the normal writer.
-    pub(crate) fn planned_entry(&self, cmd: &ProcessBuilder) -> Option<ContentHash> {
-        match &self.generator {
+    pub(crate) fn planned_entry(&self, cmd: &ProcessBuilder) -> Option<Planned> {
+        let dependencies = match &self.generator {
             Generator::Executable(_) => return None,
             Generator::Pinned(deps) if !deps.ready_at_planning() => return None,
-            _ => {}
-        }
+            Generator::Pinned(deps) | Generator::Closed(deps) => deps,
+        };
         let store = &self.cache.store;
         let index = store.current_index(self.key).ok()?;
         if index.candidates.is_empty() {
             return None;
         }
-        let digest = self.command_digest(cmd)?;
+        let mut dep_info = self.inputs.clone();
+        dep_info.push(self.package.clone());
+        let digest = self.command_digest_with(cmd, |path| dep_info.push(path.to_owned()))?;
         for candidate in index.candidates {
             if candidate.request != Some(digest)
                 || !candidate.files.is_empty()
@@ -171,9 +180,15 @@ impl Recipe {
                 store.load_manifest::<Manifest>(candidate.entry)
                 && manifest.request == digest
                 && manifest.env == candidate.env
+                && let Some(evidence) = manifest.planning
+                && let Some(reports) = dependencies.reports(evidence)
             {
                 tracing::trace!(entry = %candidate.entry, "verified generator plan");
-                return Some(candidate.entry);
+                return Some(Planned {
+                    entry: candidate.entry,
+                    dep_info,
+                    reports,
+                });
             }
         }
         None
@@ -185,11 +200,12 @@ impl Recipe {
 
     // Take the entire package, including directory membership. This covers
     // absent watched files and watches first announced after the script ran.
-    fn input_digest(&self) -> Option<ContentHash> {
+    fn input_digest(&self, mut visit: impl FnMut(&Path)) -> Option<ContentHash> {
         // Only finished producers and explicitly immutable external tools
         // may share artifact digests. Always reread editable workspace inputs.
         let mut buffer = [0; 64 * 1024];
         self.input_digest_with(|path| {
+            visit(path);
             if matches!(&self.generator, Generator::Executable(exe) if path == exe)
                 || !path.starts_with(&self.workspace)
             {
@@ -211,7 +227,7 @@ impl Recipe {
         match &self.generator {
             Generator::Executable(path) => hash.hash_field("executable", b"", digest(path)?),
             Generator::Pinned(dependencies) => dependencies.hash_outputs(&mut hash, &mut digest)?,
-            Generator::Closed => {}
+            Generator::Closed(_) => {}
         }
         self.hash_inputs(&mut hash, &mut digest)?;
         let tree = Tree::read(&self.package)?;
@@ -242,13 +258,21 @@ impl Recipe {
     }
 
     fn command_digest(&self, cmd: &ProcessBuilder) -> Option<ContentHash> {
-        let inputs = self.input_digest()?;
+        self.command_digest_with(cmd, |_| {})
+    }
+
+    fn command_digest_with(
+        &self,
+        cmd: &ProcessBuilder,
+        visit: impl FnMut(&Path),
+    ) -> Option<ContentHash> {
+        let inputs = self.input_digest(visit)?;
         let mut hash = KeyHasher::new("script-command-v1");
         hash.hash_field("inputs", b"", inputs);
         // Cargo supplies target, host, profile, features and cfg. Inherited
         // reads are covered by the candidate's rerun-if-env-changed predicates.
         for (name, value) in cmd.get_envs() {
-            if matches!(self.generator, Generator::Closed) && name == "NUM_JOBS" {
+            if matches!(self.generator, Generator::Closed(_)) && name == "NUM_JOBS" {
                 continue;
             }
             if !location_specific(name) {
@@ -364,6 +388,8 @@ pub(crate) struct Request {
 // future watches separately so they can be checked against a fresh parse.
 #[derive(Serialize, Deserialize)]
 struct Manifest {
+    #[serde(default)]
+    planning: Option<generator::Evidence>,
     request: ContentHash,
     files: BTreeMap<PathBuf, StoredFile>,
     dirs: BTreeSet<PathBuf>,
@@ -436,6 +462,10 @@ impl Request {
             files.insert(name, object.file);
         }
         let manifest = Manifest {
+            planning: match &recipe.generator {
+                Generator::Executable(_) => None,
+                Generator::Pinned(deps) | Generator::Closed(deps) => deps.evidence(),
+            },
             request: self.digest,
             files,
             dirs: tree.dirs.into_iter().collect(),

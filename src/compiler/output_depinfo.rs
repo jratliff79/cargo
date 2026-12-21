@@ -120,8 +120,13 @@ fn add_deps_for_unit(
         }
     }
 
+    // An elided executable has no local rustc dep-info. Include the
+    // complete verified source and tool inputs of the replacement instead.
+    if let Some(plan) = build_runner.planned_scripts.get(unit) {
+        deps.extend(plan.dep_info.iter().cloned());
+    }
     // Recursively traverse all transitive dependencies
-    let unit_deps = Vec::from(build_runner.unit_deps(unit)); // Create vec due to mutable borrow.
+    let unit_deps = Vec::from(build_runner.scheduled_deps(unit)); // Create vec due to mutable borrow.
     for dep in unit_deps {
         if dep.unit.is_local() {
             add_deps_for_unit(deps, build_runner, &dep.unit, visited)?;

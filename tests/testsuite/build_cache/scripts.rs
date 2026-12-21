@@ -666,6 +666,15 @@ fn preflight_skips_only_verified_generator_prerequisites() {
             .with_stderr_does_not_contain(COMPILER)
             .with_stderr_does_not_contain(RUN)
             .run();
+        let dep_info = p.read_file("target/debug/app.d");
+        for path in [
+            "generator/build.rs",
+            "helper/src/lib.rs",
+            "schema/value",
+            "config",
+        ] {
+            assert!(dep_info.contains(path), "{path} missing from {dep_info}");
+        }
         p.process(p.bin("app"))
             .with_stdout_data("a schema1\n")
             .run();
@@ -744,4 +753,28 @@ fn closed_generator_skips_private_scripts_but_preserves_shared_roots() {
         .with_stderr_contains("[COMPILING] helper [..]")
         .with_stderr_does_not_contain(GENERATOR_RUN)
         .run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn generator_pruning_preserves_compiler_warnings() {
+    let tool = paths::root().join("tool");
+    std::fs::write(&tool, "1").unwrap();
+    for root in ["producer", "consumer"] {
+        let p = generator(root, "schema", "a");
+        let source = p
+            .read_file("generator/build.rs")
+            .replace("fn main() {", "fn main() { let unused_marker = 42;");
+        p.change_file("generator/build.rs", &source);
+        let pin = blake3::hash(b"toolchain");
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.arg(format!(
+            "-Zbuild-cache-script=generator@{pin}:schema:config:{}",
+            tool.display()
+        ))
+        .masquerade_as_nightly_cargo(&["build-cache", "build-cache-script"])
+        .env("GENERATOR_TOOL", &tool)
+        .with_stderr_contains("[..]unused variable: `unused_marker`[..]")
+        .run();
+    }
 }

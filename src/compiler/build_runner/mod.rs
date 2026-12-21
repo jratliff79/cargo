@@ -105,7 +105,7 @@ pub struct BuildRunner<'a, 'gctx> {
     /// multiple packages, but it only needs to run once.
     pub compiled: HashSet<Unit>,
     /// Exactly the script results whose executable edge can be omitted.
-    pub(super) planned_scripts: HashMap<Unit, crate::shared_storage::keys::ContentHash>,
+    pub(crate) planned_scripts: HashMap<Unit, crate::shared_storage::build_cache::script::Planned>,
     /// Linking information for each `Unit`.
     /// See `build_map` for details.
     pub build_scripts: HashMap<Unit, Arc<BuildScripts>>,

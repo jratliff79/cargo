@@ -1886,7 +1886,7 @@ fn calculate_run_custom_build(
         target: build_runner
             .planned_scripts
             .get(unit)
-            .map_or(0, util::hash_u64),
+            .map_or(0, |plan| util::hash_u64(&plan.entry)),
         rustc: util::hash_u64(&build_runner.bcx.rustc().verbose_version),
         deps,
         local: Mutex::new(local),
