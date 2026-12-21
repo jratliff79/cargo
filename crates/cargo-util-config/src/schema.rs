@@ -41,6 +41,7 @@ pub use cargo_util_schemas::manifest::TomlProfiles;
 #[serde(rename_all = "kebab-case")]
 pub struct Config {
     pub include: Option<Vec<IncludeConfig>>,
+    pub root: Option<ParentSearch>,
 
     pub paths: Option<Vec<ConfigRootRelativePath>>,
     pub target_applies_to_host: Option<bool>,
@@ -72,6 +73,33 @@ pub struct Config {
 pub struct Credentials {
     pub registry: Option<RegistryCredential>,
     pub registries: Option<HashMap<String, RegistryCredential>>,
+}
+
+/// Whether the search for config files goes on to the parent directories.
+///
+/// A config file selects this with its `root` key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "unstable-schema", schemars(with = "bool"))]
+#[serde(from = "bool", into = "bool")]
+pub enum ParentSearch {
+    /// Parent directories are searched.
+    #[default]
+    Continue,
+    /// The file is the root of its hierarchy.
+    Stop,
+}
+
+impl From<bool> for ParentSearch {
+    fn from(root: bool) -> Self {
+        if root { Self::Stop } else { Self::Continue }
+    }
+}
+
+impl From<ParentSearch> for bool {
+    fn from(search: ParentSearch) -> Self {
+        search == ParentSearch::Stop
+    }
 }
 
 #[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]

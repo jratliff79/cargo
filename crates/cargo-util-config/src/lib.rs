@@ -53,7 +53,7 @@ pub use definition::{Definition, Origin, Scope};
 pub use env::Env;
 pub use error::ConfigError;
 pub use key::ConfigKey;
-pub use loader::ConfigLoader;
+pub use loader::{ConfigLoader, RootKey};
 pub use reader::{ConfigReader, expected};
 pub use value::{OptValue, Value};
 

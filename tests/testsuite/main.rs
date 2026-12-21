@@ -82,6 +82,7 @@ mod concurrent;
 mod config;
 mod config_cli;
 mod config_include;
+mod config_root;
 mod corrupt_git;
 mod credential_process;
 mod cross_compile;

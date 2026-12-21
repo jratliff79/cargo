@@ -19,8 +19,18 @@ use cargo_util_terminal::report::Level;
 
 use super::ConfigValue;
 use super::Scope;
-use super::schema::{DetailedIncludeConfig, IncludeConfig};
+use super::schema::{DetailedIncludeConfig, IncludeConfig, ParentSearch};
 use super::{ConfigKey, ConfigReader, ConfigStore};
+
+/// How config file discovery treats the `root` key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RootKey {
+    /// The key has no effect.
+    #[default]
+    Ignored,
+    /// A file with `root = true` ends the search of parent directories.
+    Respected,
+}
 
 /// Discovers and loads config files from the filesystem.
 #[derive(Clone, Copy)]
@@ -29,6 +39,7 @@ pub struct ConfigLoader<'a> {
     current_dir: &'a Path,
     cargo_home: &'a Path,
     search_stop_path: Option<&'a Path>,
+    root_key: RootKey,
 }
 
 impl<'a> ConfigLoader<'a> {
@@ -42,6 +53,7 @@ impl<'a> ConfigLoader<'a> {
             current_dir,
             cargo_home,
             search_stop_path: None,
+            root_key: RootKey::default(),
         }
     }
 
@@ -54,6 +66,13 @@ impl<'a> ConfigLoader<'a> {
         self
     }
 
+    /// Sets how ancestor config file discovery treats the `root` key.
+    #[must_use]
+    pub fn root_key(mut self, root_key: RootKey) -> Self {
+        self.root_key = root_key;
+        self
+    }
+
     /// Discovers config files from a path without merging config values.
     ///
     /// Returns one [`ConfigStore`] per config file, from lowest to highest precedence.
@@ -62,11 +81,16 @@ impl<'a> ConfigLoader<'a> {
         self.walk_tree(path, |path| {
             let mut layers = Vec::new();
             self.load_file_layers(path, &mut HashSet::default(), Scope::Path, &mut layers)?;
+            // A file follows its includes, whose own `root` keys have no effect.
+            let search = match layers.last() {
+                Some(config) => self.parent_search(config)?,
+                None => ParentSearch::default(),
+            };
             // `walk_tree` visits highest precedence first,
             // but result is lowest-first,
             // so prepend to ensure the order
             result.splice(..0, layers);
-            Ok(())
+            Ok(search)
         })
         .context("could not load Cargo configuration")?;
         Ok(result)
@@ -114,6 +138,17 @@ impl<'a> ConfigLoader<'a> {
                 })?;
         }
         Ok(())
+    }
+
+    /// Reads the `root` key of `config`.
+    fn parent_search(&self, config: &ConfigStore) -> Result<ParentSearch> {
+        match self.root_key {
+            RootKey::Ignored => Ok(ParentSearch::Continue),
+            RootKey::Respected => Ok(ConfigReader::new(self.shell)
+                .config(config)
+                .get::<Option<ParentSearch>>(ConfigKey::from_parts(["root"]))?
+                .unwrap_or_default()),
+        }
     }
 
     /// Reads the `include` entries of `config`.
@@ -240,19 +275,25 @@ impl<'a> ConfigLoader<'a> {
 
     fn walk_tree<F>(&self, pwd: &Path, mut walk: F) -> Result<()>
     where
-        F: FnMut(&Path) -> Result<()>,
+        F: FnMut(&Path) -> Result<ParentSearch>,
     {
         let home = self.cargo_home;
         let mut seen_dir = HashSet::default();
 
         for current in paths::ancestors(pwd, self.search_stop_path) {
             let config_root = current.join(".cargo");
-            if let Some(path) = self.get_file_path(&config_root, "config", true)? {
-                walk(&path)?;
-            }
+            let search = match self.get_file_path(&config_root, "config", true)? {
+                Some(path) => walk(&path)?,
+                None => ParentSearch::Continue,
+            };
 
             let canonical_root = config_root.canonicalize().unwrap_or(config_root);
             seen_dir.insert(canonical_root);
+
+            match search {
+                ParentSearch::Continue => {}
+                ParentSearch::Stop => break,
+            }
         }
 
         let canonical_home = home.canonicalize().unwrap_or(home.to_path_buf());

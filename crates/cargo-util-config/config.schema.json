@@ -13,6 +13,16 @@
         "$ref": "#/$defs/IncludeConfig"
       }
     },
+    "root": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ParentSearch"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "paths": {
       "type": [
         "array",
@@ -241,6 +251,10 @@
       "required": [
         "path"
       ]
+    },
+    "ParentSearch": {
+      "description": "Whether the search for config files goes on to the parent directories.\n\nA config file selects this with its `root` key.",
+      "type": "boolean"
     },
     "ConfigRootRelativePath": {
       "description": "A path, potentially relative to the config, not current_dir",
@@ -1666,6 +1680,12 @@
             "null"
           ]
         },
+        "graphics": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "progress": {
           "anyOf": [
             {
@@ -1674,12 +1694,6 @@
             {
               "type": "null"
             }
-          ]
-        },
-        "graphics": {
-          "type": [
-            "boolean",
-            "null"
           ]
         }
       }

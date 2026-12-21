@@ -105,6 +105,8 @@ Each new feature described below should explain how to use it.
     * [build-cache](#build-cache) --- Reuses compiled libraries across build directories.
     * [build-cache-script](#trusting-a-deterministic-build-script) --- Allows reuse of a trusted workspace build script's outputs.
     * [source-cache](#source-cache) --- Shares registry archives, offline index data and pinned Git sources.
+* Configuration
+    * [config-root](#config-root) --- Stops the search for config files at a chosen directory.
 * rustdoc
     * [rustdoc-map](#rustdoc-map) --- Provides mappings for documentation to link to external sites like [docs.rs](https://docs.rs/).
     * [scrape-examples](#scrape-examples) --- Shows examples within documentation.
@@ -1485,6 +1487,26 @@ You can use the flag like this:
 cargo rustdoc -Z unstable-options --output-format json
 cargo doc -Z unstable-options --output-format json
 ```
+
+## config-root
+
+The `-Zconfig-root` flag enables the `root` key in `.cargo/config.toml`.
+
+```toml
+root = true
+```
+
+Cargo does not search the parent directories of a file that sets `root = true`.
+`$CARGO_HOME/config.toml` still applies. This keeps the configuration of a
+checkout separate from that of a checkout which encloses it. Without the key,
+the arrays of both are joined, which passes flags such as `build.rustflags` to
+the compiler twice.
+
+Only a file found by the [hierarchical search](config.md#hierarchical-structure)
+can set the key. It has no effect in a file loaded by `include` or `--config`.
+
+Enable the flag on the command line, with `CARGO_UNSTABLE_CONFIG_ROOT=true`, in
+the `[unstable]` table of the same file, or in `$CARGO_HOME/config.toml`.
 
 ## codegen-backend
 

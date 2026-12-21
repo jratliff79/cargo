@@ -89,6 +89,7 @@ use crate::compiler::shared_storage;
 use crate::config::ConfigLoader;
 use crate::config::ConfigReader;
 use crate::config::Env;
+use crate::config::RootKey;
 use crate::ops::RegistryCredentialConfig;
 use crate::sources::CRATES_IO_INDEX;
 use crate::sources::CRATES_IO_REGISTRY;
@@ -1011,6 +1012,11 @@ impl GlobalContext {
         }
 
         self.load_unstable_flags_from_config()?;
+        if self.unstable_flags.config_root {
+            // The files were read before the flag was known, so parent
+            // directories of a root are still part of the merged values.
+            self.reload_rooted_at(self.cwd.clone())?;
+        }
 
         // Ignore errors in the configuration files. We don't want basic
         // commands like `cargo version` to error out due to config file
@@ -1168,6 +1174,11 @@ impl GlobalContext {
     pub(crate) fn config_loader(&self) -> ConfigLoader<'_> {
         ConfigLoader::new(&self.shell, &self.cwd, self.cargo_home.as_path_unlocked())
             .search_stop_path(self.search_stop_path.as_deref())
+            .root_key(if self.unstable_flags.config_root {
+                RootKey::Respected
+            } else {
+                RootKey::Ignored
+            })
     }
 
     /// Gets the index for a registry.
