@@ -55,6 +55,7 @@ metrics("overview", {
     "Failed runs": count(totals.failed_runs),
     "Fresh": count(totals.fresh),
     "Restored": count(totals.installed),
+    "Skipped prerequisites": count(totals.skipped_prerequisites),
     "Misses": count(totals.misses),
     "Bypassed": count(totals.bypassed),
     "Eligible hit rate": rate(eligible),

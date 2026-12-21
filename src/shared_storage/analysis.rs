@@ -70,6 +70,8 @@ pub(crate) enum Event {
     Graph {
         worktree: String,
         jobs: u32,
+        #[serde(default)]
+        skipped: usize,
     },
     Edges {
         unit: u64,

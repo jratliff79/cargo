@@ -124,7 +124,12 @@ impl Run {
                     run.machine = machine;
                 }
                 _ if run.command.is_empty() => bail!("missing cache history header"),
-                Event::Graph { worktree, jobs } => {
+                Event::Graph {
+                    worktree,
+                    jobs,
+                    skipped,
+                } => {
+                    run.activity.skipped_prerequisites = skipped;
                     run.graphs += 1;
                     if run.graphs == 1 {
                         run.worktree = Some(worktree);
@@ -400,6 +405,14 @@ impl Report {
             t.fresh, t.installed, t.misses, t.bypassed, t.undecided
         )
         .unwrap();
+        if t.skipped_prerequisites != 0 {
+            writeln!(
+                out,
+                "{} generator prerequisites skipped",
+                t.skipped_prerequisites
+            )
+            .unwrap();
+        }
         let eligible = t.installed + t.misses;
         writeln!(
             out,

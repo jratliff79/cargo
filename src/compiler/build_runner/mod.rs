@@ -352,7 +352,6 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             }
         }
 
-        let mut queue = JobQueue::new(self.bcx);
         self.prepare()?;
         // A retry uses the same graph and output paths. Reuse any
         // collisions already reported for them.
@@ -368,9 +367,12 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             RustdocFingerprint::check_rustdoc_fingerprint(&self)?
         }
 
-        if allow_preflight {
-            custom_build::plan_generators(&mut self);
-        }
+        let skipped = if allow_preflight {
+            custom_build::plan_generators(&mut self)
+        } else {
+            0
+        };
+        let mut queue = JobQueue::new(self.bcx, skipped);
         custom_build::build_map(&mut self)?;
         if let super::PlanOutcome::RetryForSkippedInput =
             super::plan(&mut self, &mut queue, exec, prefetch.as_deref())?

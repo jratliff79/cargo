@@ -383,7 +383,7 @@ impl std::fmt::Display for GeneratorChanged {
 
 impl std::error::Error for GeneratorChanged {}
 
-pub(super) fn plan_generators(runner: &mut BuildRunner<'_, '_>) {
+pub(super) fn plan_generators(runner: &mut BuildRunner<'_, '_>) -> usize {
     let bcx = runner.bcx;
     if runner.unit_cache.is_none()
         || bcx.build_config.force_rebuild
@@ -396,7 +396,7 @@ pub(super) fn plan_generators(runner: &mut BuildRunner<'_, '_>) {
             .is_none_or(|t| t.generator.is_none())
         || !runner.collisions.is_empty()
     {
-        return;
+        return 0;
     }
     let mut seen = HashSet::default();
     let mut stack: Vec<_> = bcx.roots.iter().collect();
@@ -422,10 +422,9 @@ pub(super) fn plan_generators(runner: &mut BuildRunner<'_, '_>) {
         }
         stack.extend(bcx.unit_graph[unit].iter().map(|dep| &dep.unit));
     }
-    tracing::debug!(
-        skipped = bcx.unit_graph.len().saturating_sub(seen.len()),
-        "planned generator prerequisites"
-    );
+    let skipped = bcx.unit_graph.len().saturating_sub(seen.len());
+    tracing::debug!(skipped, "planned generator prerequisites");
+    skipped
 }
 
 fn script_command(

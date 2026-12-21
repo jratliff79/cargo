@@ -39,6 +39,7 @@ counters! {
     elapsed_us: u128,
     fresh: usize,
     installed: usize,
+    skipped_prerequisites: usize,
     misses: usize,
     bypassed: usize,
     undecided: usize,

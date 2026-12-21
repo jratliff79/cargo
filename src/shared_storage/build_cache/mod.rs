@@ -2,6 +2,7 @@
 //! computable without constructing a command. Only the full request and the
 //! predicates from the compiler's dep-info can authorize reuse.
 
+mod components;
 mod dependencies;
 #[cfg(target_os = "linux")]
 mod file_identity;
@@ -771,10 +772,13 @@ impl Recipe {
         if !self.dependencies.is_empty() {
             hash.hash_field("dependencies", b"", dependencies.digest);
         }
+        let dependency_key = hash.checkpoint();
         hash_arguments(&mut hash, cmd, &self)?;
+        let arguments = hash.checkpoint();
         if self.product.links_host_tool() {
             hash_linker(&mut hash, cmd, &self.sysroot, self.linker)?;
         }
+        let linker = hash.checkpoint();
         // Other environment reads are reported in dep-info by env!/option_env!.
         for key in [
             "RUSTC_BOOTSTRAP",
@@ -798,6 +802,7 @@ impl Recipe {
                 },
             );
         }
+        let environment = hash.checkpoint();
         for name in &self.outputs {
             hash.field("output", name.as_os_str().as_encoded_bytes());
         }
@@ -809,10 +814,19 @@ impl Recipe {
         for (path, digest) in &sources.files {
             hash.hash_field("source", path.as_os_str().as_encoded_bytes(), *digest);
         }
+        let digest = hash.finish_hash();
         Some(Request {
+            components: components::Components {
+                compiler,
+                dependencies: dependency_key,
+                arguments,
+                linker,
+                environment,
+                sources: digest,
+            },
             dependencies,
             recipe: self,
-            digest: hash.finish_hash(),
+            digest,
             sources,
         })
     }
@@ -1248,6 +1262,7 @@ pub(crate) enum Capture {
 }
 
 pub(crate) struct Request {
+    components: components::Components,
     recipe: Recipe,
     dependencies: dependencies::Snapshot,
     digest: ContentHash,
@@ -1457,6 +1472,7 @@ impl Request {
 
     fn lookup(&self, cmd: &ProcessBuilder) -> Result<Matched, Miss> {
         let mut reason = Miss::EmptyIndex;
+        let mut compare = None;
         let store = &self.recipe.cache.store;
         for candidate in store.read_index(self.recipe.key).candidates {
             let conditions = self.conditions(cmd, &candidate.files);
@@ -1464,6 +1480,7 @@ impl Request {
             if candidate.request != Some(digest) {
                 if matches!(reason, Miss::EmptyIndex) {
                     reason = Miss::RequestMismatch;
+                    compare = candidate.request;
                 }
                 continue;
             }
@@ -1489,7 +1506,14 @@ impl Request {
                 });
             }
         }
-        tracing::trace!(key = %self.recipe.key, "build cache miss");
+        // Defer diagnostic I/O until all candidates have been tried.
+        if matches!(reason, Miss::RequestMismatch)
+            && let Some(request) = compare
+            && let Some(detail) = self.components.mismatch(store, request)
+        {
+            reason = detail;
+        }
+        tracing::trace!(key = %self.recipe.key, ?reason, "build cache miss");
         Err(reason)
     }
 
@@ -1577,6 +1601,7 @@ impl Request {
             env,
         };
         let (entry, _pin) = store.write_manifest(&manifest)?;
+        let _ = self.components.remember(store, manifest.request);
         Ok(Capture::Prepared(Publication {
             cache: recipe.cache.clone(),
             key: recipe.key,
@@ -1713,6 +1738,10 @@ impl KeyHasher {
     fn hash_field(&mut self, tag: &str, name: &[u8], digest: ContentHash) {
         self.field(tag, name);
         self.bytes(digest.to_hex().as_str().as_bytes());
+    }
+
+    fn checkpoint(&self) -> ContentHash {
+        self.0.finalize().into()
     }
 
     fn finish_hash(self) -> ContentHash {

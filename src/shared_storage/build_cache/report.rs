@@ -24,13 +24,19 @@ pub(crate) enum Decision {
     Undecided,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Miss {
     Pipelined,
     NoMatch,
     EmptyIndex,
     RequestMismatch,
+    ToolchainMismatch,
+    DependencyMismatch,
+    ArgumentMismatch,
+    LinkerMismatch,
+    SourceMismatch,
+    GeneratedPathMismatch,
     EnvironmentMismatch,
     ManifestUnavailable,
     ChangedInputs,

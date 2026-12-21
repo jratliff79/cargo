@@ -1664,3 +1664,28 @@ fn metadata_namespace_without_native_link_effects() {
         cmd.run();
     }
 }
+
+#[cargo_test]
+fn report_identifies_the_first_differing_request_component() {
+    check(&fixture("old", SOURCE)).run();
+    let output = check(&fixture("new", "pub const fn value()->u32 {17}"))
+        .env("CARGO_LOG", "cargo::build_cache_report=debug")
+        .run();
+    let log = String::from_utf8(output.stderr).unwrap();
+    let records: Vec<serde_json::Value> = log
+        .lines()
+        .filter_map(|line| {
+            let json = line.split_once("build-cache-unit-v1 ")?.1;
+            Some(serde_json::from_str(json).unwrap())
+        })
+        .collect();
+    let reason = |name| {
+        records
+            .iter()
+            .find(|unit| unit["identity"]["package"] == name)
+            .unwrap()["decision"]["reason"]
+            .clone()
+    };
+    assert_eq!(reason("leaf"), "source-mismatch");
+    assert_eq!(reason("mid"), "dependency-mismatch");
+}

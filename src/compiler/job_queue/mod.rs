@@ -511,11 +511,12 @@ enum Message {
 }
 
 impl<'gctx> JobQueue<'gctx> {
-    pub fn new(bcx: &BuildContext<'_, 'gctx>) -> JobQueue<'gctx> {
+    pub fn new(bcx: &BuildContext<'_, 'gctx>, skipped: usize) -> JobQueue<'gctx> {
         if let Some(sink) = bcx.gctx.cache_observer() {
             sink.send(crate::shared_storage::analysis::Event::Graph {
                 worktree: crate::util::short_hash(&bcx.ws.root()),
                 jobs: bcx.jobs(),
+                skipped,
             });
         }
         JobQueue {
