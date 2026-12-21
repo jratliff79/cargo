@@ -400,9 +400,6 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     if unit.profile.codegen_backend.is_some() || bcx.extra_args_for(unit).is_some() {
         return Err(Bypass::CompilerOptions);
     }
-    if unit.profile.incremental && product.links_host_tool() {
-        return Err(Bypass::Incremental);
-    }
     if bcx.gctx.cli_unstable().binary_dep_depinfo || bcx.gctx.cli_unstable().checksum_freshness {
         return Err(Bypass::Fingerprinting);
     }
@@ -978,18 +975,20 @@ fn verified_input<'a>(
         return Some(digest);
     }
     let mut resolved = PathBuf::new();
-    for component in relative.components() {
+    let mut parts = relative.components().peekable();
+    while let Some(component) = parts.next() {
         match component {
-            Component::Normal(name) => resolved.push(name),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if resolved.as_os_str().is_empty()
-                    || !root.join(&resolved).symlink_metadata().ok()?.is_dir()
-                    || !resolved.pop()
+            Component::Normal(name) => {
+                resolved.push(name);
+                // Check every ancestor before descending. A symlink above
+                // a cancelled component must not redirect even a probe.
+                if parts.peek().is_some() && !root.join(&resolved).symlink_metadata().ok()?.is_dir()
                 {
                     return None;
                 }
             }
+            Component::CurDir => {}
+            Component::ParentDir if resolved.pop() => {}
             _ => return None,
         }
     }
@@ -1000,6 +999,21 @@ fn verified_input<'a>(
         .ok()?
         .is_file()
         .then_some(digest)
+}
+
+/// Only the owning script's tree can be relocated, even when the
+/// compiler also has evidence for a sibling producer in the build root.
+fn within_root(relative: &Path) -> bool {
+    let mut depth = 0usize;
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir if depth != 0 => depth -= 1,
+            _ => return false,
+        }
+    }
+    depth > 0
 }
 
 fn file_digest(path: &Path) -> Option<ContentHash> {
@@ -1443,8 +1457,10 @@ impl Request {
             .filter(|root| cmd.get_env("OUT_DIR").as_deref() == Some(root.as_os_str()))
             .and_then(|root| root.strip_prefix(&self.recipe.build).ok())
             .filter(|root| {
-                generated
-                    .all(|bytes| paths::bytes2path(bytes).is_ok_and(|path| path.starts_with(root)))
+                generated.all(|bytes| {
+                    paths::bytes2path(bytes)
+                        .is_ok_and(|path| path.strip_prefix(root).is_ok_and(within_root))
+                })
             });
         if let Some(root) = out_dir {
             hash.field("generated-root", root.as_os_str().as_encoded_bytes());
@@ -1783,6 +1799,9 @@ mod tests {
         let files = BTreeMap::from([(PathBuf::from("input"), ContentHash::of_bytes(b"ok"))]);
         let accepts = |path: &str| verified_input(root, Path::new(path), &files).is_some();
         assert!(accepts("src/../input"));
+        assert!(within_root(Path::new("src/../input")));
+        assert!(!within_root(Path::new("../sibling/input")));
+        assert!(!within_root(Path::new("src/../../sibling/input")));
         for path in [
             "../input",
             "src/../../input",

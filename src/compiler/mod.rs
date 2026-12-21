@@ -658,7 +658,7 @@ fn rustc(
         Bypass, Capture, Restore,
         report::{Decision, Miss, PublicationStatus, timer},
     };
-    let cache_recipe = if sbom.is_none() {
+    let mut cache_recipe = if sbom.is_none() {
         crate::shared_storage::build_cache::Recipe::prepare(build_runner, unit)
     } else {
         Err(Bypass::AuxiliaryOutput)
@@ -681,6 +681,17 @@ fn rustc(
         // previous build scripts, we include them in the rustc invocation.
         if let Some(build_scripts) = build_scripts {
             let script_outputs = build_script_outputs.lock().unwrap();
+            // Never project a script-supplied -L dependency= directory
+            // into a metadata view. It may contain independent libraries.
+            if cache_recipe.is_ok()
+                && build_scripts.to_link.iter().any(|(_, id)| {
+                    script_outputs
+                        .get(*id)
+                        .is_none_or(|output| !output.library_paths.is_empty())
+                })
+            {
+                cache_recipe = Err(Bypass::NativeLinks);
+            }
             add_native_deps(
                 &mut rustc,
                 &script_outputs,

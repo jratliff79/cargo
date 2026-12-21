@@ -769,7 +769,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         self.files.as_ref().unwrap().outputs(unit, self.bcx)
     }
 
-    /// Direct dependencies for the given unit.
+    /// The scheduler and fingerprint must omit exactly the same edges.
     pub(super) fn scheduled_deps(&self, unit: &Unit) -> &[UnitDep] {
         if unit.mode.is_run_custom_build() && self.planned_scripts.contains_key(unit) {
             return &[];
@@ -777,6 +777,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         self.unit_deps(unit)
     }
 
+    /// All resolved dependencies, including the implementation of a cached generator.
     pub fn unit_deps(&self, unit: &Unit) -> &[UnitDep] {
         &self.bcx.unit_graph[unit]
     }

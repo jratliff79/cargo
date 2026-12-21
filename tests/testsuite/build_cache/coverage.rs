@@ -1689,3 +1689,50 @@ fn report_identifies_the_first_differing_request_component() {
     assert_eq!(reason("leaf"), "source-mismatch");
     assert_eq!(reason("mid"), "dependency-mismatch");
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn incremental_build_script_reuses_only_the_finished_binary() {
+    const SCRIPT: &str = "[RUNNING] [..]rustc --crate-name build_script_build [..]";
+    let build = |p: &Project| {
+        let mut cmd = p.cargo("build -v -Zbuild-cache --config profile.dev.debug=false");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .env("CARGO_INCREMENTAL", "1")
+            .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture");
+        cmd
+    };
+    for root in ["seed", "other"] {
+        let p = fixture(
+            root,
+            r#"pub fn value()->u32 { env!("VALUE").parse().unwrap() }"#,
+        );
+        p.change_file(
+            "leaf/build.rs",
+            r#"fn main(){ println!("cargo::rustc-env=VALUE=42"); }"#,
+        );
+        if root == "seed" {
+            build(&p).with_stderr_contains(SCRIPT).run();
+            continue;
+        }
+        build(&p)
+            .with_stderr_does_not_contain(SCRIPT)
+            .with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]")
+            .run();
+        assert_eq!(
+            p.glob("target/debug/incremental/build_script_build-*")
+                .count(),
+            0
+        );
+        p.process(p.bin("app"))
+            .with_stdout_data("42 [ROOT]/other\n")
+            .run();
+        p.change_file(
+            "leaf/build.rs",
+            r#"fn main(){ println!("cargo::rustc-env=VALUE=17"); }"#,
+        );
+        build(&p).with_stderr_contains(SCRIPT).run();
+        p.process(p.bin("app"))
+            .with_stdout_data("17 [ROOT]/other\n")
+            .run();
+    }
+}
