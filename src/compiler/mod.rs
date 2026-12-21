@@ -535,6 +535,9 @@ fn inspect(
             work,
         });
     }
+    if build_runner.planned_scripts.contains_key(unit) {
+        return Ok(());
+    }
     for dep in &bcx.unit_graph[unit] {
         inspect(build_runner, planned, &dep.unit, exec, forced)?;
     }

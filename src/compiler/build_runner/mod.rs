@@ -104,6 +104,8 @@ pub struct BuildRunner<'a, 'gctx> {
     /// A unit may appear in the job graph multiple times as a dependency of
     /// multiple packages, but it only needs to run once.
     pub compiled: HashSet<Unit>,
+    /// Exactly the script results whose executable edge can be omitted.
+    pub(super) planned_scripts: HashMap<Unit, crate::shared_storage::keys::ContentHash>,
     /// Linking information for each `Unit`.
     /// See `build_map` for details.
     pub build_scripts: HashMap<Unit, Arc<BuildScripts>>,
@@ -233,6 +235,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             checksum_cache: HashMap::default(),
             canonical_path_alias_cache: RefCell::default(),
             compiled: HashSet::default(),
+            planned_scripts: HashMap::default(),
             build_scripts: HashMap::default(),
             jobserver,
             primary_packages: HashSet::default(),
@@ -333,6 +336,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             .unit_cache
             .clone()
             .filter(|cache| recovery.is_none() && cache.has_provider());
+        let allow_preflight = recovery.is_none();
         if let Some(recovery) = recovery {
             self.require_exclusive(&recovery.reason)?;
             self.locks.recover(recovery, self.files().layouts().count());
@@ -350,7 +354,6 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
 
         let mut queue = JobQueue::new(self.bcx);
         self.prepare()?;
-        custom_build::build_map(&mut self)?;
         // A retry uses the same graph and output paths. Reuse any
         // collisions already reported for them.
         if self.collisions.is_empty() {
@@ -365,6 +368,10 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             RustdocFingerprint::check_rustdoc_fingerprint(&self)?
         }
 
+        if allow_preflight {
+            custom_build::plan_generators(&mut self);
+        }
+        custom_build::build_map(&mut self)?;
         if let super::PlanOutcome::RetryForSkippedInput =
             super::plan(&mut self, &mut queue, exec, prefetch.as_deref())?
         {
@@ -761,6 +768,13 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     }
 
     /// Direct dependencies for the given unit.
+    pub(super) fn scheduled_deps(&self, unit: &Unit) -> &[UnitDep] {
+        if unit.mode.is_run_custom_build() && self.planned_scripts.contains_key(unit) {
+            return &[];
+        }
+        self.unit_deps(unit)
+    }
+
     pub fn unit_deps(&self, unit: &Unit) -> &[UnitDep] {
         &self.bcx.unit_graph[unit]
     }

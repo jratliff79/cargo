@@ -27,6 +27,7 @@ use crate::compiler::BuildOutput;
 enum Generator {
     Executable(PathBuf),
     Pinned(generator::Dependencies),
+    Closed,
 }
 
 pub(crate) struct Recipe {
@@ -88,12 +89,22 @@ impl Recipe {
         let generator = if let Some(identity) = trust.generator {
             let dependencies =
                 generator::bind_dependencies(runner, &dep.unit, &mut declared, &mut key)?;
-            key.hash_field("generator", b"", identity);
+            use crate::workspace::features::GeneratorPin;
+            let generator = match identity {
+                GeneratorPin::Implementation(id) => {
+                    key.hash_field("generator", b"", id);
+                    Generator::Pinned(dependencies)
+                }
+                GeneratorPin::Closure(id) => {
+                    key.hash_field("closed-generator", b"", id);
+                    Generator::Closed
+                }
+            };
             key.str_field(
                 "build-unit",
                 &runner.files().metadata(&dep.unit).unit_id().to_string(),
             );
-            Generator::Pinned(dependencies)
+            generator
         } else {
             let executable = runner
                 .files()
@@ -132,6 +143,42 @@ impl Recipe {
         })
     }
 
+    /// Planning may cut the executable edge only for an independently
+    /// reproducible generator. This probe never installs an output. The
+    /// worker must resolve the very same manifest under the normal writer.
+    pub(crate) fn planned_entry(&self, cmd: &ProcessBuilder) -> Option<ContentHash> {
+        match &self.generator {
+            Generator::Executable(_) => return None,
+            Generator::Pinned(deps) if !deps.ready_at_planning() => return None,
+            _ => {}
+        }
+        let store = &self.cache.store;
+        let index = store.current_index(self.key).ok()?;
+        if index.candidates.is_empty() {
+            return None;
+        }
+        let digest = self.command_digest(cmd)?;
+        for candidate in index.candidates {
+            if candidate.request != Some(digest)
+                || !candidate.files.is_empty()
+                || candidate.env.iter().any(|var| {
+                    !valid_env_name(&var.name) || var.value_hash != env_digest(cmd, &var.name)
+                })
+            {
+                continue;
+            }
+            if let crate::shared_storage::store::LoadedManifest::Found(_pin, manifest) =
+                store.load_manifest::<Manifest>(candidate.entry)
+                && manifest.request == digest
+                && manifest.env == candidate.env
+            {
+                tracing::trace!(entry = %candidate.entry, "verified generator plan");
+                return Some(candidate.entry);
+            }
+        }
+        None
+    }
+
     pub(crate) fn lookup_key(&self) -> LookupKey {
         self.key
     }
@@ -164,6 +211,7 @@ impl Recipe {
         match &self.generator {
             Generator::Executable(path) => hash.hash_field("executable", b"", digest(path)?),
             Generator::Pinned(dependencies) => dependencies.hash_outputs(&mut hash, &mut digest)?,
+            Generator::Closed => {}
         }
         self.hash_inputs(&mut hash, &mut digest)?;
         let tree = Tree::read(&self.package)?;
@@ -200,6 +248,9 @@ impl Recipe {
         // Cargo supplies target, host, profile, features and cfg. Inherited
         // reads are covered by the candidate's rerun-if-env-changed predicates.
         for (name, value) in cmd.get_envs() {
+            if matches!(self.generator, Generator::Closed) && name == "NUM_JOBS" {
+                continue;
+            }
             if !location_specific(name) {
                 hash.opt_str_field(
                     "env",

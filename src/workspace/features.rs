@@ -804,12 +804,20 @@ impl Features {
     }
 }
 
+/// A closed generator additionally vouches for the purity of every build
+/// step in its dependency closure, including other editable generators.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum GeneratorPin {
+    Implementation(crate::shared_storage::keys::ContentHash),
+    Closure(crate::shared_storage::keys::ContentHash),
+}
+
 /// Command-line authorization shared by a set of deterministic build scripts.
 #[derive(Debug)]
 pub struct TrustedScripts {
     pub(crate) packages: BTreeSet<String>,
     pub(crate) inputs: BTreeSet<PathBuf>,
-    pub(crate) generator: Option<crate::shared_storage::keys::ContentHash>,
+    pub(crate) generator: Option<GeneratorPin>,
 }
 
 impl TrustedScripts {
@@ -818,8 +826,13 @@ impl TrustedScripts {
         let names = fields.next().unwrap();
         let (names, generator) = match names.split_once('@') {
             Some((names, digest)) => {
-                let digest = crate::shared_storage::keys::ContentHash::from_hex(digest)?;
-                (names, Some(digest))
+                use crate::shared_storage::keys::ContentHash;
+                let pin = if let Some(value) = digest.strip_prefix("closure-") {
+                    GeneratorPin::Closure(ContentHash::from_hex(value)?)
+                } else {
+                    GeneratorPin::Implementation(ContentHash::from_hex(digest)?)
+                };
+                (names, Some(pin))
             }
             None => (names, None),
         };

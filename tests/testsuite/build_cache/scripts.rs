@@ -630,3 +630,118 @@ fn pinned_generator_tracks_linked_sources() {
         .with_stderr_contains(GENERATOR_RUN)
         .run();
 }
+
+#[cfg(unix)]
+#[cargo_test]
+fn preflight_skips_only_verified_generator_prerequisites() {
+    let tool = paths::root().join("tool");
+    std::fs::write(&tool, "1").unwrap();
+    let run = |p: &Project| {
+        let mut cmd = p.cargo("build -v -Zbuild-cache -Zfine-grain-locking");
+        let pin = blake3::hash(b"toolchain");
+        cmd.arg(format!(
+            "-Zbuild-cache-script=generator@{pin}:schema:config:{}",
+            tool.display()
+        ))
+        .masquerade_as_nightly_cargo(&["build-cache", "build-cache-script", "fine-grain-locking"])
+        .env("GENERATOR_TOOL", &tool)
+        .env(
+            "CARGO_LOG",
+            "cargo::shared_storage::build_cache::script=trace",
+        );
+        cmd
+    };
+    const HELPER: &str = "[RUNNING] [..]rustc --crate-name helper [..]";
+    const COMPILER: &str = "[RUNNING] [..]rustc --crate-name build_script_build [..]";
+    let seed = generator("seed", "schema", "a");
+    run(&seed).with_stderr_contains(RECORDED).run();
+    run(&seed)
+        .with_stderr_does_not_contain("[..]Retrying [..]")
+        .with_stderr_does_not_contain(RUN)
+        .run();
+    let p = generator("other path", "schema", "a");
+    for _ in 0..2 {
+        run(&p)
+            .with_stderr_does_not_contain(HELPER)
+            .with_stderr_does_not_contain(COMPILER)
+            .with_stderr_does_not_contain(RUN)
+            .run();
+        p.process(p.bin("app"))
+            .with_stdout_data("a schema1\n")
+            .run();
+    }
+    for (root, schema, implementation) in
+        [("schema-edit", "new", "a"), ("source-edit", "schema", "b")]
+    {
+        run(&generator(root, schema, implementation))
+            .with_stderr_contains("[COMPILING] helper [..]")
+            .with_stderr_contains(RUN)
+            .run();
+    }
+    // Lose an object after publishing the candidate. Replan with the
+    // executable edge before trying to run the script.
+    let hash = blake3::hash(b"schema1").to_hex().to_string();
+    std::fs::remove_file(
+        paths::cargo_home()
+            .join("storage/v2/objects")
+            .join(&hash[..2])
+            .join(&hash[2..]),
+    )
+    .unwrap();
+    let missing = generator("missing-object", "schema", "a");
+    run(&missing)
+        .with_stderr_contains("[..]Retrying [..]changed cached generator evidence[..]")
+        .with_stderr_contains(RUN)
+        .run();
+    missing
+        .process(missing.bin("app"))
+        .with_stdout_data("a schema1\n")
+        .run();
+
+    std::fs::write(&tool, "2").unwrap();
+    run(&generator("tool-edit", "schema", "a"))
+        .with_stderr_contains(RUN)
+        .run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn closed_generator_skips_private_scripts_but_preserves_shared_roots() {
+    let tool = paths::root().join("tool");
+    std::fs::write(&tool, "1").unwrap();
+    let run = |root, shared: bool, jobs: u8| {
+        let p = generator(root, "schema", "a");
+        p.change_file(
+            "helper/build.rs",
+            r#"fn main() { println!("cargo::rustc-cfg=from_helper"); }"#,
+        );
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        let pin = blake3::hash(b"pure-closure");
+        cmd.arg(format!(
+            "-Zbuild-cache-script=generator@closure-{pin}:schema:config:{}",
+            tool.display()
+        ))
+        .arg(format!("-j{jobs}"))
+        .masquerade_as_nightly_cargo(&["build-cache", "build-cache-script"])
+        .env("GENERATOR_TOOL", &tool)
+        .env(
+            "CARGO_LOG",
+            "cargo::shared_storage::build_cache::script=trace",
+        );
+        if shared {
+            cmd.arg("--workspace");
+        }
+        cmd
+    };
+    const GENERATOR_RUN: &str = "[RUNNING] [..]/generator/[..]/out/build_script_build[..]";
+    run("seed", false, 1).with_stderr_contains(RECORDED).run();
+    run("other", false, 3)
+        .with_stderr_does_not_contain(RUN)
+        .with_stderr_does_not_contain("[COMPILING] helper [..]")
+        .run();
+    run("workspace-seed", true, 2).run();
+    run("shared", true, 2)
+        .with_stderr_contains("[COMPILING] helper [..]")
+        .with_stderr_does_not_contain(GENERATOR_RUN)
+        .run();
+}

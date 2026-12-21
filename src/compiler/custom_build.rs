@@ -370,23 +370,69 @@ fn build_script_unit<'a>(build_runner: &'a BuildRunner<'_, '_>, unit: &Unit) -> 
         .expect("running a script not depending on an actual script")
 }
 
-/// Prepares work to run the build script.
-pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Work> {
-    tracing::debug!("preparing build script command for {}", unit.pkg);
-    assert!(unit.mode.is_run_custom_build());
-    let bcx = &build_runner.bcx;
-    use crate::shared_storage::build_cache::{
-        Bypass,
-        report::{Decision, Miss, PublicationStatus, timer},
-    };
-    let recipe = crate::shared_storage::build_cache::script::Recipe::prepare(build_runner, unit)
-        .ok_or_else(|| {
-            if bcx.gctx.cli_unstable().build_cache {
-                Bypass::ScriptPolicy
-            } else {
-                Bypass::CacheDisabled
-            }
-        });
+/// The worker lost the evidence used to omit a generator. Drain this
+/// attempt and plan the complete graph before executing an ordinary script.
+#[derive(Debug)]
+pub(super) struct GeneratorChanged;
+
+impl std::fmt::Display for GeneratorChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cached generator inputs or outputs changed")
+    }
+}
+
+impl std::error::Error for GeneratorChanged {}
+
+pub(super) fn plan_generators(runner: &mut BuildRunner<'_, '_>) {
+    let bcx = runner.bcx;
+    if runner.unit_cache.is_none()
+        || bcx.build_config.force_rebuild
+        || bcx.build_config.compile_time_deps_only
+        || bcx
+            .gctx
+            .cli_unstable()
+            .build_cache_script
+            .as_ref()
+            .is_none_or(|t| t.generator.is_none())
+        || !runner.collisions.is_empty()
+    {
+        return;
+    }
+    let mut seen = HashSet::default();
+    let mut stack: Vec<_> = bcx.roots.iter().collect();
+    while let Some(unit) = stack.pop() {
+        if !seen.insert(bcx.unit_to_index[unit]) {
+            continue;
+        }
+        if unit.mode.is_run_custom_build()
+            && !runner.is_busy(unit)
+            && let Some(recipe) =
+                crate::shared_storage::build_cache::script::Recipe::prepare(runner, unit)
+            // Keep the ordinary fingerprint graph in a local tree that
+            // already built the executable. Changing that edge would
+            // needlessly invalidate a fresh script and force a retry.
+            && let executable = build_script_unit(runner, unit)
+            && !runner.is_busy(executable)
+            && let Ok(cmd) = script_command(runner, unit)
+            && matches!(std::path::Path::new(cmd.get_program()).try_exists(), Ok(false))
+            && let Some(entry) = recipe.planned_entry(&cmd)
+        {
+            runner.planned_scripts.insert(unit.clone(), entry);
+            continue;
+        }
+        stack.extend(bcx.unit_graph[unit].iter().map(|dep| &dep.unit));
+    }
+    tracing::debug!(
+        skipped = bcx.unit_graph.len().saturating_sub(seen.len()),
+        "planned generator prerequisites"
+    );
+}
+
+fn script_command(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> CargoResult<cargo_util::ProcessBuilder> {
+    let bcx = build_runner.bcx;
     let dependencies = build_runner.unit_deps(unit);
     let build_script_unit = build_script_unit(build_runner, unit);
     let script_dir = build_runner.files().build_script_dir(build_script_unit);
@@ -507,6 +553,31 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
     if build_runner.bcx.ws.gctx().extra_verbose() {
         cmd.display_env_vars();
     }
+
+    Ok(cmd)
+}
+
+/// Prepares work to run the build script.
+pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Work> {
+    tracing::debug!("preparing build script command for {}", unit.pkg);
+    assert!(unit.mode.is_run_custom_build());
+    let bcx = &build_runner.bcx;
+    use crate::shared_storage::build_cache::{
+        Bypass,
+        report::{Decision, Miss, PublicationStatus, timer},
+    };
+    let recipe = crate::shared_storage::build_cache::script::Recipe::prepare(build_runner, unit)
+        .ok_or_else(|| {
+            if bcx.gctx.cli_unstable().build_cache {
+                Bypass::ScriptPolicy
+            } else {
+                Bypass::CacheDisabled
+            }
+        });
+    let dependencies = build_runner.unit_deps(unit);
+    let script_out_dir = build_runner.files().out_dir(unit);
+    let mut cmd = script_command(build_runner, unit)?;
+    let planned = build_runner.planned_scripts.get(unit).copied();
 
     let any_build_script_metadata = bcx.gctx.cli_unstable().any_build_script_metadata;
 
@@ -665,6 +736,9 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                 .map(|r| timer(&r.timings.restore_us));
             let miss = match request.stage(&cmd, &run_files.root, parse) {
                 Ok(Some(staged)) => {
+                    if planned.is_some_and(|expected| expected != staged.entry) {
+                        return Err(GeneratorChanged.into());
+                    }
                     BuildScriptRunFiles::new(staged.run_dir()).write(
                         staged.stdout.as_bytes(),
                         staged.stderr.as_bytes(),
@@ -697,6 +771,9 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             request.outcomes().miss(state.measurement.as_deref(), miss);
         }
 
+        if planned.is_some() {
+            return Err(GeneratorChanged.into());
+        }
         state.running(&cmd);
         let mut log_messages_in_case_of_panic = Vec::new();
         let span = tracing::debug_span!("build_script", process = cmd.to_string());
@@ -1445,7 +1522,7 @@ pub fn build_map(build_runner: &mut BuildRunner<'_, '_>) -> CargoResult<()> {
         // set of build script dependency orderings via sorting the targets that
         // come out of the `Context`.
         let mut dependencies: Vec<Unit> = build_runner
-            .unit_deps(unit)
+            .scheduled_deps(unit)
             .iter()
             .map(|d| d.unit.clone())
             .collect();

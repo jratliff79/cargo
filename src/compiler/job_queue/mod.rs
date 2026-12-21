@@ -531,7 +531,7 @@ impl<'gctx> JobQueue<'gctx> {
         unit: &Unit,
         job: Job,
     ) -> CargoResult<()> {
-        let dependencies = build_runner.unit_deps(unit);
+        let dependencies = build_runner.scheduled_deps(unit);
         let mut queue_deps = dependencies
             .iter()
             .filter(|dep| {
@@ -587,7 +587,7 @@ impl<'gctx> JobQueue<'gctx> {
                 deps: &mut HashMap<Unit, Artifact>,
                 unit: Unit,
             ) {
-                for dep in build_runner.unit_deps(&unit) {
+                for dep in build_runner.scheduled_deps(&unit) {
                     if deps.insert(dep.unit.clone(), Artifact::All).is_none() {
                         depend_on_deps_of_deps(build_runner, deps, dep.unit.clone());
                     }
@@ -1315,6 +1315,10 @@ impl<'gctx> DrainState<'gctx> {
             events.extend(self.messages.try_pop_all());
             for event in events.drain(..) {
                 if let Err(err) = self.handle_event(build_runner, event) {
+                    if err.error.is::<super::custom_build::GeneratorChanged>() {
+                        retry.get_or_insert(RetryReason::GeneratorChanged);
+                        continue;
+                    }
                     if err.kind == QueueErrorKind::ProtectionLost {
                         keep_going = false;
                     }

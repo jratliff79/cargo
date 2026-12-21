@@ -1872,7 +1872,7 @@ fn calculate_run_custom_build(
         vec![]
     } else {
         // Create Vec since mutable build_runner is needed in closure.
-        let deps = Vec::from(build_runner.unit_deps(unit));
+        let deps = Vec::from(build_runner.scheduled_deps(unit));
         deps.into_iter()
             .map(|dep| DepFingerprint::new(build_runner, &dep))
             .collect::<CargoResult<Vec<_>>>()?
@@ -1881,6 +1881,12 @@ fn calculate_run_custom_build(
     let rustflags = unit.rustflags.to_vec();
 
     Ok(Fingerprint {
+        // A planned result replaces the executable fingerprint. Without
+        // this binding, an old local output could survive a generator edit.
+        target: build_runner
+            .planned_scripts
+            .get(unit)
+            .map_or(0, util::hash_u64),
         rustc: util::hash_u64(&build_runner.bcx.rustc().verbose_version),
         deps,
         local: Mutex::new(local),

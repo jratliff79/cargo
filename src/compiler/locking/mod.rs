@@ -32,6 +32,7 @@ pub(crate) enum RetryReason {
     Conflict(PathBuf),
     DescriptorPressure,
     SkippedInput,
+    GeneratorChanged,
 }
 
 impl fmt::Display for RetryReason {
@@ -39,6 +40,7 @@ impl fmt::Display for RetryReason {
         match self {
             Self::Conflict(path) => write!(f, "contention on unit lock `{}`", path.display()),
             Self::DescriptorPressure => f.write_str("insufficient file descriptors for unit locks"),
+            Self::GeneratorChanged => f.write_str("changed cached generator evidence"),
             Self::SkippedInput => {
                 f.write_str("a skipped input that needs protection with `--compile-time-deps`")
             }
