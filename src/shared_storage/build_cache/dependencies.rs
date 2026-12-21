@@ -1,10 +1,12 @@
 //! Fingerprint exactly the products visible to this invocation.
 //! Include indirect libraries that rustc can find on its dependency search path.
 
+use crate::compiler::{BuildScriptOutputs, UnitHash};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 
 use cargo_util::ProcessBuilder;
 use cargo_util_schemas::core::CrateType;
@@ -86,6 +88,8 @@ pub(super) struct Snapshot {
 }
 
 struct Generated {
+    outputs: Arc<Mutex<BuildScriptOutputs>>,
+    unit: UnitHash,
     stdout: PathBuf,
     out_dir: PathBuf,
 }
@@ -95,6 +99,18 @@ impl Generated {
     // links declaration. Neither the archive nor the linker script would
     // necessarily appear in the compiler's dep-info.
     fn directives(&self) -> Option<ContentHash> {
+        // Consult Cargo's effective parsed effects, including overrides.
+        // A links namespace by itself says nothing about native inputs.
+        {
+            let outputs = self.outputs.lock().unwrap();
+            let output = outputs.get(self.unit)?;
+            if !output.library_paths.is_empty()
+                || !output.library_links.is_empty()
+                || !output.linker_args.is_empty()
+            {
+                return None;
+            }
+        }
         let stdout = std::fs::read_to_string(&self.stdout).ok()?;
         let mut hash = blake3::Hasher::new();
         for line in stdout.split_inclusive('\n') {
@@ -168,7 +184,14 @@ impl Inputs {
                     .strip_prefix(runner.bcx.ws.build_dir().as_path_unlocked())
                     .ok()?
                     .to_owned();
+                // Overrides have no executable edge and no authoritative
+                // local stdout. Never accept a stale run in their place.
+                if runner.unit_deps(dep).is_empty() {
+                    return None;
+                }
                 let generated = Generated {
+                    outputs: runner.build_script_outputs.clone(),
+                    unit: runner.get_run_build_script_metadata(dep),
                     stdout: runner.files().build_script_run_dir(dep).join("stdout"),
                     out_dir,
                 };

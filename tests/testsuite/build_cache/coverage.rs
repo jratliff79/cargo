@@ -1629,3 +1629,38 @@ fn worktree_parent_include() {
         .with_stderr_does_not_contain(LEAF)
         .run();
 }
+
+#[cargo_test]
+fn metadata_namespace_without_native_link_effects() {
+    for root in ["seed", "copy", "native", "native2"] {
+        let p = fixture(root, SOURCE);
+        p.change_file(
+            "leaf/Cargo.toml",
+            &p.read_file("leaf/Cargo.toml")
+                .replace("[package]", "[package]\nlinks='version_namespace'"),
+        );
+        p.change_file(
+            "leaf/build.rs",
+            r#"
+            fn main() {
+                println!("cargo:VERSION=1");
+                if std::env::var_os("NATIVE").is_some() {
+                    println!("cargo::rustc-link-lib=m");
+                }
+            }
+        "#,
+        );
+        let mut cmd = check(&p);
+        if root.starts_with("native") {
+            cmd.env("NATIVE", "1");
+        } else {
+            cmd.env_remove("NATIVE");
+        }
+        if root == "copy" {
+            cmd.with_stderr_does_not_contain(LEAF);
+        } else {
+            cmd.with_stderr_contains(LEAF);
+        }
+        cmd.run();
+    }
+}

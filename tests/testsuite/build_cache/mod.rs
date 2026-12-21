@@ -564,3 +564,39 @@ fn cache_history_times_documentation_commands() {
     assert!(unit["command_us"].as_u64().unwrap() > 0);
     assert_eq!(unit["decision"]["outcome"], "bypass");
 }
+
+#[cargo_test]
+fn generated_registry_sources_require_exact_pin() {
+    const RUSTC: &str = "[RUNNING] [..]rustc --crate-name regdep [..]";
+    Package::new("regdep", "0.1.0")
+        .file("build.rs", r#"fn main() {
+            std::fs::write(std::path::Path::new(&std::env::var_os("OUT_DIR").unwrap()).join("value"),"42").unwrap();
+        }"#)
+        .file("src/lib.rs", r#"pub fn value() -> u32 { include!(concat!(env!("OUT_DIR"), "/value")) }"#)
+        .publish();
+    let run = |root, pin: &str| {
+        let p = app(root);
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .env("CARGO_PROFILE_DEV_TRIM_PATHS", "all")
+            .env("CARGO_LOG", "cargo::shared_storage::build_cache=trace")
+            .env("CARGO_STORAGE_BUILD_CACHE_GENERATED", pin);
+        cmd
+    };
+    let result = run("probe", "regdep").with_stderr_contains(RUSTC).run();
+    let log = String::from_utf8(result.stderr).unwrap();
+    let pin = log
+        .lines()
+        .find_map(|line| line.split_once("generated source pin pin=regdep@"))
+        .unwrap()
+        .1;
+    let policy = format!("regdep@{}", &pin[..64]);
+    run("first", &policy).with_stderr_contains(RUSTC).run();
+    run("restored", &policy)
+        .with_stderr_does_not_contain(RUSTC)
+        .run();
+    run("different", &format!("regdep@{}", "0".repeat(64)))
+        .with_stderr_contains(RUSTC)
+        .run();
+    run("name-only", "regdep").with_stderr_contains(RUSTC).run();
+}

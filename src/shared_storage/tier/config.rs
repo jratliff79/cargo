@@ -57,23 +57,36 @@ pub(crate) fn macro_id(gctx: &GlobalContext) -> CargoResult<Option<String>> {
     identity(gctx, "build-cache-macro-id")
 }
 
-pub(crate) fn generated_packages(
-    gctx: &GlobalContext,
-) -> CargoResult<std::collections::BTreeSet<String>> {
-    let Some(names) = setting(gctx, &["storage", "build-cache-generated"])? else {
-        return Ok(Default::default());
-    };
-    names
-        .split(',')
-        .map(|name| {
-            let name = name.trim();
+/// Workspace names are intentionally separate from audited registry trees.
+/// A registry package shadowing a member name must never inherit its grant.
+#[derive(Default)]
+pub(crate) struct GeneratedPackages {
+    pub(crate) workspace: std::collections::BTreeSet<String>,
+    pub(crate) registry: std::collections::BTreeSet<(String, super::ContentHash)>,
+}
+
+pub(crate) fn generated_packages(gctx: &GlobalContext) -> CargoResult<GeneratedPackages> {
+    let mut packages = GeneratedPackages::default();
+    if let Some(names) = setting(gctx, &["storage", "build-cache-generated"])? {
+        for grant in names.split(',').map(str::trim) {
+            let (name, pin) = grant
+                .split_once('@')
+                .map_or((grant, None), |(name, pin)| (name, Some(pin)));
             ensure!(
                 !name.is_empty(),
                 "storage.build-cache-generated requires package names"
             );
-            Ok(name.to_owned())
-        })
-        .collect()
+            if let Some(pin) = pin {
+                cargo_util_schemas::manifest::PackageName::new(name)?;
+                packages
+                    .registry
+                    .insert((name.to_owned(), super::ContentHash::from_hex(pin)?));
+            } else {
+                packages.workspace.insert(name.to_owned());
+            }
+        }
+    }
+    Ok(packages)
 }
 
 fn identity(gctx: &GlobalContext, key: &str) -> CargoResult<Option<String>> {

@@ -75,7 +75,7 @@ pub(crate) struct UnitCache {
     report: Option<Arc<report::Report>>,
     host_link_id: Option<String>,
     macro_id: Option<String>,
-    generated_packages: BTreeSet<String>,
+    generated_packages: super::tier::GeneratedPackages,
     excluded: BTreeSet<String>,
     compilations: Outcomes,
     scripts: Outcomes,
@@ -153,21 +153,37 @@ impl UnitCache {
         self.excluded.contains(unit.pkg.name().as_str())
     }
 
-    fn generated_root(&self, runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<PathBuf> {
-        if !self.generated_packages.contains(unit.pkg.name().as_str())
-            || !unit.target.is_lib()
+    fn generated_root(&self, runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<GeneratedRoot> {
+        if !unit.target.is_lib()
             || unit.mode.is_rustc_test()
             || !matches!(unit.profile.trim_paths, TomlTrimPaths::All)
-            || !runner.bcx.ws.is_member(&unit.pkg)
         {
             return None;
         }
-        runner
+        let mut scripts = runner
             .unit_deps(unit)
             .iter()
             .map(|edge| &edge.unit)
-            .find(|dep| dep.mode.is_run_custom_build() && dep.pkg == unit.pkg)
-            .map(|dep| runner.files().out_dir(dep))
+            .filter(|dep| dep.mode.is_run_custom_build() && dep.pkg == unit.pkg);
+        let path = runner.files().out_dir(scripts.next()?);
+        if scripts.next().is_some() {
+            return None;
+        }
+        let name = unit.pkg.name().to_string();
+        if unit.pkg.package_id().source_id().is_registry() {
+            Some(GeneratedRoot::Registry {
+                path,
+                name,
+                checksum: unit.pkg.summary().checksum()?.to_owned(),
+            })
+        } else if runner.bcx.ws.is_member(&unit.pkg)
+            && !unit.target.proc_macro()
+            && self.generated_packages.workspace.contains(&name)
+        {
+            Some(GeneratedRoot::Workspace(path))
+        } else {
+            None
+        }
     }
 
     pub(crate) fn completed(&self, index: UnitIndex) {
@@ -372,9 +388,6 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     {
         return Err(Bypass::Primary);
     }
-    if unit.pkg.manifest().links().is_some() {
-        return Err(Bypass::NativeLinks);
-    }
     // Host links have already validated every producer in classify.
     if !product.links_host_tool() && dependencies::producers(runner, unit).is_none() {
         return Err(Bypass::Dependencies);
@@ -553,7 +566,6 @@ impl Product {
         // Script directives and generated files are checked at request time.
         for dep in dependencies::producers(runner, unit).ok_or(Bypass::Dependencies)? {
             if (dep.mode != CompileMode::Build && !dep.mode.is_run_custom_build())
-                || dep.pkg.manifest().links().is_some()
                 || options::classify(dep).is_none()
                 || dep.profile.codegen_backend.is_some()
                 || dep
@@ -583,6 +595,15 @@ impl Product {
     }
 }
 
+enum GeneratedRoot {
+    Workspace(PathBuf),
+    Registry {
+        path: PathBuf,
+        name: String,
+        checksum: String,
+    },
+}
+
 pub(crate) struct Recipe {
     mode: CompileMode,
     excluded: Vec<PathBuf>,
@@ -595,7 +616,7 @@ pub(crate) struct Recipe {
     cwd: PathBuf,
     dependencies: dependencies::Inputs,
     /// The package's own script output, if the user permits relocation.
-    generated_root: Option<PathBuf>,
+    generated_root: Option<GeneratedRoot>,
     /// Rustc's private incremental state never enters the cached outputs.
     incremental: Option<PathBuf>,
     source: PathBuf,
@@ -679,11 +700,7 @@ impl Recipe {
         } else {
             None
         };
-        let generated_root = if product.links_host_tool() {
-            None
-        } else {
-            cache.generated_root(runner, unit)
-        };
+        let generated_root = cache.generated_root(runner, unit);
         Some(Self {
             checkout,
             generated_root,
@@ -1359,6 +1376,33 @@ impl Request {
         self.recipe.dependencies.project(cmd, &self.recipe.build)
     }
 
+    fn relocation_root(&self) -> Option<&Path> {
+        match self.recipe.generated_root.as_ref()? {
+            GeneratedRoot::Workspace(path) => Some(path),
+            GeneratedRoot::Registry {
+                path,
+                name,
+                checksum,
+            } => {
+                // Bind both the immutable release and the actual unpacked
+                // tree. A locally edited registry source loses its grant.
+                let mut hash = KeyHasher::new("cargo-generated-package-v1");
+                hash.str_field("checksum", checksum);
+                for (relative, digest) in &self.sources.files {
+                    hash.hash_field("source", relative.as_os_str().as_encoded_bytes(), *digest);
+                }
+                let pin = hash.finish_hash();
+                tracing::trace!(pin = %format_args!("{name}@{pin}"), "generated source pin");
+                self.recipe
+                    .cache
+                    .generated_packages
+                    .registry
+                    .contains(&(name.clone(), pin))
+                    .then_some(path)
+            }
+        }
+    }
+
     // Dep-info cannot distinguish literal paths from paths derived from
     // OUT_DIR. An explicit contract is required even with full trimming.
     fn conditions(&self, cmd: &ProcessBuilder, inputs: &[CandidateFile]) -> Conditions {
@@ -1380,9 +1424,7 @@ impl Request {
         // Only the package's own generated reads may be relocated. The
         // snapshot and dep-info checks still require each file by content.
         let out_dir = self
-            .recipe
-            .generated_root
-            .as_deref()
+            .relocation_root()
             .filter(|root| cmd.get_env("OUT_DIR").as_deref() == Some(root.as_os_str()))
             .and_then(|root| root.strip_prefix(&self.recipe.build).ok())
             .filter(|root| {
