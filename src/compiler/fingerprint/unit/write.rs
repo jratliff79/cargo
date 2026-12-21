@@ -206,7 +206,7 @@ impl InvalidatedUnit {
             if let Some(report) = &state.measurement {
                 report.entry.set(Some(publication.entry()));
             }
-            let status = publication.publish();
+            let status = publication.publish(state.measurement.as_deref());
             if let Some(report) = &state.measurement {
                 report.publication.set(Some(status));
             }

@@ -2,7 +2,7 @@
 //! deliberately outside this measurement.
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::super::{
@@ -12,7 +12,7 @@ use super::super::{
 use cargo_util::ExecStats;
 use serde::{Deserialize, Serialize};
 
-use super::{BuildRunner, Bypass, Unit};
+use super::{BuildRunner, Bypass, Unit, UnitIndex};
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(tag = "outcome", content = "reason", rename_all = "kebab-case")]
@@ -56,6 +56,7 @@ pub(crate) enum PublicationStatus {
     UnsupportedScript,
     PipelineInputs,
     Deferred,
+    Abandoned,
     RecordError,
     IndexError,
     Local,
@@ -100,7 +101,35 @@ impl Drop for Report {
     }
 }
 
+/// The worker and the scheduler can finish in either order. Keep the
+/// worker's original timings and send a single final history record when
+/// both have released their handles. Dropping a failed attempt abandons it.
+pub(super) struct Deferred {
+    unit: UnitIndex,
+    record: OnceLock<(Sink, Box<UnitRecord>)>,
+    status: OnceLock<PublicationStatus>,
+}
+
+impl Deferred {
+    pub(super) fn resolve(&self, status: PublicationStatus) {
+        let _ = self.status.set(status);
+    }
+}
+
+impl Drop for Deferred {
+    fn drop(&mut self) {
+        let status = self.status.take().unwrap_or(PublicationStatus::Abandoned);
+        tracing::debug!(target: "cargo::build_cache_report", unit = self.unit.0, ?status,
+            "completed deferred publication");
+        if let Some((sink, mut record)) = self.record.take() {
+            record.publication = Some(status);
+            sink.send(Event::Unit(record));
+        }
+    }
+}
+
 pub(crate) struct Measurement {
+    deferred: Cell<Option<Arc<Deferred>>>,
     report: Option<Arc<Report>>,
     observer: Option<Sink>,
     pub(crate) stats: Cell<ExecStats>,
@@ -119,6 +148,16 @@ pub(crate) struct Measurement {
 }
 
 impl Measurement {
+    pub(super) fn defer(&self) -> Arc<Deferred> {
+        let deferred = Arc::new(Deferred {
+            unit: UnitIndex(self.unit),
+            record: OnceLock::new(),
+            status: OnceLock::new(),
+        });
+        self.deferred.set(Some(deferred.clone()));
+        deferred
+    }
+
     pub(crate) fn start(
         runner: &BuildRunner<'_, '_>,
         unit: &Unit,
@@ -134,6 +173,7 @@ impl Measurement {
         }
 
         Some(Box::new(Self {
+            deferred: Cell::default(),
             unit: runner.bcx.unit_to_index[unit].0,
             package: unit.pkg.package_id(),
             mode: unit.mode,
@@ -178,7 +218,7 @@ impl Measurement {
             .unwrap_or((Decision::Undecided, Duration::ZERO));
         if let Some(sink) = &self.observer {
             let stats = self.stats.get();
-            sink.send(Event::Unit(Box::new(UnitRecord {
+            let record = Box::new(UnitRecord {
                 unit: self.unit,
                 package: format!("{}@{}", self.package.name(), self.package.version()),
                 mode: self.mode,
@@ -199,7 +239,12 @@ impl Measurement {
                 peak_rss: stats.peak_rss,
                 cpu_user_us: stats.cpu.map(|cpu| micros(cpu.user)),
                 cpu_system_us: stats.cpu.map(|cpu| micros(cpu.system)),
-            })));
+            });
+            if let Some(deferred) = self.deferred.take() {
+                let _ = deferred.record.set((sink.clone(), record));
+            } else {
+                sink.send(Event::Unit(record));
+            }
         }
         let Some(report) = &self.report else { return };
         let outcome = match decision {

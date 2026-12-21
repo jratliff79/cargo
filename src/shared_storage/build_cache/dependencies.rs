@@ -135,6 +135,24 @@ impl Generated {
 }
 
 impl Inputs {
+    fn empty(consumption: Consumption) -> Self {
+        Self {
+            consumption,
+            required: BTreeSet::new(),
+            producers: BTreeSet::new(),
+            macro_identity: None,
+            artifacts: BTreeMap::new(),
+            generated: BTreeMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(producers: impl IntoIterator<Item = UnitIndex>) -> Self {
+        let mut inputs = Self::empty(Consumption::Metadata);
+        inputs.producers.extend(producers);
+        inputs
+    }
+
     pub(super) fn prepare(
         runner: &BuildRunner<'_, '_>,
         unit: &Unit,
@@ -152,14 +170,7 @@ impl Inputs {
         } else {
             Consumption::Objects
         };
-        let mut inputs = Self {
-            consumption,
-            required: BTreeSet::new(),
-            producers: BTreeSet::new(),
-            macro_identity: None,
-            artifacts: BTreeMap::new(),
-            generated: BTreeMap::new(),
-        };
+        let mut inputs = Self::empty(consumption);
         for dep in deps {
             // Upstream private script files aren't visible via an rmeta.
             // The consumer's own script and its actual compiler arguments

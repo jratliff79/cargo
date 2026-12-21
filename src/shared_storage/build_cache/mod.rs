@@ -86,6 +86,7 @@ pub(crate) struct UnitCache {
     store: Arc<Store>,
     toolchains: toolchain::Toolchains,
     /// Metadata readiness does not imply that all objects have been published.
+    admission: std::sync::RwLock<pipeline::Attempt>,
     pipeline: Mutex<pipeline::Pipeline>,
     artifacts: dependencies::Artifacts,
 }
@@ -129,6 +130,7 @@ impl UnitCache {
             persistence: Persistence::start(gctx, store.clone())?,
             store,
             toolchains: toolchain::Toolchains::default(),
+            admission: Default::default(),
             pipeline: Mutex::default(),
             artifacts: dependencies::Artifacts::default(),
         }))
@@ -202,6 +204,7 @@ impl UnitCache {
             tier.cancel_prefetch();
         }
         *self.pipeline.lock().unwrap() = pipeline::Pipeline::default();
+        *self.admission.write().unwrap() = pipeline::Attempt::Active;
         self.artifacts.clear();
     }
 
@@ -603,6 +606,7 @@ enum GeneratedRoot {
 }
 
 pub(crate) struct Recipe {
+    unit: UnitIndex,
     mode: CompileMode,
     excluded: Vec<PathBuf>,
     product: Product,
@@ -700,6 +704,7 @@ impl Recipe {
         };
         let generated_root = cache.generated_root(runner, unit);
         Some(Self {
+            unit: runner.bcx.unit_to_index[unit],
             checkout,
             generated_root,
             incremental: unit
@@ -1518,6 +1523,12 @@ impl Request {
         let Some(diagnostics) = Diagnostics::read(&recipe.messages) else {
             return Ok(Capture::Rejected(PublicationStatus::Diagnostics));
         };
+        // Observe readiness *before* the final snapshot. A producer may
+        // finish during this check or while objects are being captured.
+        let provisional = !recipe
+            .dependencies
+            .producers
+            .is_subset(&recipe.cache.pipeline.lock().unwrap().completed);
         if !self.unchanged() {
             return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
         }
@@ -1596,7 +1607,7 @@ impl Request {
         Ok(Capture::Prepared(Publication {
             cache: recipe.cache.clone(),
             key: recipe.key,
-            validation: pipeline::Validation::capture(self),
+            validation: provisional.then(|| pipeline::Validation::capture(self)),
             candidate: Candidate {
                 request: Some(manifest.request),
                 entry,
@@ -1666,9 +1677,17 @@ impl Publication {
         self.candidate.entry
     }
 
-    pub(crate) fn publish(self) -> PublicationStatus {
+    pub(crate) fn publish(self, report: Option<&report::Measurement>) -> PublicationStatus {
+        // A retry closes admission before draining the remaining workers.
+        // Successful workers can still publish concurrently with one another.
+        let attempt = self.cache.admission.read().unwrap();
+        if matches!(*attempt, pipeline::Attempt::Abandoned) {
+            return PublicationStatus::Abandoned;
+        }
         if let Some(validation) = self.validation {
-            return self.cache.defer(self.key, self.candidate, validation);
+            return self
+                .cache
+                .defer(self.key, self.candidate, validation, report);
         }
         self.cache.publish(self.key, self.candidate)
     }

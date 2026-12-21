@@ -2316,8 +2316,10 @@ private generated files do not affect a metadata-only consumer.
 
 A consumer can restore or compile as soon as its metadata is ready. If it
 finishes before a producer, its candidate remains private until the producers
-succeed and Cargo verifies the inputs again. A failed or abandoned attempt
-discards pending candidates. Generated reads in compiler dep-info must belong
+succeed and Cargo verifies the inputs again. A failed producer or a retry
+discards the affected pending candidates. Cache history records the final
+publication outcome with the original job timings. Generated reads in
+compiler dep-info must belong
 to a verified script output tree. By default such a read binds the result to
 the physical build directory.
 
@@ -2772,18 +2774,22 @@ does not authorize any additional packages or external watches.
 Cargo can omit a pinned generator's executable and private prerequisites
 when a local candidate matches the current command, environment, declared
 inputs and graph. Shared prerequisites remain scheduled for other consumers.
-A workspace dependency script whose output must be read prevents this early
-lookup. A worker checks all output objects and reparses the directives
-under ordinary write admission. If the candidate disappears or validation
-fails, Cargo drains the attempt and retries with the complete graph.
+With `@DIGEST`, any dependency script execution prevents early lookup,
+including scripts from registry and Git dependencies. Compiler diagnostics
+or script warnings in the skipped jobs also prevent pruning. Cargo restores
+unused-dependency reports and includes verified generator sources and tools
+in the output dep-info file. A worker checks all output objects and reparses
+the directives under ordinary write admission. If the candidate disappears
+or validation fails, Cargo drains the attempt and retries with the complete
+graph.
 
 Use `@closure-DIGEST` in place of `@DIGEST` only when you can vouch for
 **every step in the generator dependency graph**. This includes deterministic
-workspace dependency scripts. All their inputs and effects must be covered
+dependency scripts from all sources. All their inputs and effects must be covered
 by the declared sources, explicit tool inputs and your digest. No skipped
 command may have required side effects. The result must be independent of
 the job count and build directory. Cargo can then use this evidence before
-building the workspace dependency scripts, and omits `NUM_JOBS` from the
+running the dependency scripts, and omits `NUM_JOBS` from the
 command identity. It still validates explicit environment watches. Change
 the digest whenever the toolchain, native environment or an otherwise
 untracked input changes. Omit this permission if in doubt.

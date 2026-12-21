@@ -1307,6 +1307,12 @@ impl<'gctx> DrainState<'gctx> {
         let mut errors = ErrorsDuringDrain { count: 0 };
         let mut keep_going = build_runner.bcx.build_config.keep_going;
         let mut retry = None;
+        let cache = build_runner.unit_cache.clone();
+        let abandon = || {
+            if let Some(cache) = &cache {
+                cache.abandon_attempt();
+            }
+        };
         let mut events = Vec::new();
         let mut progress_started = false;
         let mut reported_limit = false;
@@ -1317,6 +1323,7 @@ impl<'gctx> DrainState<'gctx> {
             for event in events.drain(..) {
                 if let Err(err) = self.handle_event(build_runner, event) {
                     if err.error.is::<super::custom_build::GeneratorChanged>() {
+                        abandon();
                         retry.get_or_insert(RetryReason::GeneratorChanged);
                         continue;
                     }
@@ -1330,7 +1337,11 @@ impl<'gctx> DrainState<'gctx> {
             let running = retry.is_none() && (errors.count == 0 || keep_going);
             if running {
                 match self.dispatch(build_runner, helper, scope) {
-                    Ok(reason) => retry = reason,
+                    Ok(Some(reason)) => {
+                        abandon();
+                        retry = Some(reason);
+                    }
+                    Ok(None) => {}
                     Err(error) => {
                         self.handle_error(&mut build_runner.bcx.gctx.shell(), &mut errors, error);
                         // A failed admission may leave independent work ready
@@ -1388,6 +1399,7 @@ impl<'gctx> DrainState<'gctx> {
                         // yielding to messages between batches.
                         if let Some(key) = self.external.conflict() {
                             let keys = build_runner.locks.keys().unwrap();
+                            abandon();
                             retry = Some(RetryReason::Conflict(keys.path(key).to_owned()));
                             break;
                         }

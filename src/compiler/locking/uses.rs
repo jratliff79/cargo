@@ -16,6 +16,7 @@ use crate::compiler::{BuildRunner, Unit, UnitIndex, UserIntent};
 pub(in crate::compiler) struct UnitUses {
     remaining: Vec<usize>,
     ready: Vec<LockKey>,
+    pending: Vec<UnitIndex>,
 }
 
 impl UnitUses {
@@ -32,7 +33,25 @@ impl UnitUses {
         }
         let bcx = runner.bcx;
         let locks = &mut runner.locks;
-        self.consume(locks.keys.as_ref().unwrap().key(unit));
+        // Deferred validation reopens the consumer's source and sibling
+        // artifacts. Keep its transitive guards until the last producer's
+        // terminal event has completed validation on the scheduler thread.
+        self.pending.push(unit);
+        let keys = locks.keys.as_ref().unwrap();
+        let mut index = 0;
+        while index < self.pending.len() {
+            let consumer = self.pending[index];
+            if runner
+                .unit_cache
+                .as_ref()
+                .is_some_and(|cache| cache.waiting_for_inputs(consumer))
+            {
+                index += 1;
+            } else {
+                self.pending.swap_remove(index);
+                self.consume(keys.key(consumer));
+            }
+        }
         while let Some(key) = self.ready.pop() {
             locks.release_finished(key);
             let keys = locks.keys.as_ref().unwrap();
@@ -65,6 +84,7 @@ impl UnitUses {
         Self {
             remaining,
             ready: Vec::new(),
+            pending: Vec::new(),
         }
     }
 
