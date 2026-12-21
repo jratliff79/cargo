@@ -723,7 +723,7 @@ fn rustc(
             .measurement
             .as_ref()
             .map(|r| timer(&r.timings.request_us));
-        let request = cache_recipe
+        let mut request = cache_recipe
             .and_then(|recipe| {
                 recipe
                     .request(&rustc, diagnostic_width)
@@ -775,7 +775,18 @@ fn rustc(
             };
             request.outcomes().miss(state.measurement.as_deref(), miss);
         }
-        state.running(&rustc);
+        let projection = match request.as_ref().map(|r| r.project(&rustc)).transpose() {
+            Ok(projection) => projection.flatten(),
+            Err(error) => {
+                // A filesystem that cannot project metadata still supports
+                // the ordinary Cargo command, without cache publication.
+                tracing::debug!(%error, "could not isolate metadata search");
+                request = None;
+                None
+            }
+        };
+        let command_line = projection.as_ref().map_or(&rustc, |view| &view.command);
+        state.running(command_line);
         if let Some(sbom) = sbom {
             for file in sbom_files {
                 tracing::debug!("writing sbom to {}", file.display());
@@ -791,7 +802,7 @@ fn rustc(
             .as_ref()
             .map(|r| timer(&r.timings.command_us));
         let (stats, result) = exec.exec(
-            &rustc,
+            command_line,
             package_id,
             &target,
             mode,
@@ -2264,7 +2275,7 @@ pub fn extern_args(
 
         let outputs = build_runner.outputs(&dep.unit)?;
 
-        if build_runner.only_requires_rmeta(unit, &dep.unit) || dep.unit.mode.is_check() {
+        if build_runner.uses_metadata(unit, &dep.unit) {
             // Example: rlib dependency for an rlib, rmeta is all that is required.
             let output = outputs
                 .iter()

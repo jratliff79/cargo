@@ -595,16 +595,6 @@ impl<'gctx> JobQueue<'gctx> {
             }
         }
 
-        // Keep rustc's metadata arguments. Only the point at which the
-        // scheduler dispatches a declared generated library changes.
-        if let Some(cache) = &build_runner.unit_cache
-            && let Some(producers) = cache.generated_producers(build_runner, unit)
-        {
-            for producer in producers {
-                queue_deps.insert(producer.clone(), Artifact::All);
-            }
-        }
-
         if let Some(sink) = build_runner.bcx.gctx.cache_observer() {
             use crate::shared_storage::analysis::{Dependency, Event, Release};
             let ids = &build_runner.bcx.unit_to_index;

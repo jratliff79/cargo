@@ -6,7 +6,7 @@
 //! | Git library | Same resolved commit | Different commit or source |
 //! | Path dependency | Trimmed workspace library | Untrimmed, wrapper |
 //! | Explicit target | Object trimming at the same source path | Changed profile or target |
-//! | Transitive dependencies | Finished leaf outputs | Changed bytes or metadata only so far |
+//! | Transitive dependencies | Complete metadata for unlinked Rust | Changed metadata or link inputs |
 //! | Build script | Same stdout and generated files | Changed directives, files or missing evidence |
 //! | Build script executable | Completed Rust libraries | Changed source, artifact or toolchain |
 //! | Procedural macro | Declared expansion environment | Unknown runtime inputs |
@@ -244,7 +244,10 @@ fn executed_script_contributes_files_and_directives() {
     run("two", "a", "x")
         .with_stderr_does_not_contain(LEAF)
         .run();
-    run("three", "b", "x").with_stderr_contains(LEAF).run();
+    run("three", "b", "x")
+        .with_stderr_contains(LEAF)
+        .with_stderr_does_not_contain(MID)
+        .run();
     run("four", "a", "y").with_stderr_contains(LEAF).run();
 }
 
@@ -1345,7 +1348,7 @@ fn declared_generated_inputs_follow_the_receiving_worktree() {
 }
 
 #[cargo_test]
-fn generated_library_waits_for_its_complete_dependency_tree() {
+fn generated_library_reuses_metadata_and_its_own_script_inputs() {
     for root in ["producer", "consumer", "edited"] {
         let leaf = if root == "edited" {
             "pub const fn value()->u32 {17}"

@@ -1,4 +1,4 @@
-//! Fingerprint finished producer outputs, never provisional metadata.
+//! Fingerprint exactly the products visible to this invocation.
 //! Include indirect libraries that rustc can find on its dependency search path.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::sync::{Arc, Mutex, OnceLock};
 
+use cargo_util::ProcessBuilder;
 use cargo_util_schemas::core::CrateType;
 
 use super::{
-    BuildRunner, CompileMode, ContentHash, KeyHasher, Unit, UnitCache, UnitIndex, file_digest,
-    snapshot,
+    BuildRunner, CompileMode, ContentHash, KeyHasher, Product, Unit, UnitCache, UnitIndex,
+    file_digest, snapshot,
 };
 
 pub(super) fn producers<'a>(runner: &'a BuildRunner<'_, '_>, unit: &Unit) -> Option<Vec<&'a Unit>> {
@@ -61,9 +62,17 @@ pub(super) fn producers<'a>(runner: &'a BuildRunner<'_, '_>, unit: &Unit) -> Opt
     Some(producers)
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Consumption {
+    Metadata,
+    Objects,
+}
+
 pub(super) struct Inputs {
-    producers: BTreeSet<UnitIndex>,
+    consumption: Consumption,
+    // A link or macro expansion cannot run against provisional evidence.
+    required: BTreeSet<UnitIndex>,
+    pub(super) producers: BTreeSet<UnitIndex>,
     macro_identity: Option<ContentHash>,
     artifacts: BTreeMap<PathBuf, PathBuf>,
     generated: BTreeMap<PathBuf, Generated>,
@@ -110,10 +119,49 @@ impl Generated {
 }
 
 impl Inputs {
-    pub(super) fn prepare(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
-        let mut inputs = Self::default();
-        for dep in producers(runner, unit)? {
-            inputs.producers.insert(runner.bcx.unit_to_index[dep]);
+    pub(super) fn prepare(
+        runner: &BuildRunner<'_, '_>,
+        unit: &Unit,
+        product: Product,
+    ) -> Option<Self> {
+        let deps = producers(runner, unit)?;
+        let consumption = if cfg!(unix)
+            && !product.links_host_tool()
+            && deps.iter().all(|dep| {
+                dep.mode.is_run_custom_build()
+                    || dep.target.proc_macro()
+                    || runner.uses_metadata(unit, dep)
+            }) {
+            Consumption::Metadata
+        } else {
+            Consumption::Objects
+        };
+        let mut inputs = Self {
+            consumption,
+            required: BTreeSet::new(),
+            producers: BTreeSet::new(),
+            macro_identity: None,
+            artifacts: BTreeMap::new(),
+            generated: BTreeMap::new(),
+        };
+        for dep in deps {
+            // Upstream private script files aren't visible via an rmeta.
+            // The consumer's own script and its actual compiler arguments
+            // are always checked. Real links retain the complete closure.
+            if consumption == Consumption::Metadata
+                && dep.mode.is_run_custom_build()
+                && dep.pkg != unit.pkg
+            {
+                continue;
+            }
+            let index = runner.bcx.unit_to_index[dep];
+            inputs.producers.insert(index);
+            if consumption == Consumption::Objects
+                || dep.target.proc_macro()
+                || dep.mode.is_run_custom_build()
+            {
+                inputs.required.insert(index);
+            }
             if dep.mode.is_run_custom_build() {
                 let out_dir = runner.files().out_dir(dep);
                 let relative = out_dir
@@ -147,8 +195,19 @@ impl Inputs {
                     .ok()?;
                 inputs.artifacts.insert(path.clone(), relative.to_owned());
             } else {
-                for output in &*runner.outputs(dep).ok()? {
-                    if output.flavor == crate::compiler::FileFlavor::Unremap {
+                let outputs = runner.outputs(dep).ok()?;
+                if consumption == Consumption::Metadata
+                    && !outputs
+                        .iter()
+                        .any(|file| file.flavor == crate::compiler::FileFlavor::Rmeta)
+                {
+                    return None;
+                }
+                for output in &*outputs {
+                    if output.flavor == crate::compiler::FileFlavor::Unremap
+                        || (consumption == Consumption::Metadata
+                            && output.flavor != crate::compiler::FileFlavor::Rmeta)
+                    {
                         continue;
                     }
                     let path = &output.path;
@@ -173,36 +232,67 @@ impl Inputs {
         self.artifacts.contains_key(path)
     }
 
-    pub(super) fn complete(&self, cache: &UnitCache) -> bool {
-        self.is_empty() || self.producers.is_subset(&cache.completed.lock().unwrap())
-    }
-
-    // An rlib consumer can start with only metadata. Capture exactly those
-    // files so that recording can verify them again after the producers finish.
-    pub(super) fn metadata(&self) -> Option<ContentHash> {
-        if !self.generated.is_empty() {
-            return None;
+    /// Direct externs have already been checked against the artifact map.
+    /// Give each indirect search path a private view in the same order,
+    /// including empty directories. No stale archive or shadow crate from
+    /// the producer directory can affect a metadata-only request.
+    pub(super) fn project(
+        &self,
+        cmd: &ProcessBuilder,
+        build: &Path,
+    ) -> std::io::Result<Option<Projection>> {
+        if self.consumption == Consumption::Objects || !cmd.get_args().any(|arg| arg == "-L") {
+            return Ok(None);
         }
-        let mut hash = KeyHasher::new("rustc-metadata-v1");
-        let mut count = 0;
-        for (path, relative) in &self.artifacts {
-            if matches!(path.extension()?.to_str()?, "rmeta" | "so") {
-                hash.hash_field(
-                    "metadata",
-                    relative.as_os_str().as_encoded_bytes(),
-                    file_digest(path)?,
-                );
-                count += 1;
+        #[cfg(not(unix))]
+        {
+            let _ = build;
+            unreachable!("metadata projections require Unix");
+        }
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir_in(build)?;
+            let mut args: Vec<_> = cmd.get_args().cloned().collect();
+            for index in 1..args.len() {
+                if args[index - 1] != "-L" {
+                    continue;
+                }
+                let Some(source) = args[index]
+                    .to_str()
+                    .and_then(|arg| arg.strip_prefix("dependency="))
+                else {
+                    return Err(std::io::ErrorKind::InvalidInput.into());
+                };
+                let view = dir.path().join(index.to_string());
+                std::fs::create_dir(&view)?;
+                let source = Path::new(source);
+                for path in self
+                    .artifacts
+                    .keys()
+                    .filter(|path| path.parent() == Some(source))
+                {
+                    std::os::unix::fs::symlink(path, view.join(path.file_name().unwrap()))?;
+                }
+                args[index] = "dependency=".into();
+                args[index].push(view);
             }
+            let mut command = cmd.clone();
+            command.args_replace(&args);
+            Ok(Some(Projection { command, _dir: dir }))
         }
-        (count == self.producers.len()).then(|| hash.finish_hash())
     }
 
     pub(super) fn snapshot(&self, cache: &UnitCache) -> Option<Snapshot> {
-        if !self.complete(cache) {
+        if !self
+            .required
+            .is_subset(&cache.pipeline.lock().unwrap().completed)
+        {
             return None;
         }
-        let mut hash = KeyHasher::new("library-dependencies-v1");
+        let mut hash = KeyHasher::new(match self.consumption {
+            Consumption::Metadata => "rustc-metadata-dependencies-v2",
+            Consumption::Objects => "library-dependencies-v1",
+        });
         if let Some(identity) = self.macro_identity {
             hash.hash_field("macro-environment", b"", identity);
         }
@@ -228,6 +318,11 @@ impl Inputs {
             generated: files,
         })
     }
+}
+
+pub(crate) struct Projection {
+    pub(crate) command: ProcessBuilder,
+    _dir: tempfile::TempDir,
 }
 
 /// Share the first verified read across consumers while the scheduler
@@ -302,6 +397,46 @@ impl Artifacts {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn search_projection_exposes_only_selected_artifacts_in_order() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("producer");
+        fs::create_dir(&source).unwrap();
+        let metadata = source.join("libdep.rmeta");
+        fs::write(&metadata, "expected").unwrap();
+        fs::write(source.join("libdep.rlib"), "archive").unwrap();
+        fs::write(source.join("libshadow.rmeta"), "shadow").unwrap();
+        let inputs = Inputs {
+            consumption: Consumption::Metadata,
+            required: BTreeSet::new(),
+            producers: BTreeSet::new(),
+            macro_identity: None,
+            generated: BTreeMap::new(),
+            artifacts: BTreeMap::from([(metadata, PathBuf::from("producer/libdep.rmeta"))]),
+        };
+        let mut cmd = ProcessBuilder::new("rustc");
+        cmd.arg("-L")
+            .arg(format!("dependency={}", source.display()))
+            .arg("-L")
+            .arg(format!("dependency={}", root.path().display()));
+        let view = inputs.project(&cmd, root.path()).unwrap().unwrap();
+        let paths: Vec<_> = view
+            .command
+            .get_args()
+            .filter_map(|arg| arg.to_str()?.strip_prefix("dependency=").map(PathBuf::from))
+            .collect();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(
+            fs::read_to_string(paths[0].join("libdep.rmeta")).unwrap(),
+            "expected"
+        );
+        assert_eq!(fs::read_dir(&paths[0]).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&paths[1]).unwrap().count(), 0);
+        drop(view);
+        assert!(!paths[0].exists());
+        assert!(source.join("libdep.rlib").exists());
+    }
 
     #[test]
     fn retained_digest_checks_identity_and_checksum() {

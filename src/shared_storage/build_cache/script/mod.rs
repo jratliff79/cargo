@@ -396,6 +396,7 @@ impl Request {
         let (entry, _pin) = store.write_manifest(&manifest)?;
         tracing::trace!(%entry, "recorded script cache candidate");
         Ok(Some(Publication {
+            validation: None,
             cache: recipe.cache.clone(),
             key: recipe.key,
             candidate: Candidate {

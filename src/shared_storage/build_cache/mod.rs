@@ -9,6 +9,7 @@ pub(crate) mod lease;
 #[cfg(target_os = "linux")]
 mod memo;
 mod options;
+mod pipeline;
 mod prefetch;
 pub(crate) mod report;
 pub(crate) mod script;
@@ -84,7 +85,7 @@ pub(crate) struct UnitCache {
     store: Arc<Store>,
     toolchains: toolchain::Toolchains,
     /// Metadata readiness does not imply that all objects have been published.
-    completed: Mutex<BTreeSet<UnitIndex>>,
+    pipeline: Mutex<pipeline::Pipeline>,
     artifacts: dependencies::Artifacts,
 }
 
@@ -127,7 +128,7 @@ impl UnitCache {
             persistence: Persistence::start(gctx, store.clone())?,
             store,
             toolchains: toolchain::Toolchains::default(),
-            completed: Mutex::default(),
+            pipeline: Mutex::default(),
             artifacts: dependencies::Artifacts::default(),
         }))
     }
@@ -169,26 +170,8 @@ impl UnitCache {
             .map(|dep| runner.files().out_dir(dep))
     }
 
-    /// A provisional metadata file cannot authenticate generated inputs.
-    /// For opted-in libraries, schedule the job after its exact producer
-    /// set is complete, without holding a job slot or delaying other crates.
-    pub(crate) fn generated_producers<'a>(
-        &self,
-        runner: &'a BuildRunner<'_, '_>,
-        unit: &Unit,
-    ) -> Option<Vec<&'a Unit>> {
-        if unit.mode != CompileMode::Build || self.excludes(unit) {
-            return None;
-        }
-        self.generated_root(runner, unit)?;
-        if lookup(runner, unit).ok()?.product != Product::Library {
-            return None;
-        }
-        dependencies::producers(runner, unit)
-    }
-
     pub(crate) fn completed(&self, index: UnitIndex) {
-        let first = self.completed.lock().unwrap().insert(index);
+        let first = self.complete_producer(index);
         if first
             && let Some(tier) = &self.persistence
             && let Some(&key) = self.lookups.get().and_then(|keys| keys.get(&index))
@@ -201,7 +184,7 @@ impl UnitCache {
         if let Some(tier) = &self.persistence {
             tier.cancel_prefetch();
         }
-        self.completed.lock().unwrap().clear();
+        *self.pipeline.lock().unwrap() = pipeline::Pipeline::default();
         self.artifacts.clear();
     }
 
@@ -712,7 +695,7 @@ impl Recipe {
             linker,
             excluded,
             mode: unit.mode,
-            dependencies: dependencies::Inputs::prepare(runner, unit)?,
+            dependencies: dependencies::Inputs::prepare(runner, unit, product)?,
             cwd,
             cache,
             outputs,
@@ -738,7 +721,7 @@ impl Recipe {
         mut self,
         cmd: &ProcessBuilder,
         width: Option<DiagnosticWidth>,
-    ) -> Option<Compilation> {
+    ) -> Option<Request> {
         self.diagnostic_width = width;
         let key = self.key;
         let request = self.prepare_request(cmd);
@@ -748,26 +731,7 @@ impl Recipe {
         request
     }
 
-    fn prepare_request(self, cmd: &ProcessBuilder) -> Option<Compilation> {
-        if self.dependencies.complete(&self.cache) {
-            return Some(Compilation::Ready(self.ready(cmd)?));
-        }
-        // Never wait for object files, or restore on provisional evidence.
-        // Only unlinked products can use metadata for every extern.
-        if self.product.links_host_tool() {
-            return None;
-        }
-        let metadata = self.dependencies.metadata()?;
-        let sources = package_snapshot(&self.package, &self.excluded, self.checkout.as_deref())?;
-        tracing::trace!("build cache deferring publication until dependencies finish");
-        Some(Compilation::Pipelined {
-            recipe: self,
-            metadata,
-            sources,
-        })
-    }
-
-    fn ready(self, cmd: &ProcessBuilder) -> Option<Request> {
+    fn prepare_request(self, cmd: &ProcessBuilder) -> Option<Request> {
         if cmd.get_cwd()? != self.cwd
             || self.output.to_str()?.contains(['\n', '\r'])
             || self.package.to_str()?.contains(['\n', '\r', '='])
@@ -1266,68 +1230,6 @@ pub(crate) enum Capture {
     Rejected(PublicationStatus),
 }
 
-pub(crate) enum Compilation {
-    Ready(Request),
-    Pipelined {
-        recipe: Recipe,
-        metadata: ContentHash,
-        sources: PackageSources,
-    },
-}
-
-impl Compilation {
-    pub(crate) fn outcomes(&self) -> Admission<'_> {
-        let recipe = match self {
-            Self::Ready(request) => &request.recipe,
-            Self::Pipelined { recipe, .. } => recipe,
-        };
-        Admission {
-            key: recipe.key,
-            outcomes: &recipe.cache.compilations,
-        }
-    }
-
-    pub(crate) fn stage(
-        &self,
-        cmd: &ProcessBuilder,
-        dep_info: &Path,
-    ) -> CargoResult<Restore<stage::Staged>> {
-        match self {
-            Self::Ready(request) => request.stage(cmd, dep_info),
-            Self::Pipelined { .. } => Ok(Restore::Miss(Miss::Pipelined)),
-        }
-    }
-
-    pub(crate) fn record(
-        self,
-        cmd: &ProcessBuilder,
-        dep_info: &Path,
-        started: filetime::FileTime,
-    ) -> CargoResult<Capture> {
-        let request = match self {
-            Self::Ready(request) => request,
-            Self::Pipelined {
-                recipe,
-                metadata,
-                sources,
-            } => {
-                let Some(request) = recipe.ready(cmd) else {
-                    return Ok(Capture::Rejected(PublicationStatus::PipelineInputs));
-                };
-                if request.sources.files != sources.files
-                    || request.sources.links != sources.links
-                    || request.recipe.dependencies.metadata() != Some(metadata)
-                {
-                    return Ok(Capture::Rejected(PublicationStatus::PipelineInputs));
-                }
-                tracing::trace!("build cache verified completed pipeline inputs");
-                request
-            }
-        };
-        request.record(cmd, dep_info, started)
-    }
-}
-
 pub(crate) struct Request {
     recipe: Recipe,
     dependencies: dependencies::Snapshot,
@@ -1443,6 +1345,20 @@ impl Conditions {
 }
 
 impl Request {
+    pub(crate) fn outcomes(&self) -> Admission<'_> {
+        Admission {
+            key: self.recipe.key,
+            outcomes: &self.recipe.cache.compilations,
+        }
+    }
+
+    pub(crate) fn project(
+        &self,
+        cmd: &ProcessBuilder,
+    ) -> io::Result<Option<dependencies::Projection>> {
+        self.recipe.dependencies.project(cmd, &self.recipe.build)
+    }
+
     // Dep-info cannot distinguish literal paths from paths derived from
     // OUT_DIR. An explicit contract is required even with full trimming.
     fn conditions(&self, cmd: &ProcessBuilder, inputs: &[CandidateFile]) -> Conditions {
@@ -1622,6 +1538,7 @@ impl Request {
         Ok(Capture::Prepared(Publication {
             cache: recipe.cache.clone(),
             key: recipe.key,
+            validation: pipeline::Validation::capture(self),
             candidate: Candidate {
                 request: Some(manifest.request),
                 entry,
@@ -1675,6 +1592,7 @@ fn artifact_digest(path: &Path, recipe: &Recipe) -> io::Result<Option<ContentHas
 /// The store's shared lock keeps the manifest and its objects alive until
 /// the writer publishes the local fingerprint and commits this index update.
 pub(crate) struct Publication {
+    validation: Option<Box<pipeline::Validation>>,
     cache: Arc<UnitCache>,
     key: LookupKey,
     candidate: Candidate,
@@ -1691,19 +1609,24 @@ impl Publication {
     }
 
     pub(crate) fn publish(self) -> PublicationStatus {
-        let upload = self
-            .cache
-            .persistence
-            .as_ref()
-            .map(|_| self.candidate.clone());
-        if let Err(error) = self.cache.store.update_index(self.key, self.candidate) {
+        if let Some(validation) = self.validation {
+            return self.cache.defer(self.key, self.candidate, validation);
+        }
+        self.cache.publish(self.key, self.candidate)
+    }
+}
+
+impl UnitCache {
+    fn publish(&self, key: LookupKey, candidate: Candidate) -> PublicationStatus {
+        let upload = self.persistence.as_ref().map(|_| candidate.clone());
+        if let Err(error) = self.store.update_index(key, candidate) {
             tracing::debug!(%error, "failed to publish cached compilation");
             return PublicationStatus::IndexError;
         }
-        let (Some(candidate), Some(tier)) = (upload, &self.cache.persistence) else {
+        let (Some(candidate), Some(tier)) = (upload, &self.persistence) else {
             return PublicationStatus::Local;
         };
-        if tier.schedule(self.key, &candidate).is_err() {
+        if tier.schedule(key, &candidate).is_err() {
             tracing::debug!("could not queue storage upload");
             PublicationStatus::QueueError
         } else {

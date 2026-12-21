@@ -1027,6 +1027,11 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             && dep.mode == CompileMode::Build
     }
 
+    /// Is rustc given only this producer's metadata for the dependency?
+    pub(crate) fn uses_metadata(&self, parent: &Unit, dep: &Unit) -> bool {
+        self.only_requires_rmeta(parent, dep) || dep.mode.is_check()
+    }
+
     /// Returns whether when `unit` is built whether it should emit metadata as
     /// well because some compilations rely on that.
     pub fn rmeta_required(&self, unit: &Unit) -> bool {
