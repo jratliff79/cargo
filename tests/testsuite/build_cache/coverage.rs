@@ -1736,3 +1736,28 @@ fn incremental_build_script_reuses_only_the_finished_binary() {
             .run();
     }
 }
+
+#[cfg(unix)]
+#[cargo_test]
+fn cancelled_parent_is_rechecked_after_local_restore() {
+    let make = |root| {
+        let p = fixture(
+            root,
+            r#"pub fn value()->u32 { include_str!("empty/../data").len() as u32 }"#,
+        );
+        p.change_file("leaf/src/data", "original");
+        std::fs::create_dir(p.root().join("leaf/src/empty")).unwrap();
+        p
+    };
+    check(&make("seed")).with_stderr_contains(LEAF).run();
+    for root in ["removed", "redirected"] {
+        let p = make(root);
+        check(&p).with_stderr_does_not_contain(LEAF).run();
+        let empty = p.root().join("leaf/src/empty");
+        std::fs::remove_dir(&empty).unwrap();
+        if root == "redirected" {
+            std::os::unix::fs::symlink(p.root().join("leaf/src"), &empty).unwrap();
+        }
+        check(&p).with_status(101).with_stderr_contains(LEAF).run();
+    }
+}

@@ -967,38 +967,13 @@ fn verified_input<'a>(
     relative: &Path,
     files: &'a BTreeMap<PathBuf, ContentHash>,
 ) -> Option<&'a ContentHash> {
-    use std::path::Component;
     if relative.to_str()?.contains(['\r', '\n', '\0']) {
         return None;
     }
     if let Some(digest) = files.get(relative) {
         return Some(digest);
     }
-    let mut resolved = PathBuf::new();
-    let mut parts = relative.components().peekable();
-    while let Some(component) = parts.next() {
-        match component {
-            Component::Normal(name) => {
-                resolved.push(name);
-                // Check every ancestor before descending. A symlink above
-                // a cancelled component must not redirect even a probe.
-                if parts.peek().is_some() && !root.join(&resolved).symlink_metadata().ok()?.is_dir()
-                {
-                    return None;
-                }
-            }
-            Component::CurDir => {}
-            Component::ParentDir if resolved.pop() => {}
-            _ => return None,
-        }
-    }
-    let digest = files.get(&resolved)?;
-    // The original traversal must succeed too (including execute access).
-    root.join(relative)
-        .metadata()
-        .ok()?
-        .is_file()
-        .then_some(digest)
+    files.get(&fingerprint::confined_file(root, relative)?)
 }
 
 /// Only the owning script's tree can be relocated, even when the

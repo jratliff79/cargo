@@ -427,6 +427,7 @@ use crate::workspace::Package;
 use crate::{CARGO_ENV, GlobalContext};
 
 pub use self::dep_info::Checksum;
+pub(crate) use self::dep_info::confined_file;
 pub use self::dep_info::parse_dep_info;
 pub use self::dep_info::parse_rustc_dep_info;
 pub use self::dep_info::translate_dep_info;
