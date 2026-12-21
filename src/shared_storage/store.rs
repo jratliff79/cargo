@@ -624,16 +624,47 @@ pub(super) fn file_hash(path: &Path) -> io::Result<ContentHash> {
 fn check_executable(path: &Path) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     let file = File::open(path)?;
-    // A concurrent fork may still hold an inherited writable descriptor.
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) } == -1 {
-        return Err(io::Error::last_os_error());
+    // Concurrent forks can briefly retain our old write descriptor until
+    // exec closes it. Retry only contention and never install an executable
+    // without obtaining the lease. Bound the backoff to 32 ms in total.
+    let mut delay = 125;
+    loop {
+        // SAFETY: the read descriptor remains live for the entire call.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) } != -1 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::WouldBlock || delay > 16_000 {
+            return Err(error);
+        }
+        std::thread::sleep(std::time::Duration::from_micros(delay));
+        delay *= 2;
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn executable_waits_for_a_transient_inherited_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("executable");
+        let writer = File::create(&path).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                drop(writer);
+            });
+            check_executable(&path).unwrap();
+        });
+        let _busy = File::options().write(true).open(&path).unwrap();
+        assert_eq!(
+            check_executable(&path).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
 
     fn candidate(condition: u8, output: u8) -> Candidate {
         Candidate {
