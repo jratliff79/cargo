@@ -489,3 +489,173 @@ fn package_without_sharing() {
     build("local macro", Some("probe"), Reuse::Local);
     build("local helper", Some("helper"), Reuse::Local);
 }
+
+/// Neither observation nor the environment check finds a name that a macro
+/// computes. Only a rebuild with another environment does.
+#[cargo_test]
+fn verification_rejects_a_stale_expansion() {
+    const BODY: &str = r#"
+        let name = ["PROBE", "LIMIT"].join("_");
+        std::env::var(name).map_or(0, |value| value.parse().unwrap())
+    "#;
+    let build = |root: &str, limit: &str| {
+        let p = worktree(root, BODY);
+        let mut cmd = cargo(&p, "build");
+        cmd.env("PROBE_LIMIT", limit);
+        (p, cmd)
+    };
+    let (_, mut cmd) = build("producer", "42");
+    cmd.run();
+    // This documents the limit of the other checks.
+    let (stale, mut cmd) = build("stale", "17");
+    cmd.with_stderr_does_not_contain(CONSUMER).run();
+    assert_value(&stale, 42);
+
+    let (verified, mut cmd) = build("verified", "17");
+    cmd.args(&["--config", "build-cache.verify='macros'"])
+        .with_stderr_contains(
+            "[WARNING] a cached result of `consumer v0.1.0 ([ROOT]/verified/consumer)` \
+             differs from a rebuild",
+        )
+        .with_stderr_contains("[..]can affect these macros: probe@0.1.0")
+        .with_stderr_contains(CONSUMER)
+        .with_stderr_contains(
+            "[..]Verified restored macro expansions: 0 equal, 1 different, 0 not comparable",
+        )
+        .run();
+    assert_value(&verified, 17);
+}
+
+#[cargo_test]
+fn verification_finds_dependence_on_the_location() {
+    const BODY: &str = r#"std::env::var("CARGO_MANIFEST_DIR").unwrap().len() as u32"#;
+    build_twice(BODY, |_, _| {}, Reuse::Shared);
+    let p = worktree("a longer name", BODY);
+    cargo(&p, "build")
+        .args(&["--config", "build-cache.verify='macros'"])
+        .with_stderr_contains(CONSUMER)
+        .with_stderr_contains(
+            "[..]Verified restored macro expansions: 0 equal, 1 different, 0 not comparable",
+        )
+        .run();
+    assert_value(&p, p.root().join("consumer").as_os_str().len() as u32);
+}
+
+/// Inputs that the request covers do not count as a difference.
+#[cargo_test]
+fn verification_accepts_covered_inputs() {
+    const BODY: &str = r#"
+        let root = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let path = std::path::Path::new(&root).join("limit");
+        let limit: u32 = std::fs::read_to_string(path).unwrap().parse().unwrap();
+        limit + std::env::var("PROBE_LIMIT").unwrap().parse::<u32>().unwrap()
+    "#;
+    for (root, incremental) in [
+        ("producer", "0"),
+        ("other", "0"),
+        ("incremental producer", "1"),
+        ("incremental other", "1"),
+    ] {
+        let p = worktree(root, BODY);
+        p.change_file("consumer/limit", "40");
+        p.change_file("consumer/build.rs", "fn main() { probe::value!(); }");
+        let manifest = p.read_file("consumer/Cargo.toml");
+        p.change_file(
+            "consumer/Cargo.toml",
+            &format!("{manifest}\n[build-dependencies]\nprobe = {{ path = \"../probe\" }}\n"),
+        );
+        // The compiler reports this variable in dep-info.
+        p.change_file(
+            "consumer/src/lib.rs",
+            r#"pub fn value() -> u32 { probe::value!() + env!("AMBIENT").len() as u32 }"#,
+        );
+        let mut cmd = cargo(&p, "build");
+        cmd.env("PROBE_LIMIT", "1")
+            .env("AMBIENT", "x")
+            .env("CARGO_INCREMENTAL", incremental)
+            .args(&["--config", "build-cache.verify='macros'"]);
+        match root {
+            "other" => cmd
+                .with_stderr_does_not_contain(CONSUMER)
+                .with_stderr_does_not_contain(SCRIPT)
+                .with_stderr_contains(
+                    "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
+                ),
+            // The partitioning of the build script can differ.
+            "incremental other" => cmd
+                .with_stderr_does_not_contain(CONSUMER)
+                .with_stderr_does_not_contain(SCRIPT)
+                .with_stderr_contains(
+                    "[..]Verified restored macro expansions: 1 equal, 0 different, 1 not comparable",
+                ),
+            _ => cmd.with_stderr_contains(
+                "[WARNING] `build-cache.verify` had no restored macro expansions to compare",
+            ),
+        };
+        cmd.run();
+        assert_value(&p, 42);
+    }
+}
+
+/// Cargo maps the sources of a registry package through their parent
+/// directory, which also covers the macros that its dependencies declare. A
+/// failure elsewhere in the build does not hide the summary.
+#[cargo_test]
+fn verification_of_a_registry_package() {
+    Package::new("derive", "1.0.0")
+        .edition("2021")
+        .proc_macro(true)
+        .file(
+            "src/lib.rs",
+            r#"
+            #[proc_macro]
+            pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+                "42".parse().unwrap()
+            }
+            "#,
+        )
+        .publish();
+    Package::new("rules", "1.0.0")
+        .file(
+            "src/lib.rs",
+            r#"
+            #[macro_export]
+            macro_rules! function {
+                ($name:ident) => { pub fn $name() -> String { format!("{:#x}", 1) } };
+            }
+            "#,
+        )
+        .publish();
+    Package::new("expander", "1.0.0")
+        .edition("2021")
+        .dep("derive", "1.0.0")
+        .dep("rules", "1.0.0")
+        .file(
+            "src/lib.rs",
+            r#"
+            #[derive(Debug)] pub struct Value(pub u32);
+            rules::function!(text);
+            #[inline] pub fn value<T>(_: T) -> u32 { derive::value!() }
+            "#,
+        )
+        .publish();
+    let build = |root: &str, source: &str| {
+        let p = worktree(root, "0");
+        p.change_file(
+            "consumer/Cargo.toml",
+            &p.read_file("consumer/Cargo.toml")
+                .replace(r#"probe = { path = "../probe" }"#, r#"expander = "1.0.0""#),
+        );
+        p.change_file("consumer/src/lib.rs", source);
+        cargo(&p, "build")
+    };
+    build("producer", "pub fn value() -> u32 { expander::value(0) }").run();
+    build("other", "pub fn value() -> u32 { missing() }")
+        .args(&["--config", "build-cache.verify='macros'"])
+        .with_status(101)
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name expander [..]")
+        .with_stderr_contains(
+            "[..]Verified restored macro expansions: 1 equal, 0 different, 0 not comparable",
+        )
+        .run();
+}

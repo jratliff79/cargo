@@ -32,6 +32,13 @@ impl Macros {
         }
     }
 
+    pub(super) fn names(&self) -> Vec<String> {
+        self.packages
+            .iter()
+            .map(|id| format!("{}@{}", id.name(), id.version()))
+            .collect()
+    }
+
     pub(super) fn libraries(&self) -> impl Iterator<Item = &Path> {
         self.libraries.iter().map(PathBuf::as_path)
     }
@@ -120,9 +127,7 @@ impl Request {
             return Ok(());
         }
         let withheld = |input| Withheld {
-            macros: (macros.packages.iter())
-                .map(|id| format!("{}@{}", id.name(), id.version()))
-                .collect(),
+            macros: macros.names(),
             input,
         };
         let accesses = match observation {

@@ -18,6 +18,20 @@ use cargo_util::{ProcessBuilder, paths};
 
 use super::{ContentHash, KeyHasher, Recipe};
 
+/// Variables that the compiler reads without listing them in dep-info.
+pub(super) const COMPILER_ENVIRONMENT: [&str; 10] = [
+    "RUSTC_BOOTSTRAP",
+    "SOURCE_DATE_EPOCH",
+    "MACOSX_DEPLOYMENT_TARGET",
+    "IPHONEOS_DEPLOYMENT_TARGET",
+    "TVOS_DEPLOYMENT_TARGET",
+    "WATCHOS_DEPLOYMENT_TARGET",
+    "XROS_DEPLOYMENT_TARGET",
+    "SDKROOT",
+    "DEVELOPER_DIR",
+    "RUSTC_FORCE_UNSTABLE",
+];
+
 /// Names searched for in libraries during this build.
 #[derive(Default)]
 pub(super) struct Mentions {
@@ -89,9 +103,24 @@ impl Recipe {
         hash: &mut KeyHasher,
         cmd: &ProcessBuilder,
     ) -> Option<()> {
+        for name in self.mentioned_environment(cmd)? {
+            // The name can be set for Cargo and removed for the compiler.
+            let Some(value) = cmd.get_env(name.to_str()?) else {
+                continue;
+            };
+            hash.field("macro-env", name.as_encoded_bytes());
+            let (root, value) = self.relocate(&value);
+            hash.field(root, value.as_encoded_bytes());
+        }
+        Some(())
+    }
+
+    /// Return the names of variables that occur in macros but not in the
+    /// standard library.
+    pub(super) fn mentioned_environment(&self, cmd: &ProcessBuilder) -> Option<BTreeSet<OsString>> {
         let macros = self.dependencies.macros();
         if macros.is_empty() {
-            return Some(());
+            return Some(BTreeSet::new());
         }
         let digest = |path: &Path| {
             let storage = &self.cache.store.layout.root;
@@ -114,16 +143,7 @@ impl Recipe {
         for path in macros.libraries() {
             mentioned.append(&mut self.cache.mentions.find(path, digest(path)?, &names)?);
         }
-        for name in mentioned {
-            // The name can be set for Cargo and removed for the compiler.
-            let Some(value) = cmd.get_env(name.to_str()?) else {
-                continue;
-            };
-            hash.field("macro-env", name.as_encoded_bytes());
-            let (root, value) = self.relocate(&value);
-            hash.field(root, value.as_encoded_bytes());
-        }
-        Some(())
+        Some(mentioned)
     }
 
     /// Cargo describes locations of this worktree in variables such as

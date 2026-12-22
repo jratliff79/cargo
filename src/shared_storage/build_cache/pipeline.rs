@@ -184,6 +184,7 @@ mod tests {
             artifacts: Default::default(),
             mentions: Default::default(),
             inherited: Default::default(),
+            verification: None,
         });
         (
             dir,

@@ -2434,8 +2434,9 @@ first input that was not covered.
 Observation prevents mistakes. It does not contain a malicious macro. Cargo
 cannot detect a macro that reads a variable with a name it computes, lists
 the whole environment, or depends on the clock, a random number or the
-location of the package. Disable
-[sharing](#keeping-the-results-of-a-package-local) for such a macro.
+location of the package. [Compare the expansions](#verifying-macro-expansions)
+to find such a macro, and disable
+[sharing](#keeping-the-results-of-a-package-local) for it.
 
 The registry source path normally affects the result. To make results portable
 across registry directories, consider setting
@@ -2692,6 +2693,27 @@ For example, group compiler and script time by package and target kind:
 ```console
 $ sed -n 's/^.*build-cache-unit-v1 //p' producer.log | jq -s 'group_by(.identity.package,.identity.kind) | map({package: .[0].identity.package, kind: .[0].identity.kind, command_us: map(.timings.command_us) | add}) | sort_by(.command_us) | reverse'
 ```
+
+### Verifying macro expansions
+
+To check the results that Cargo restores for macro consumers, build into an
+empty target directory with `build-cache.verify` set to `"macros"`:
+
+```console
+$ cargo +nightly build -Zbuild-cache --config 'build-cache.verify="macros"' --target-dir verify
+```
+
+Cargo compiles a copy of each restored package in a temporary directory,
+without the environment variables that the request does not contain. It
+compares the metadata, which covers all code of a library, or the finished
+executable. If the results differ, Cargo names the macros and compiles the
+package normally. It does not share the new result. The last line counts the
+results that were equal, different or not comparable. An incremental build
+script and a package that does not compile at another path are not comparable.
+
+This takes longer than a build without a cache. Use it occasionally, for
+example in a scheduled job or after adding a macro. A macro that depends on
+the clock or a random number can still produce equal results by chance.
 
 ### Keeping the results of a package local
 

@@ -655,6 +655,7 @@ fn rustc(
     use crate::shared_storage::build_cache::{
         Bypass, Capture, Restore,
         report::{Decision, Miss, PublicationStatus, timer},
+        verify::Comparison,
     };
     let mut cache_recipe = if sbom.is_none() {
         crate::shared_storage::build_cache::Recipe::prepare(build_runner, unit)
@@ -751,13 +752,19 @@ fn rustc(
         // An edit during the last input check must be newer than the
         // dep-info timestamp, just like an edit while rustc is running.
         let timestamp = paths::set_invocation_time(&timestamp_file)?;
-        if let Some(request) = &request {
+        if let Some(restorable) = &request {
             let _restore = state
                 .measurement
                 .as_ref()
                 .map(|r| timer(&r.timings.restore_us));
-            let staged = request.stage(&rustc, &rustc_dep_info_loc);
+            let staged = restorable.stage(&rustc, &rustc_dep_info_loc);
             let miss = match staged {
+                Ok(Restore::Staged(staged))
+                    if restorable.verify(&rustc, package_id, &staged)
+                        == Some(Comparison::Different) =>
+                {
+                    Miss::RebuildDiffers
+                }
                 Ok(Restore::Staged(staged)) => {
                     if let Some(report) = &state.measurement {
                         report.entry.set(Some(staged.entry));
@@ -775,7 +782,7 @@ fn rustc(
                             &mut output_options,
                         )?;
                     }
-                    request.outcomes().hit(state.measurement.as_deref());
+                    restorable.outcomes().hit(state.measurement.as_deref());
                     tracing::trace!(%package_id, "restored cached compilation");
                     return Ok(());
                 }
@@ -785,7 +792,13 @@ fn rustc(
                     Miss::StageError
                 }
             };
-            request.outcomes().miss(state.measurement.as_deref(), miss);
+            restorable
+                .outcomes()
+                .miss(state.measurement.as_deref(), miss);
+            if matches!(miss, Miss::RebuildDiffers) {
+                // Another worktree must not receive this result either.
+                request = None;
+            }
         }
         let projection = match request.as_ref().map(|r| r.project(&rustc)).transpose() {
             Ok(projection) => projection.flatten(),

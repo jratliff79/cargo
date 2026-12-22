@@ -9,7 +9,9 @@ use super::*;
 pub(crate) struct Staged {
     pub(crate) entry: ContentHash,
     pub(crate) bytes: u64,
-    dir: TempDir,
+    /// Variables that the compiler reported in dep-info.
+    pub(super) environment: BTreeSet<String>,
+    pub(super) dir: TempDir,
     raw: PathBuf,
     message: Option<String>,
 }
@@ -88,6 +90,7 @@ impl Request {
         Ok(Restore::Staged(Staged {
             entry,
             bytes,
+            environment: manifest.env.iter().map(|env| env.name.clone()).collect(),
             dir,
             raw,
             message: manifest.diagnostics.message()?,

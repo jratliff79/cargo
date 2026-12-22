@@ -414,7 +414,11 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         // errors and before a caller can replace the process with a binary.
         let cache = self.unit_cache.clone();
         let gctx = self.bcx.gctx;
-        let result = self.compile(&exec)?;
+        let result = self.compile(&exec);
+        if let Some(cache) = &cache {
+            cache.report_verification(gctx)?;
+        }
+        let result = result?;
         if let Some(cache) = cache {
             cache.finish(gctx)?;
         }

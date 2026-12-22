@@ -19,6 +19,7 @@ pub(crate) mod script;
 mod sharing;
 mod stage;
 mod toolchain;
+pub(crate) mod verify;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -95,6 +96,7 @@ pub(crate) struct UnitCache {
     mentions: environment::Mentions,
     /// The variables that a compiler inherits from Cargo.
     inherited: Arc<Env>,
+    verification: Option<verify::Verification>,
 }
 
 impl Drop for UnitCache {
@@ -135,7 +137,16 @@ impl UnitCache {
             artifacts: dependencies::Artifacts::default(),
             mentions: environment::Mentions::default(),
             inherited: gctx.env_snapshot(),
+            verification: verify::Verification::new(gctx)?,
         }))
+    }
+
+    /// Report the comparisons of a build, including one that failed.
+    pub(crate) fn report_verification(&self, gctx: &GlobalContext) -> CargoResult<()> {
+        match &self.verification {
+            Some(verification) => verification.summarize(gctx),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn finish(&self, gctx: &GlobalContext) -> CargoResult<()> {
@@ -782,18 +793,7 @@ impl Recipe {
         }
         let linker = hash.checkpoint();
         // Other environment reads are reported in dep-info by env!/option_env!.
-        for key in [
-            "RUSTC_BOOTSTRAP",
-            "SOURCE_DATE_EPOCH",
-            "MACOSX_DEPLOYMENT_TARGET",
-            "IPHONEOS_DEPLOYMENT_TARGET",
-            "TVOS_DEPLOYMENT_TARGET",
-            "WATCHOS_DEPLOYMENT_TARGET",
-            "XROS_DEPLOYMENT_TARGET",
-            "SDKROOT",
-            "DEVELOPER_DIR",
-            "RUSTC_FORCE_UNSTABLE",
-        ] {
+        for key in environment::COMPILER_ENVIRONMENT {
             let value = cmd.get_env(key);
             hash.opt_str_field(
                 "env",
