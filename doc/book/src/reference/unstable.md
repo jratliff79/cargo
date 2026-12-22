@@ -2687,14 +2687,22 @@ For example, group compiler and script time by package and target kind:
 $ sed -n 's/^.*build-cache-unit-v1 //p' producer.log | jq -s 'group_by(.identity.package,.identity.kind) | map({package: .[0].identity.package, kind: .[0].identity.kind, command_us: map(.timings.command_us) | add}) | sort_by(.command_us) | reverse'
 ```
 
-For packages that cost less to compile than to verify and transfer, set
-`storage.build-cache-exclude` to a list of exact package names. For example,
-`cargo build -Zbuild-cache --config 'storage.build-cache-exclude=["tiny"]'`
-skips compilation caching and script replay for every version of `tiny`.
-This also takes precedence over explicit script trust. Cargo still checks
-local freshness and can reuse other packages. Removing the setting makes
-existing entries eligible again. Compare clean builds with the same inputs
-and a primed cache before choosing exclusions.
+To keep the results of a package in each worktree, disable sharing in the
+`Cargo.toml` at the root of the workspace:
+
+```toml
+[workspace.build-cache.package.tiny]
+share = false
+```
+
+This applies to every version of `tiny`, also if it is a dependency. It
+skips compilation caching and script replay, and takes precedence over
+explicit script trust. If a procedural macro contains the package, Cargo
+also compiles every package that can expand the macro. Use the setting for
+a macro with inputs that Cargo cannot detect, or for a package that costs
+less to compile than to verify and transfer. Cargo still checks local
+freshness and can reuse other packages. Removing the setting makes existing
+entries eligible again.
 
 ### Trusting a deterministic build script
 

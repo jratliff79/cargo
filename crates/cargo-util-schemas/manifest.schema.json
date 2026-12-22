@@ -1152,6 +1152,16 @@
             }
           ]
         },
+        "build-cache": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TomlBuildCache"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "package": {
           "anyOf": [
             {
@@ -1182,6 +1192,33 @@
               "$ref": "#/$defs/TomlLint"
             }
           }
+        }
+      }
+    },
+    "TomlBuildCache": {
+      "description": "How the workspace uses the shared build cache.",
+      "type": "object",
+      "properties": {
+        "package": {
+          "description": "Settings for individual packages, including dependencies.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "$ref": "#/$defs/TomlBuildCachePackage"
+          }
+        }
+      }
+    },
+    "TomlBuildCachePackage": {
+      "type": "object",
+      "properties": {
+        "share": {
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       }
     },

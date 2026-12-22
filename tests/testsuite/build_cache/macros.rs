@@ -451,3 +451,42 @@ fn report_names_the_input() {
     assert!(!output.contains("private"));
     assert!(!output.contains("probe"));
 }
+
+/// The policy for a library extends to macros that contain it.
+#[cargo_test]
+fn package_without_sharing() {
+    let build = |root: &str, package: Option<&str>, reuse: Reuse| {
+        let p = worktree(root, "helper::VALUE");
+        p.change_file(
+            "helper/Cargo.toml",
+            r#"
+            [package]
+            name = "helper"
+            version = "0.1.0"
+            edition = "2021"
+            "#,
+        );
+        p.change_file("helper/src/lib.rs", "pub const VALUE: u32 = 42;");
+        let manifest = p.read_file("probe/Cargo.toml");
+        p.change_file(
+            "probe/Cargo.toml",
+            &format!("{manifest}\n[dependencies]\nhelper = {{ path = \"../helper\" }}\n"),
+        );
+        if let Some(package) = package {
+            let manifest = p.read_file("Cargo.toml");
+            p.change_file(
+                "Cargo.toml",
+                &format!("{manifest}\n[workspace.build-cache.package.{package}]\nshare = false\n"),
+            );
+        }
+        let mut cmd = cargo(&p, "build");
+        expect(&mut cmd, CONSUMER, reuse);
+        cmd.run();
+        assert_value(&p, 42);
+    };
+    build("producer", None, Reuse::Local);
+    build("shared", None, Reuse::Shared);
+    build("local consumer", Some("consumer"), Reuse::Local);
+    build("local macro", Some("probe"), Reuse::Local);
+    build("local helper", Some("helper"), Reuse::Local);
+}

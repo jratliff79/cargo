@@ -57,6 +57,7 @@ use crate::ops::resolve::{SpecsAndResolvedFeatures, WorkspaceResolve};
 use crate::resolver::features::{self, CliFeatures, FeaturesFor};
 use crate::resolver::{ForceAllTargets, HasDevUnits, Resolve};
 use crate::util::BuildLogger;
+use crate::util::closest_msg;
 use crate::util::interning::InternedString;
 use crate::util::log_message::LogMessage;
 use crate::util::machine_message;
@@ -420,6 +421,9 @@ pub fn create_bcx<'a, 'gctx>(
         &mut gctx.shell(),
         workspace_resolve.as_ref().unwrap_or(&resolve),
     )?;
+    if gctx.cli_unstable().build_cache {
+        validate_build_cache_packages(ws, workspace_resolve.as_ref().unwrap_or(&resolve))?;
+    }
 
     // If `--target` has not been specified, then the unit graph is built
     // assuming `--target $HOST` was specified. See
@@ -1280,4 +1284,26 @@ pub fn resolve_all_features(
     }
 
     features
+}
+
+/// Warn about packages in `workspace.build-cache` that the workspace does not use.
+fn validate_build_cache_packages(ws: &Workspace<'_>, resolve: &Resolve) -> CargoResult<()> {
+    let packages = ws
+        .root_maybe()
+        .build_cache()
+        .and_then(|cache| cache.package.as_ref());
+    for name in packages.into_iter().flat_map(|packages| packages.keys()) {
+        if resolve.iter().all(|id| id.name() != name.as_str()) {
+            let suggestion = closest_msg(
+                name.as_str(),
+                resolve.iter(),
+                |id| id.name().as_str(),
+                "package",
+            );
+            ws.gctx().shell().warn(format!(
+                "`workspace.build-cache.package.{name}` did not match any packages{suggestion}"
+            ))?;
+        }
+    }
+    Ok(())
 }

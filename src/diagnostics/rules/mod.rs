@@ -1,5 +1,6 @@
 mod blanket_hint_mostly_unused;
 mod deferred_parse_diagnostics;
+mod ignored_build_cache;
 mod im_a_teapot;
 mod manual_readme;
 mod min_opt_level_hint;
@@ -33,6 +34,9 @@ pub const PARSE_PASS_RULES: &[ParsePassRule<'static>] = &[
     },
     ParsePassRule::DiagnosticPackage {
         rule: min_opt_level_hint::diagnose_package,
+    },
+    ParsePassRule::DiagnosticWorkspace {
+        rule: ignored_build_cache::diagnose_workspace,
     },
     ParsePassRule::DiagnosticWorkspace {
         rule: mostly_unused_hint::diagnose_workspace,

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use cargo_util::collections::HashMap;
 use cargo_util_schemas::core::CrateType;
-use cargo_util_schemas::manifest::{Hints, TomlManifest, TomlProfiles};
+use cargo_util_schemas::manifest::{Hints, TomlBuildCache, TomlManifest, TomlProfiles};
 use cargo_util_schemas::manifest::{InheritableField, RustVersion, TomlPackage, VecStringOrBool};
 use semver::Version;
 use serde::Serialize;
@@ -731,6 +731,13 @@ impl Manifest {
     pub fn profiles(&self) -> Option<&TomlProfiles> {
         self.normalized_toml.profile.as_ref()
     }
+    pub fn build_cache(&self) -> Option<&TomlBuildCache> {
+        self.normalized_toml
+            .workspace
+            .as_ref()?
+            .build_cache
+            .as_ref()
+    }
     pub fn publish(&self) -> &Option<Vec<String>> {
         &self.publish
     }
@@ -896,6 +903,14 @@ impl VirtualManifest {
 
     pub fn profiles(&self) -> Option<&TomlProfiles> {
         self.normalized_toml.profile.as_ref()
+    }
+
+    pub fn build_cache(&self) -> Option<&TomlBuildCache> {
+        self.normalized_toml
+            .workspace
+            .as_ref()?
+            .build_cache
+            .as_ref()
     }
 
     pub fn warnings_mut(&mut self) -> &mut Warnings {

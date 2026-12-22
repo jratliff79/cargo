@@ -65,7 +65,7 @@ fn workspace_wrapper_only_excludes_members() {
 }
 
 #[cargo_test]
-fn package_exclusion_is_reversible_and_preserves_freshness() {
+fn sharing_policy_is_reversible_and_preserves_freshness() {
     Package::new("regdep", "0.1.0")
         .file("src/lib.rs", "pub fn value() -> u32 { 42 }")
         .publish();
@@ -75,24 +75,47 @@ fn package_exclusion_is_reversible_and_preserves_freshness() {
             .env("CARGO_LOG", "cargo::shared_storage::build_cache=trace");
         cmd
     };
-    let excluded = |p: &Project| {
-        let mut cmd = build(p);
-        cmd.arg("--config")
-            .arg(r#"storage.build-cache-exclude=["regdep"]"#);
-        cmd
-    };
     build(&app("seed")).run();
     let local = app("local");
-    excluded(&local)
+    let manifest = local.read_file("Cargo.toml");
+    local.change_file(
+        "Cargo.toml",
+        &format!("{manifest}\n[workspace.build-cache.package.regdep]\nshare = false\n"),
+    );
+    build(&local)
         .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
-        .with_stderr_contains("[..]reason=ExcludedPackage[..]")
+        .with_stderr_contains("[..]reason=SharingPolicy[..]")
         .with_stderr_contains("[..]compiler_hits=0 compiler_misses=0[..]")
         .run();
-    excluded(&local)
+    build(&local)
         .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name [..]")
         .run();
     build(&app("restored"))
         .with_stderr_contains("[..]compiler_hits=1 compiler_misses=0[..]")
+        .run();
+}
+
+#[cargo_test]
+fn sharing_policy_diagnostics() {
+    Package::new("regdep", "0.1.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 42 }")
+        .publish();
+    let p = app("policy");
+    let manifest = p.read_file("Cargo.toml");
+    p.change_file(
+        "Cargo.toml",
+        &format!("{manifest}\n[workspace.build-cache.package.regdeb]\nshare = false\n"),
+    );
+    p.cargo("check -Zbuild-cache")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .with_stderr_contains(
+            "[WARNING] `workspace.build-cache.package.regdeb` did not match any packages",
+        )
+        .with_stderr_contains("[HELP] a package with a similar name exists: `regdep`")
+        .run();
+    p.cargo("check")
+        .with_stderr_contains("[WARNING] ignoring `workspace.build-cache`")
+        .with_stderr_contains("  [..]= [HELP] pass `-Zbuild-cache` to enable it")
         .run();
 }
 

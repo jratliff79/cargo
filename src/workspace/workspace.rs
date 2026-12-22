@@ -9,7 +9,7 @@ use cargo_util::collections::{HashMap, HashSet, IndexSet};
 use cargo_util::paths;
 use cargo_util::paths::normalize_path;
 use cargo_util_schemas::manifest::RustVersion;
-use cargo_util_schemas::manifest::{TomlDependency, TomlManifest, TomlProfiles};
+use cargo_util_schemas::manifest::{TomlBuildCache, TomlDependency, TomlManifest, TomlProfiles};
 use cargo_util_terminal::report::Level;
 use glob::glob;
 use itertools::Itertools;
@@ -198,6 +198,13 @@ impl WorkspaceConfig {
 
 /// Intermediate configuration of a workspace root in a manifest.
 ///
+/// See [`Workspace::build_cache_sharing`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildCacheSharing {
+    Shared,
+    Local,
+}
+
 /// Knows the Workspace Root path, as well as `members` and `exclude` lists of path patterns, which
 /// together tell if some path is recognized as a member by this root or not.
 #[derive(Debug, Clone)]
@@ -451,6 +458,18 @@ impl<'gctx> Workspace<'gctx> {
 
     pub fn profiles(&self) -> Option<&TomlProfiles> {
         self.root_maybe().profiles()
+    }
+
+    /// Whether other worktrees can use the results of packages named `package`.
+    pub fn build_cache_sharing(&self, package: &str) -> BuildCacheSharing {
+        let share = self
+            .root_maybe()
+            .build_cache()
+            .and_then(|cache| cache.package.as_ref()?.get(package)?.share);
+        match share {
+            Some(false) => BuildCacheSharing::Local,
+            Some(true) | None => BuildCacheSharing::Shared,
+        }
     }
 
     /// Returns the root path of this workspace.
@@ -1936,6 +1955,13 @@ impl MaybePackage {
         match self {
             MaybePackage::Package(p) => p.manifest().profiles(),
             MaybePackage::Virtual(v) => v.profiles(),
+        }
+    }
+
+    pub fn build_cache(&self) -> Option<&TomlBuildCache> {
+        match self {
+            MaybePackage::Package(p) => p.manifest().build_cache(),
+            MaybePackage::Virtual(v) => v.build_cache(),
         }
     }
 

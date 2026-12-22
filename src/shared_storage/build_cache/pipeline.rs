@@ -173,7 +173,6 @@ mod tests {
             host_link_id: None,
             macro_id: None,
             generated_packages: Default::default(),
-            excluded: Default::default(),
             compilations: Default::default(),
             scripts: Default::default(),
             persistence: None,

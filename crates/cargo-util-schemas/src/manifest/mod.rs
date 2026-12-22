@@ -134,10 +134,28 @@ pub struct TomlWorkspace {
     )]
     pub metadata: Option<toml::Value>,
 
+    pub build_cache: Option<TomlBuildCache>,
+
     // Properties that can be inherited by members.
     pub package: Option<InheritablePackage>,
     pub dependencies: Option<BTreeMap<PackageName, TomlDependency>>,
     pub lints: Option<TomlLints>,
+}
+
+/// How the workspace uses the shared build cache.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
+pub struct TomlBuildCache {
+    /// Settings for individual packages, including dependencies.
+    pub package: Option<BTreeMap<PackageName, TomlBuildCachePackage>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
+pub struct TomlBuildCachePackage {
+    pub share: Option<bool>,
 }
 
 /// A group of fields that are inheritable by members of the workspace
