@@ -1346,6 +1346,48 @@ fn declared_generated_inputs_follow_the_receiving_worktree() {
     }
 }
 
+/// A check of a program doesn't link, so its generated code can move as well.
+#[cargo_test]
+fn check_of_a_program_with_generated_code() {
+    const APP: &str = "[RUNNING] [..]rustc --crate-name app [..]";
+    for (root, value) in [
+        ("producer", 42),
+        ("consumer", 42),
+        ("changed", 17),
+        ("untrusted", 42),
+    ] {
+        let p = fixture(root, SOURCE);
+        p.change_file(
+            "build.rs",
+            r#"
+            fn main() {
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::write(out.join("value.rs"), std::env::var("VALUE").unwrap()).unwrap();
+                println!("cargo::rerun-if-env-changed=VALUE");
+            }
+        "#,
+        );
+        p.change_file(
+            "src/main.rs",
+            r#"
+            const VALUE: u32 = include!(concat!(env!("OUT_DIR"), "/value.rs"));
+            fn main() { println!("{}", VALUE + mid::value()); }
+        "#,
+        );
+        let mut cmd = check(&p);
+        cmd.env("VALUE", value.to_string());
+        if root != "untrusted" {
+            cmd.env("CARGO_STORAGE_BUILD_CACHE_GENERATED", "app");
+        }
+        if root == "consumer" {
+            cmd.with_stderr_does_not_contain(APP);
+        } else {
+            cmd.with_stderr_contains(APP);
+        }
+        cmd.run();
+    }
+}
+
 #[cargo_test]
 fn generated_library_reuses_metadata_and_its_own_script_inputs() {
     for root in ["producer", "consumer", "edited"] {

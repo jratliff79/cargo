@@ -167,7 +167,8 @@ impl UnitCache {
     }
 
     fn generated_root(&self, runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<GeneratedRoot> {
-        if !unit.target.is_lib()
+        // A program only gets here for a check, which doesn't link it.
+        if !(unit.target.is_lib() || unit.target.is_bin())
             || unit.mode.is_rustc_test()
             || !matches!(unit.profile.trim_paths, TomlTrimPaths::All)
         {
