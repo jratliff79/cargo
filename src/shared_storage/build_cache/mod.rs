@@ -4,6 +4,7 @@
 
 mod components;
 mod dependencies;
+mod environment;
 #[cfg(target_os = "linux")]
 mod file_identity;
 pub(crate) mod lease;
@@ -38,6 +39,7 @@ use super::keys::{ContentHash, InputDigest, LookupKey, RootedPath};
 use super::store::{Candidate, CandidateEnv, CandidateFile, LoadedManifest, Store, StoredFile};
 use super::tier::Persistence;
 use crate::compiler::{BuildRunner, CompileMode, Unit, UnitIndex, fingerprint};
+use crate::config::Env;
 use crate::{CargoResult, GlobalContext};
 
 /// Count decisions only when the worker installs a result or commits to
@@ -90,6 +92,9 @@ pub(crate) struct UnitCache {
     admission: std::sync::RwLock<pipeline::Attempt>,
     pipeline: Mutex<pipeline::Pipeline>,
     artifacts: dependencies::Artifacts,
+    mentions: environment::Mentions,
+    /// The variables that a compiler inherits from Cargo.
+    inherited: Arc<Env>,
 }
 
 impl Drop for UnitCache {
@@ -134,6 +139,8 @@ impl UnitCache {
             admission: Default::default(),
             pipeline: Mutex::default(),
             artifacts: dependencies::Artifacts::default(),
+            mentions: environment::Mentions::default(),
+            inherited: gctx.env_snapshot(),
         }))
     }
 
@@ -809,6 +816,7 @@ impl Recipe {
                 },
             );
         }
+        self.hash_macro_environment(&mut hash, cmd)?;
         let environment = hash.checkpoint();
         for name in &self.outputs {
             hash.field("output", name.as_os_str().as_encoded_bytes());

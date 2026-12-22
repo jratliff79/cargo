@@ -1,7 +1,7 @@
 //! Fingerprint exactly the products visible to this invocation.
 //! Include indirect libraries that rustc can find on its dependency search path.
 
-use crate::compiler::{BuildScriptOutputs, UnitHash};
+use crate::compiler::{BuildScriptOutputs, CompileKind, UnitHash};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
@@ -177,6 +177,8 @@ impl Inputs {
             Consumption::Objects
         };
         let mut inputs = Self::empty(consumption);
+        let host = runner.bcx.target_data.info(CompileKind::Host);
+        inputs.macros = Macros::new(host.sysroot_target_libdir.clone());
         for dep in deps {
             // Upstream private script files aren't visible via an rmeta.
             // The consumer's own script and its actual compiler arguments

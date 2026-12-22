@@ -184,6 +184,8 @@ mod tests {
             pipeline: Default::default(),
             admission: Default::default(),
             artifacts: Default::default(),
+            mentions: Default::default(),
+            inherited: Default::default(),
         });
         (
             dir,

@@ -17,6 +17,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/rust-lang/cargo"
 
 [workspace.dependencies]
+aho-corasick = "1.1.4"
 annotate-snippets = { version = "0.12.18", features = ["simd"] }
 anstream = "1.0.0"
 anstyle = "1.0.14"
@@ -166,6 +167,7 @@ Cargo, a package manager for Rust.
 """
 
 [dependencies]
+aho-corasick.workspace = true
 anstream.workspace = true
 anstyle.workspace = true
 anstyle-progress.workspace = true

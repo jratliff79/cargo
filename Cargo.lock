@@ -350,6 +350,7 @@ dependencies = [
 name = "cargo"
 version = "0.103.0"
 dependencies = [
+ "aho-corasick",
  "annotate-snippets",
  "anstream",
  "anstyle",
