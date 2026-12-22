@@ -680,16 +680,11 @@ fn rustc(
         // previous build scripts, we include them in the rustc invocation.
         if let Some(build_scripts) = build_scripts {
             let script_outputs = build_script_outputs.lock().unwrap();
-            // Never project a script-supplied -L dependency= directory
-            // into a metadata view. It may contain independent libraries.
-            if cache_recipe.is_ok()
-                && build_scripts.to_link.iter().any(|(_, id)| {
-                    script_outputs
-                        .get(*id)
-                        .is_none_or(|output| !output.library_paths.is_empty())
-                })
+            if let Ok(recipe) = &mut cache_recipe
+                && let Err(reason) =
+                    recipe.add_search_paths(current_id, &build_scripts, &script_outputs)
             {
-                cache_recipe = Err(Bypass::NativeLinks);
+                cache_recipe = Err(reason);
             }
             add_native_deps(
                 &mut rustc,

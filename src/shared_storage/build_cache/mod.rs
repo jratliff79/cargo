@@ -11,6 +11,7 @@ pub(crate) mod lease;
 pub(crate) mod macros;
 #[cfg(target_os = "linux")]
 mod memo;
+mod native;
 mod options;
 mod pipeline;
 mod prefetch;
@@ -29,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::compiler::DiagnosticWidth;
+use crate::compiler::{BuildScriptOutputs, BuildScripts, DiagnosticWidth};
 use cargo_util::collections::HashSet;
 use cargo_util::{Observation, ProcessBuilder, paths};
 use cargo_util_schemas::core::CrateType;
@@ -42,7 +43,7 @@ use super::store::{Candidate, CandidateEnv, CandidateFile, LoadedManifest, Store
 use super::tier::Persistence;
 use crate::compiler::{BuildRunner, CompileMode, Unit, UnitIndex, fingerprint};
 use crate::config::Env;
-use crate::workspace::BuildCacheSharing;
+use crate::workspace::{BuildCacheSharing, PackageId};
 use crate::{CargoResult, GlobalContext};
 
 /// Count decisions only when the worker installs a result or commits to
@@ -748,6 +749,26 @@ impl Recipe {
         })
     }
 
+    /// Cover the search paths that build scripts add to the command.
+    pub(crate) fn add_search_paths(
+        &mut self,
+        package: PackageId,
+        build_scripts: &BuildScripts,
+        outputs: &BuildScriptOutputs,
+    ) -> Result<(), Bypass> {
+        for (producer, metadata) in &build_scripts.to_link {
+            let output = outputs.get(*metadata).ok_or(Bypass::NativeLinks)?;
+            for path in &output.library_paths {
+                // The package itself also selects the libraries to link.
+                if *producer == package {
+                    return Err(Bypass::NativeLinks);
+                }
+                (self.dependencies.native).insert(path, self.product, &self.build)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn request(
         mut self,
         cmd: &ProcessBuilder,
@@ -918,7 +939,13 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
                     .as_encoded_bytes(),
             );
         } else if value == "-L" {
-            let path = Path::new(args.next()?.to_str()?.strip_prefix("dependency=")?);
+            let path = args.next()?.to_str()?;
+            if let Some(path) = path.strip_prefix("native=") {
+                let identity = recipe.dependencies.native.identity(Path::new(path))?;
+                hash.field("native", identity.as_os_str().as_encoded_bytes());
+                continue;
+            }
+            let path = Path::new(path.strip_prefix("dependency=")?);
             hash.field(
                 "dependency",
                 path.strip_prefix(&recipe.build)

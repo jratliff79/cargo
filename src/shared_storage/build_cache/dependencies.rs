@@ -12,6 +12,7 @@ use cargo_util::ProcessBuilder;
 use cargo_util_schemas::core::CrateType;
 
 use super::macros::Macros;
+use super::native;
 use super::{
     BuildRunner, CompileMode, ContentHash, KeyHasher, Product, Unit, UnitCache, UnitIndex,
     file_digest, snapshot,
@@ -86,6 +87,8 @@ pub(super) struct Inputs {
     script_outputs: BTreeSet<PathBuf>,
     artifacts: BTreeMap<PathBuf, PathBuf>,
     generated: BTreeMap<PathBuf, Generated>,
+    /// Known only after the build scripts of dependencies have run.
+    pub(super) native: native::Directories,
 }
 
 pub(super) struct Snapshot {
@@ -154,6 +157,7 @@ impl Inputs {
             script_outputs: BTreeSet::new(),
             artifacts: BTreeMap::new(),
             generated: BTreeMap::new(),
+            native: native::Directories::default(),
         }
     }
 
@@ -337,10 +341,11 @@ impl Inputs {
                 if args[index - 1] != "-L" {
                     continue;
                 }
-                let Some(source) = args[index]
-                    .to_str()
-                    .and_then(|arg| arg.strip_prefix("dependency="))
-                else {
+                let path = args[index].to_str().unwrap_or_default();
+                if path.starts_with("native=") {
+                    continue;
+                }
+                let Some(source) = path.strip_prefix("dependency=") else {
                     return Err(std::io::ErrorKind::InvalidInput.into());
                 };
                 let view = dir.path().join(index.to_string());
@@ -394,6 +399,7 @@ impl Inputs {
                 files.insert(relative.join(path), digest);
             }
         }
+        self.native.hash_contents(&mut hash)?;
         Some(Snapshot {
             digest: hash.finish_hash(),
             generated: files,
@@ -503,6 +509,7 @@ mod tests {
             mutable_sources: BTreeSet::new(),
             script_outputs: BTreeSet::new(),
             generated: BTreeMap::new(),
+            native: native::Directories::default(),
             artifacts: BTreeMap::from([(metadata, PathBuf::from("producer/libdep.rmeta"))]),
         };
         let mut cmd = ProcessBuilder::new("rustc");

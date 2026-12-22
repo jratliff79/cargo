@@ -2338,6 +2338,15 @@ the same order. It keeps full dependency archives for links. It checks the
 consumer's own script directives and generated files. An upstream library's
 private generated files do not affect a metadata-only consumer.
 
+A library or metadata check can depend on a package whose build script adds a
+native library directory with `cargo::rustc-link-search=native=PATH`. rustc
+does not read this directory to emit metadata. To compile an rlib, it can copy
+a native library from there, so Cargo also compares the contents of the
+directory and requires it to be inside the build directory. Search paths of
+any other kind, including those without a `KIND=` prefix, can contain Rust
+libraries and prevent reuse. The package that adds the directory is always
+compiled in the worktree.
+
 A consumer can restore or compile as soon as its metadata is ready. If it
 finishes before a producer, its candidate remains private until the producers
 succeed and Cargo verifies the inputs again. A failed producer or a retry
