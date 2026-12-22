@@ -72,9 +72,9 @@ repository, or with `health` to check its integrity.
 
 | Setting | Effect |
 | --- | --- |
-| `CARGO_PROFILE_DEV_TRIM_PATHS=all` | Share the crates of a workspace, not only its dependencies. The shell sets this. |
+| `CARGO_PROFILE_DEV_TRIM_PATHS=all` | Share the crates of a workspace and its path dependencies, not only registry crates. The shell sets this. |
 | `CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID=<id>` | Share procedural macros and compiled build scripts. The value must change with the native compiler, linker and libraries. |
-| `CARGO_STORAGE_BUILD_CACHE_GENERATED=<packages>` | Share workspace packages that include code from `OUT_DIR`. |
+| `CARGO_STORAGE_BUILD_CACHE_GENERATED=<packages>` | Share local packages that include code from `OUT_DIR`. |
 | `share = false` in `[workspace.build-cache.package.<name>]` | Never share this package. |
 | `CARGO_STORAGE_PROVIDER=` | Build without Casita. |
 

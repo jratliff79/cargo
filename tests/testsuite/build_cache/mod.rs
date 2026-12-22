@@ -8,6 +8,7 @@ mod ipc;
 mod macros;
 #[cfg(unix)]
 mod native;
+mod outside;
 #[cfg(unix)]
 mod provider;
 mod scripts;

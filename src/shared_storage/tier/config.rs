@@ -52,11 +52,11 @@ pub(crate) fn host_link_id(gctx: &GlobalContext) -> CargoResult<Option<String>> 
     identity(gctx, "build-cache-host-link-id")
 }
 
-/// Workspace names are intentionally separate from audited registry trees.
-/// A registry package shadowing a member name must never inherit its grant.
+/// Names of path packages are intentionally separate from audited registry
+/// trees. A registry package with the same name must never inherit the grant.
 #[derive(Default)]
 pub(crate) struct GeneratedPackages {
-    pub(crate) workspace: std::collections::BTreeSet<String>,
+    pub(crate) local: std::collections::BTreeSet<String>,
     pub(crate) registry: std::collections::BTreeSet<(String, super::ContentHash)>,
 }
 
@@ -77,7 +77,7 @@ pub(crate) fn generated_packages(gctx: &GlobalContext) -> CargoResult<GeneratedP
                     .registry
                     .insert((name.to_owned(), super::ContentHash::from_hex(pin)?));
             } else {
-                packages.workspace.insert(name.to_owned());
+                packages.local.insert(name.to_owned());
             }
         }
     }

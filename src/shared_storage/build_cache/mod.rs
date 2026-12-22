@@ -190,11 +190,11 @@ impl UnitCache {
                 name,
                 checksum: unit.pkg.summary().checksum()?.to_owned(),
             })
-        } else if runner.bcx.ws.is_member(&unit.pkg)
+        } else if unit.pkg.package_id().source_id().is_path()
             && !unit.target.proc_macro()
-            && self.generated_packages.workspace.contains(&name)
+            && self.generated_packages.local.contains(&name)
         {
-            Some(GeneratedRoot::Workspace(path))
+            Some(GeneratedRoot::Local(path))
         } else {
             None
         }
@@ -461,9 +461,7 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
             _ => return Err(Bypass::UntrimmedPaths),
         }
         let root = unit.pkg.root();
-        let relative = root
-            .strip_prefix(bcx.ws.root())
-            .map_err(|_| Bypass::PackageLayout)?;
+        let member = root.strip_prefix(bcx.ws.root()).ok();
         // Only omit actual output directories, never a common ancestor.
         // A compiler read below one cannot be published because dep-info
         // must resolve every file to a digest in the package snapshot.
@@ -476,10 +474,26 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
                 excluded.push(path);
             }
         }
-        let mut key = KeyHasher::new("cargo-workspace-library-v1");
+        let mut key = if member.is_some() {
+            KeyHasher::new("cargo-workspace-library-v1")
+        } else {
+            // Another workspace can build the package in its own directory.
+            for path in cache_directories(root).ok_or(Bypass::PackageLayout)? {
+                if product.links_host_tool() {
+                    return Err(Bypass::PackageLayout);
+                }
+                if !excluded.contains(&path) {
+                    excluded.push(path);
+                }
+            }
+            KeyHasher::new("cargo-path-library-v1")
+        };
         key.str_field("name", &id.name());
         key.str_field("version", &id.version().to_string());
-        key.field("package", relative.as_os_str().as_encoded_bytes());
+        // Cargo identifies a package outside by its name and version alone.
+        if let Some(relative) = member {
+            key.field("package", relative.as_os_str().as_encoded_bytes());
+        }
         for path in &excluded {
             key.field("excluded", path.file_name().unwrap().as_encoded_bytes());
         }
@@ -610,7 +624,7 @@ impl Product {
 }
 
 enum GeneratedRoot {
-    Workspace(PathBuf),
+    Local(PathBuf),
     Registry {
         path: PathBuf,
         name: String,
@@ -627,7 +641,10 @@ pub(crate) struct Recipe {
     cache: Arc<UnitCache>,
     key: LookupKey,
     package: PathBuf,
+    /// The location of the package without links, which rustc can record.
+    resolved_package: PathBuf,
     checkout: Option<PathBuf>,
+    /// The workspace, or the package itself if it is outside.
     cwd: PathBuf,
     dependencies: dependencies::Inputs,
     /// The package's own script output, if the user permits relocation.
@@ -703,7 +720,13 @@ impl Recipe {
             return None;
         }
         let (source, cwd) = crate::util::path_args(runner.bcx.ws, unit);
-        if unit.is_local() && cwd != runner.bcx.ws.root() {
+        let workspace = runner.bcx.ws.root();
+        let base = if unit.pkg.root().starts_with(workspace) {
+            workspace
+        } else {
+            unit.pkg.root()
+        };
+        if unit.is_local() && cwd != base {
             return None;
         }
         // A Git package may be nested below the checkout. Resolve
@@ -734,6 +757,7 @@ impl Recipe {
             outputs,
             key,
             package: unit.pkg.root().to_owned(),
+            resolved_package: unit.pkg.root().canonicalize().ok()?,
             source,
             build: runner.bcx.ws.build_dir().into_path_unlocked(),
             output,
@@ -894,7 +918,9 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
             .is_some_and(|width| width.matches(position, arg)))
         .then_some(arg)
     });
-    let mut portable = false;
+    // The names that replace the locations of the package in the outputs.
+    let mut mapped = BTreeSet::new();
+    let mut aliases = BTreeSet::new();
     let mut incremental = recipe.incremental.as_deref();
     while let Some(arg) = args.next() {
         let value = arg.to_str()?;
@@ -967,15 +993,26 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
         } else if let Some(rule) = value.strip_prefix("--remap-path-prefix=") {
             let (from, to) = rule.rsplit_once('=')?;
             let from = Path::new(from);
-            if let Ok(suffix) = recipe.package.strip_prefix(from)
-                && (to.starts_with("/cargo/registry/")
+            let is_portable = |package: &Path| {
+                to.starts_with("/cargo/registry/")
                     || to.starts_with("/cargo/git/")
-                    || (from == recipe.cwd && to == "."))
+                    || (from == package && to.starts_with("/cargo/deps/"))
+                    || (from == recipe.cwd && to == ".")
+            };
+            if let Ok(suffix) = recipe.package.strip_prefix(from)
+                && is_portable(&recipe.package)
                 && matches!(recipe.trim, TomlTrimPaths::All)
             {
                 hash.field("registry", suffix.as_os_str().as_encoded_bytes());
                 hash.str_field("mapped", to);
-                portable = true;
+                mapped.insert(to);
+            } else if recipe.resolved_package.starts_with(from)
+                && is_portable(&recipe.resolved_package)
+                && matches!(recipe.trim, TomlTrimPaths::All)
+            {
+                // Links on the way to the package do not matter if both of its
+                // locations map to the same name.
+                aliases.insert(to);
             } else if from == recipe.build {
                 hash.str_field("mapped-build", to);
             } else {
@@ -1007,8 +1044,11 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
     if incremental.is_some() {
         return None;
     }
+    if !aliases.is_subset(&mapped) {
+        return None;
+    }
     // Even an empty rlib can embed absolute source paths in metadata.
-    if !portable {
+    if mapped.is_empty() {
         hash.field("cwd", recipe.package.as_os_str().as_encoded_bytes());
         if matches!(recipe.trim, TomlTrimPaths::Object) {
             hash.field("workspace", recipe.cwd.as_os_str().as_encoded_bytes());
@@ -1199,6 +1239,22 @@ fn unambiguous_modules(excluded: &[PathBuf]) -> bool {
     })
 }
 
+/// Find the directories at the root of a package that a tool has marked as a
+/// cache, such as the build directory of another workspace.
+fn cache_directories(root: &Path) -> Option<Vec<PathBuf>> {
+    let mut directories = Vec::new();
+    for entry in fs::read_dir(root).ok()? {
+        let entry = entry.ok()?;
+        if entry.file_type().ok()?.is_dir()
+            && (entry.path().join("CACHEDIR.TAG").try_exists()).ok()?
+        {
+            directories.push(entry.path());
+        }
+    }
+    directories.sort();
+    Some(directories)
+}
+
 fn package_entry(entry: &walkdir::DirEntry, excluded: &[PathBuf]) -> bool {
     entry.depth() != 1
         || (entry.file_name() != ".git"
@@ -1263,13 +1319,16 @@ fn visit_inputs(
     let mut buffer = vec![0; 64 * 1024];
     let mut count = 0;
     let links = std::cell::OnceCell::new();
+    // A link that is part of a checkout has to stay inside. Any other link to
+    // the package is only a part of its location.
+    let follow_root = checkout.is_none();
     for entry in walkdir::WalkDir::new(root)
-        .follow_root_links(false)
+        .follow_root_links(follow_root)
         .into_iter()
         .filter_entry(include)
     {
         let entry = entry.ok()?;
-        if entry.file_type().is_dir() {
+        if entry.file_type().is_dir() || (entry.depth() == 0 && follow_root) {
             continue;
         }
         if count >= 4096 {
@@ -1442,7 +1501,7 @@ impl Request {
 
     fn relocation_root(&self) -> Option<&Path> {
         match self.recipe.generated_root.as_ref()? {
-            GeneratedRoot::Workspace(path) => Some(path),
+            GeneratedRoot::Local(path) => Some(path),
             GeneratedRoot::Registry {
                 path,
                 name,
@@ -1710,6 +1769,7 @@ fn artifact_digest(path: &Path, recipe: &Recipe) -> io::Result<Option<ContentHas
     if matches!(recipe.trim, TomlTrimPaths::All) {
         roots.push(&recipe.cwd);
         roots.push(&recipe.package);
+        roots.push(&recipe.resolved_package);
     }
     let patterns = roots
         .iter()

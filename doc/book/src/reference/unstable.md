@@ -2306,6 +2306,13 @@ at the workspace root. Target and build directories can be outside the
 package or direct children of its root. Cargo omits these output directories
 from the package snapshot. Reading untracked source inputs there prevents
 publication.
+
+A path dependency outside the workspace is shared as well. Cargo identifies it
+by its name, version and contents, so it can be at another location in each
+workspace, including behind a symbolic link. Two repositories can share the
+result if they compile the package in the same way. Cargo also omits
+directories at the root of such a package that contain a `CACHEDIR.TAG` file.
+
 Incremental library compilations can share finished artifacts. Cargo
 keeps incremental and non-incremental results separate. It does not
 restore, erase, or upload rustc's incremental working directory. The first
@@ -2358,7 +2365,8 @@ the physical build directory.
 
 To reuse code generated in a different worktree, set
 `storage.build-cache-generated` to a comma-separated string of audited
-workspace package names. Supply it on the command line, in Cargo home,
+package names. A name applies to a workspace package or a path dependency.
+Supply it on the command line, in Cargo home,
 or via `CARGO_STORAGE_BUILD_CACHE_GENERATED`. It applies to the library of a
 package and to checks of its programs. This asserts that the package
 uses `OUT_DIR` only to locate its own generated files. It must never
