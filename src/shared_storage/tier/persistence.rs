@@ -354,6 +354,10 @@ impl Outbox {
     }
 }
 
+#[cfg(test)]
+#[path = "directory_tests.rs"]
+mod directory_tests;
+
 enum Delivery {
     Published,
     Obsolete,
