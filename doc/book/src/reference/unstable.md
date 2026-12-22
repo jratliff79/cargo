@@ -2415,21 +2415,27 @@ Cargo checks the compiler driver, linker binaries, and search paths, but
 does not track every native library or linker configuration file. Application
 binaries and test harnesses still require ordinary linking.
 
-By default Cargo compiles procedural macro consumers normally. On
-`x86_64-unknown-linux-gnu`, setting `storage.build-cache-macro-id` allows
-reuse of their compilations. Cargo compares the bytes of each finished
-macro library and the supplied identifier. This setting is independent of
-the host link identity. Specify it in Cargo home configuration, on the
-command line or via `CARGO_STORAGE_BUILD_CACHE_MACRO_ID`.
+A procedural macro runs inside the compiler and can use inputs that dep-info
+does not list. On `x86_64-unknown-linux-gnu` Cargo observes each compilation
+that can expand macros. It shares the result only if every file used after
+loading the first macro belongs to the package, its dependencies, generated
+files or the toolchain. If a macro uses another file, looks for a missing
+one, starts a program or opens a socket, the result stays in the worktree.
+Results also stay local if Cargo cannot observe the compiler, for example
+below a tool that already observes system calls. Cargo compiles macro
+consumers normally on other hosts.
 
-Only opt in for builds where **all** macros expand deterministically,
-have no required side effects, and produce the same results across
-worktrees. The nonempty identifier must cover all other inputs, including
-dynamic libraries, environment, and files read by macros outside compiler
-dep-info. Change it whenever these inputs change. Macros that inspect
-absolute paths, the clock or the network can invalidate this promise.
-Cargo does not sandbox expansion. An incomplete identity can cause stale
-code to be reused. Prefer a per-command setting for audited builds.
+The request contains the bytes of each macro library. It also contains the
+value of every environment variable with a name that occurs in one of these
+libraries. Pass `-v` to learn why a package is not shared. With history
+enabled, `cargo report cache` lists these packages, their macros and the
+first input that was not covered.
+
+Observation prevents mistakes. It does not contain a malicious macro. Cargo
+cannot detect a macro that reads a variable with a name it computes, lists
+the whole environment, or depends on the clock, a random number or the
+location of the package. Disable
+[sharing](#keeping-the-results-of-a-package-local) for such a macro.
 
 The registry source path normally affects the result. To make results portable
 across registry directories, consider setting
@@ -2686,6 +2692,8 @@ For example, group compiler and script time by package and target kind:
 ```console
 $ sed -n 's/^.*build-cache-unit-v1 //p' producer.log | jq -s 'group_by(.identity.package,.identity.kind) | map({package: .[0].identity.package, kind: .[0].identity.kind, command_us: map(.timings.command_us) | add}) | sort_by(.command_us) | reverse'
 ```
+
+### Keeping the results of a package local
 
 To keep the results of a package in each worktree, disable sharing in the
 `Cargo.toml` at the root of the workspace:

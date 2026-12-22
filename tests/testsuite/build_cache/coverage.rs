@@ -9,7 +9,8 @@
 //! | Transitive dependencies | Complete metadata for unlinked Rust | Changed metadata or link inputs |
 //! | Build script | Same stdout and generated files | Changed directives, files or missing evidence |
 //! | Build script executable | Completed Rust libraries | Changed source, artifact or toolchain |
-//! | Procedural macro | Declared expansion environment | Unknown runtime inputs |
+//! | Procedural macro | Completed Rust libraries | Changed source, artifact or toolchain |
+//! | Macro consumer | Same macro library and environment | Changed library or uncovered inputs |
 //! | Check | Metadata-only tests and binaries | Linked applications and test harnesses |
 
 use cargo_test_support::{Execs, Project, git, project};
@@ -750,8 +751,8 @@ fn proc_macro_compilation_preserves_expansion() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 #[cargo_test]
-fn macro_consumers_require_matching_binary_and_runtime_inputs() {
-    let run = |root: &str, value: u32, id: Option<&str>| {
+fn macro_consumers_require_matching_binary() {
+    let run = |root: &str, value: u32| {
         let p = macro_project(root, value);
         p.change_file("mid/src/lib.rs", "pub fn value()->u32 { leaf::value!() }");
         let mut cmd = p.cargo("build -v -Zbuild-cache");
@@ -759,9 +760,6 @@ fn macro_consumers_require_matching_binary_and_runtime_inputs() {
             .arg("--config")
             .arg("profile.dev.debug=false")
             .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture");
-        if let Some(id) = id {
-            cmd.env("CARGO_STORAGE_BUILD_CACHE_MACRO_ID", id);
-        }
         if root == "consumer" {
             cmd.with_stderr_does_not_contain(MID);
         } else {
@@ -772,11 +770,9 @@ fn macro_consumers_require_matching_binary_and_runtime_inputs() {
             .with_stdout_data(&format!("{value} [ROOT]/{root}\n"))
             .run();
     };
-    run("producer", 42, Some("first"));
-    run("consumer", 42, Some("first"));
-    run("different-runtime", 42, Some("second"));
-    run("changed", 17, Some("first"));
-    run("untrusted", 42, None);
+    run("producer", 42);
+    run("consumer", 42);
+    run("changed", 17);
 }
 
 #[cargo_test]
@@ -927,11 +923,12 @@ fn proc_macro_tracks_transitive_dependencies() {
             .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
             .arg("profile.dev.debug=false");
         if root == "consumer" {
-            cmd.with_stderr_does_not_contain(LEAF);
+            cmd.with_stderr_does_not_contain(LEAF)
+                .with_stderr_does_not_contain(MID);
         } else {
-            cmd.with_stderr_contains(LEAF);
+            cmd.with_stderr_contains(LEAF).with_stderr_contains(MID);
         }
-        cmd.with_stderr_contains(MID).run();
+        cmd.run();
         p.process(p.bin("app"))
             .with_stdout_data(&format!("{value} [ROOT]/{root}\n"))
             .run();
@@ -1170,12 +1167,14 @@ fn shared_host_dependency_feeds_script_and_macro_in_application() {
         let mut cmd = build();
         if root == "consumer" {
             cmd.with_stderr_does_not_contain(SCRIPT)
-                .with_stderr_does_not_contain(LEAF);
+                .with_stderr_does_not_contain(LEAF)
+                .with_stderr_does_not_contain(MID);
         } else {
-            cmd.with_stderr_contains(SCRIPT).with_stderr_contains(LEAF);
+            cmd.with_stderr_contains(SCRIPT)
+                .with_stderr_contains(LEAF)
+                .with_stderr_contains(MID);
         }
-        cmd.with_stderr_contains(MID)
-            .with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]")
+        cmd.with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]")
             .run();
         p.process(p.bin("app"))
             .with_stdout_data(&format!("{} [ROOT]/{root}\n", value * 2))
@@ -1230,12 +1229,12 @@ fn macro_tracks_script_outputs_below_helpers() {
             .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
             .env("VALUE", value.to_string());
         if root == "consumer" {
-            cmd.with_stderr_does_not_contain(LEAF);
+            cmd.with_stderr_does_not_contain(LEAF)
+                .with_stderr_does_not_contain(MID);
         } else {
-            cmd.with_stderr_contains(LEAF);
+            cmd.with_stderr_contains(LEAF).with_stderr_contains(MID);
         }
-        cmd.with_stderr_contains(MID)
-            .with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]")
+        cmd.with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]")
             .run();
         p.process(p.bin("app"))
             .with_stdout_data(&format!("{value} [ROOT]/{root}\n"))
@@ -1447,11 +1446,12 @@ fn embedded_host_debug_info_is_profile_specific() {
                 .arg(format!("profile.{profile}.build-override.debug={debug}"))
                 .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture");
             if role == "consumer" {
-                cmd.with_stderr_does_not_contain(LEAF);
+                cmd.with_stderr_does_not_contain(LEAF)
+                    .with_stderr_does_not_contain(MID);
             } else {
-                cmd.with_stderr_contains(LEAF);
+                cmd.with_stderr_contains(LEAF).with_stderr_contains(MID);
             }
-            cmd.with_stderr_contains(MID).run();
+            cmd.run();
             let bin = if profile == "dev" {
                 p.bin("app")
             } else {
@@ -1505,8 +1505,7 @@ fn macro_rechecks_indirect_outputs_and_rejects_native_directives() {
         } else {
             cmd.with_stderr_contains(LEAF);
         }
-        cmd.with_stderr_contains(MID)
-            .with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]")
+        cmd.with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]")
             .run();
         p.process(p.bin("app"))
             .with_stdout_data(&format!("42 [ROOT]/{root}\n"))

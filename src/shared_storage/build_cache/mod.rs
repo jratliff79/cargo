@@ -80,7 +80,6 @@ impl Admission<'_> {
 pub(crate) struct UnitCache {
     report: Option<Arc<report::Report>>,
     host_link_id: Option<String>,
-    macro_id: Option<String>,
     generated_packages: super::tier::GeneratedPackages,
     compilations: Outcomes,
     scripts: Outcomes,
@@ -123,7 +122,6 @@ impl UnitCache {
         Ok(Some(Self {
             report: report::Report::enabled(),
             host_link_id: super::tier::host_link_id(gctx)?,
-            macro_id: super::tier::macro_id(gctx)?,
             generated_packages: super::tier::generated_packages(gctx)?,
             compilations: Outcomes::default(),
             scripts: Outcomes::default(),

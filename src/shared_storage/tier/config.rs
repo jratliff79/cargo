@@ -52,11 +52,6 @@ pub(crate) fn host_link_id(gctx: &GlobalContext) -> CargoResult<Option<String>> 
     identity(gctx, "build-cache-host-link-id")
 }
 
-/// A macro can read inputs that never appear in compiler dep-info.
-pub(crate) fn macro_id(gctx: &GlobalContext) -> CargoResult<Option<String>> {
-    identity(gctx, "build-cache-macro-id")
-}
-
 /// Workspace names are intentionally separate from audited registry trees.
 /// A registry package shadowing a member name must never inherit its grant.
 #[derive(Default)]

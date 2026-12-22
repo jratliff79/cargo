@@ -87,8 +87,7 @@ fn worktree(root: &str, body: &str) -> Project {
 fn cargo(p: &Project, command: &str) -> Execs {
     let mut cmd = p.cargo(&format!("{command} -v -Zbuild-cache"));
     cmd.masquerade_as_nightly_cargo(&["build-cache"])
-        .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
-        .env("CARGO_STORAGE_BUILD_CACHE_MACRO_ID", "fixture");
+        .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture");
     cmd
 }
 
