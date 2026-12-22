@@ -855,15 +855,18 @@ fn compute_metadata(
         bcx.ws.root()
     };
 
-    let mut c_metadata_hasher = shared_hasher.clone();
     // With trim-paths,
     // rustc doesn't embed absolute paths of path dependencies outside workspace,
-    // so `-C metadata` doesn't need to hash it either.
+    // so neither `-C metadata` nor the file names need to depend on them.
+    // The name and version are unique, because a lockfile cannot distinguish
+    // two path dependencies that have both in common.
     let trim_paths = match unit.profile.trim_paths {
         TomlTrimPaths::None => false,
         TomlTrimPaths::Object | TomlTrimPaths::All => true,
     };
-    hash_metadata(ws_root, trim_paths, &mut c_metadata_hasher, unit);
+    hash_metadata(ws_root, trim_paths, &mut shared_hasher, unit);
+
+    let mut c_metadata_hasher = shared_hasher.clone();
     // Mix in the target-metadata of all the dependencies of this target.
     let mut dep_c_metadata_hashes = deps_metadata
         .iter()
@@ -872,8 +875,7 @@ fn compute_metadata(
     dep_c_metadata_hashes.sort();
     dep_c_metadata_hashes.hash(&mut c_metadata_hasher);
 
-    let mut unit_id_hasher = shared_hasher.clone();
-    hash_metadata(ws_root, false, &mut unit_id_hasher, unit);
+    let mut unit_id_hasher = shared_hasher;
     // Mix in the target-metadata of all the dependencies of this target.
     let mut dep_unit_id_hashes = deps_metadata.iter().map(|m| m.unit_id).collect::<Vec<_>>();
     dep_unit_id_hashes.sort();

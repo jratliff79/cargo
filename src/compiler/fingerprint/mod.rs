@@ -1765,9 +1765,12 @@ fn calculate_normal(
         // Some CI has random CI path for different runs.
         // By tracking remapped paths, we avoid rebuilds when `CARGO_HOME` moves.
         // See rust-lang/cargo#10915
+        //
+        // A path dependency can have other contents at another location.
+        let is_path = unit.pkg.package_id().source_id().is_path();
         let should_remap = match unit.profile.trim_paths {
             TomlTrimPaths::None => false,
-            TomlTrimPaths::Object | TomlTrimPaths::All => true,
+            TomlTrimPaths::Object | TomlTrimPaths::All => !is_path,
         };
 
         if should_remap
