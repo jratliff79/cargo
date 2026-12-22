@@ -4,7 +4,7 @@
 //! | --- | --- | --- |
 //! | Registry library | Pinned source | Changed package, tool, flags or environment |
 //! | Git library | Same resolved commit | Different commit or source |
-//! | Path dependency | Trimmed workspace library | Untrimmed, wrapper |
+//! | Path dependency | Trimmed workspace library | Untrimmed, workspace wrapper |
 //! | Explicit target | Object trimming at the same source path | Changed profile or target |
 //! | Transitive dependencies | Complete metadata for unlinked Rust | Changed metadata or link inputs |
 //! | Build script | Same stdout and generated files | Changed directives, files or missing evidence |

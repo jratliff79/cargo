@@ -2293,8 +2293,10 @@ $ cargo +nightly check -Zbuild-cache --workspace --all-targets --message-format=
 Cargo distinguishes test harness checks from ordinary checks. The
 metadata from either check cannot replace linking an executable.
 `cargo test --no-run` and test runners still build their own harnesses.
-Tools that wrap the compiler, including Clippy, retain their normal checks.
-An editor that runs Cargo with a compiler wrapper
+A `build.rustc-wrapper` prevents reuse of every compilation. A
+`build.rustc-workspace-wrapper`, which Clippy uses, only affects workspace
+members. Their dependencies are ordinary compilations, so `cargo clippy` and
+`cargo check` share them. An editor that runs Cargo with a compiler wrapper
 can have different eligibility from a shell invocation.
 
 Library dependencies may be registry libraries with a package checksum, or

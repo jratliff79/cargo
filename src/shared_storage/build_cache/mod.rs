@@ -396,7 +396,11 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     if !product.links_host_tool() && dependencies::producers(runner, unit).is_none() {
         return Err(Bypass::Dependencies);
     }
-    if compiler.wrapper.is_some() || compiler.workspace_wrapper.is_some() {
+    // Cargo runs the workspace wrapper for members only. Clippy uses it, and
+    // its dependencies are ordinary compilations.
+    if compiler.wrapper.is_some()
+        || (compiler.workspace_wrapper.is_some() && bcx.ws.is_member(&unit.pkg))
+    {
         return Err(Bypass::Wrapper);
     }
     let linker = options::classify(unit).ok_or(Bypass::CompilerOptions)?;

@@ -9,6 +9,7 @@ mod provider;
 mod scripts;
 
 use crate::prelude::*;
+use crate::utils::tools;
 use cargo_test_support::registry::Package;
 use cargo_test_support::{Project, project};
 
@@ -31,6 +32,34 @@ fn app(dir: &str) -> Project {
             r#"fn main() { println!("{}", regdep::value()); }"#,
         )
         .build()
+}
+
+/// Clippy runs as a workspace wrapper.
+#[cargo_test]
+fn workspace_wrapper_only_excludes_members() {
+    Package::new("regdep", "0.1.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 42 }")
+        .publish();
+    let check = |dir: &str| {
+        let mut cmd = app(dir).cargo("check -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .env("CARGO_LOG", "cargo::shared_storage::build_cache=trace");
+        cmd
+    };
+    check("seed").run();
+    check("wrapped")
+        .env("RUSTC_WORKSPACE_WRAPPER", tools::echo_wrapper())
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .with_stderr_contains("WRAPPER CALLED: rustc --crate-name app [..]")
+        .with_stderr_contains("[..]reason=Wrapper package=app[..]")
+        .with_stderr_contains("[..]compiler_hits=1 compiler_misses=0[..]")
+        .run();
+    // A general wrapper also sees dependencies.
+    check("general")
+        .env("RUSTC_WRAPPER", tools::echo_wrapper())
+        .with_stderr_contains("WRAPPER CALLED: rustc --crate-name regdep [..]")
+        .with_stderr_contains("[..]compiler_hits=0 compiler_misses=0[..]")
+        .run();
 }
 
 #[cargo_test]
