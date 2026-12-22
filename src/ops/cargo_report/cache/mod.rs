@@ -1,5 +1,6 @@
-//! Aggregate one invocation at a time. Keep private paths, local content
-//! identifiers and command lines out of all rendered representations.
+//! Aggregate one invocation at a time. Keep local content identifiers and
+//! command lines out of all rendered representations. Only an input that
+//! kept a macro expansion local appears by its path, unless redacted.
 mod dashboard;
 mod estimates;
 mod model;
@@ -17,6 +18,7 @@ use serde::Serialize;
 
 use self::totals::Totals;
 use crate::shared_storage::analysis::{self, Dependency, Event, UnitRecord};
+use crate::shared_storage::build_cache::macros::{UncoveredInput, Withheld};
 use crate::shared_storage::build_cache::report::{Decision, PublicationStatus};
 use crate::shared_storage::keys::ContentHash;
 use crate::shared_storage::{StorageInventory, health::Health};
@@ -189,6 +191,21 @@ struct Row {
     totals: Totals,
 }
 
+/// A compilation that stayed local because of an input of a macro.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Serialize)]
+struct WithheldPackage {
+    package: String,
+    #[serde(flatten)]
+    withheld: Withheld,
+}
+
+#[derive(Serialize)]
+struct WithheldRow {
+    #[serde(flatten)]
+    withheld: WithheldPackage,
+    jobs: usize,
+}
+
 #[derive(Serialize)]
 struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -207,6 +224,7 @@ struct Report {
     daily: Vec<Row>,
     misses: Vec<Row>,
     reuse: Vec<Row>,
+    withheld: Vec<WithheldRow>,
 }
 
 #[derive(Default)]
@@ -220,6 +238,7 @@ struct Aggregate {
     daily: BTreeMap<String, Totals>,
     misses: BTreeMap<String, Totals>,
     reuse: BTreeMap<String, Totals>,
+    withheld: BTreeMap<WithheldPackage, usize>,
     published: BTreeMap<ContentHash, String>,
     aliases: BTreeMap<String, usize>,
 }
@@ -233,6 +252,22 @@ impl Aggregate {
                 let id = self.aliases.entry(format!("{kind}/{name}")).or_insert(next);
                 format!("{kind}-{id}")
             }
+        }
+    }
+
+    fn label_withheld(&mut self, labels: &CacheLabels, withheld: &Withheld) -> Withheld {
+        let mut path = |path: &Path| self.label(labels, "input", &path.to_string_lossy()).into();
+        let input = match &withheld.input {
+            UncoveredInput::File(file) => UncoveredInput::File(path(file)),
+            UncoveredInput::Program(program) => UncoveredInput::Program(path(program)),
+            UncoveredInput::Socket => UncoveredInput::Socket,
+            UncoveredInput::Unobserved => UncoveredInput::Unobserved,
+        };
+        Withheld {
+            macros: (withheld.macros.iter())
+                .map(|package| self.label(labels, "package", package))
+                .collect(),
+            input,
         }
     }
 
@@ -293,6 +328,13 @@ impl Aggregate {
                         .or_default()
                         .add(&job);
                 }
+            }
+            if let Some(withheld) = &unit.withheld {
+                let withheld = WithheldPackage {
+                    package: self.label(&opts.labels, "package", &unit.package),
+                    withheld: self.label_withheld(&opts.labels, withheld),
+                };
+                *self.withheld.entry(withheld).or_default() += 1;
             }
             if session_group.is_none() {
                 let name = match opts.group_by {
@@ -364,6 +406,9 @@ impl Aggregate {
             daily: rows(self.daily),
             misses,
             reuse: rows(self.reuse),
+            withheld: (self.withheld.into_iter())
+                .map(|(withheld, jobs)| WithheldRow { withheld, jobs })
+                .collect(),
         }
     }
 }
@@ -480,6 +525,13 @@ impl Report {
                 row.name
             )
             .unwrap();
+        }
+        if !self.withheld.is_empty() {
+            writeln!(out, "\nNot shared because of a macro").unwrap();
+            for row in &self.withheld {
+                let WithheldPackage { package, withheld } = &row.withheld;
+                writeln!(out, "{:8}  {package}: {withheld}", row.jobs).unwrap();
+            }
         }
         if let Some(summary) = &self.estimates {
             writeln!(out, "\n{}", summary.text()).unwrap();

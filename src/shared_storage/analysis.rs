@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use super::build_cache::macros::Withheld;
 use super::build_cache::report::{Decision, PublicationStatus};
 use super::keys::ContentHash;
 use crate::{CargoResult, GlobalContext};
@@ -40,6 +41,8 @@ pub(crate) struct UnitRecord {
     pub mode: crate::compiler::CompileMode,
     pub decision: Decision,
     pub publication: Option<PublicationStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<Withheld>,
     pub entry: Option<ContentHash>,
     pub restored_bytes: u64,
     pub success: bool,

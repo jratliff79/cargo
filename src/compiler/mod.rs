@@ -70,7 +70,7 @@ use std::sync::{Arc, LazyLock};
 use anyhow::{Context as _, Error};
 use cargo_platform::{Cfg, Platform};
 use cargo_util::collections::{HashMap, HashSet};
-use cargo_util::{ExecStats, ProcessBuilder, ProcessError, paths};
+use cargo_util::{ExecStats, Observation, ProcessBuilder, ProcessError, Unavailable, paths};
 use cargo_util_schemas::core::CrateType;
 use cargo_util_schemas::manifest::TomlDebugInfo;
 use cargo_util_terminal::Verbosity;
@@ -631,11 +631,9 @@ fn rustc(
         Some(buf)
     };
 
+    let verbosity = build_runner.bcx.gctx.shell().verbosity();
     let hide_diagnostics_for_scrape_unit = build_runner.bcx.unit_can_fail_for_docscraping(unit)
-        && !matches!(
-            build_runner.bcx.gctx.shell().verbosity(),
-            Verbosity::Verbose
-        );
+        && !matches!(verbosity, Verbosity::Verbose);
     let failed_scrape_diagnostic = hide_diagnostics_for_scrape_unit.then(|| {
         // If this unit is needed for doc-scraping, then we generate a diagnostic that
         // describes the set of reverse-dependencies that cause the unit to be needed.
@@ -799,8 +797,13 @@ fn rustc(
                 None
             }
         };
-        let command_line = projection.as_ref().map_or(&rustc, |view| &view.command);
-        state.running(command_line);
+        let mut command_line =
+            Cow::Borrowed(projection.as_ref().map_or(&rustc, |view| &view.command));
+        let observer = request.as_ref().and_then(|request| request.observer());
+        if let Some(observer) = &observer {
+            command_line.to_mut().record_accesses(observer);
+        }
+        state.running(&command_line);
         if let Some(sbom) = sbom {
             for file in sbom_files {
                 tracing::debug!("writing sbom to {}", file.display());
@@ -816,7 +819,7 @@ fn rustc(
             .as_ref()
             .map(|r| timer(&r.timings.command_us));
         let (stats, result) = exec.exec(
-            command_line,
+            &command_line,
             package_id,
             &target,
             mode,
@@ -890,13 +893,33 @@ fn rustc(
                     .measurement
                     .as_ref()
                     .map(|r| timer(&r.timings.record_us));
-                match request.record(&rustc, &rustc_dep_info_loc, timestamp) {
+                let observation = observer
+                    .map_or(Observation::Unavailable(Unavailable::NotRun), |observer| {
+                        observer.finish()
+                    });
+                match request.record(
+                    &rustc,
+                    &rustc_dep_info_loc,
+                    timestamp,
+                    observation,
+                    projection.as_ref(),
+                ) {
                     Ok(Capture::Prepared(publication)) => {
                         state.cache_publication.set(Some(Box::new(publication)))
                     }
                     Ok(Capture::Rejected(reason)) => {
                         if let Some(report) = &state.measurement {
                             report.publication.set(Some(reason));
+                        }
+                    }
+                    Ok(Capture::Withheld(withheld)) => {
+                        if verbosity == Verbosity::Verbose {
+                            state.stderr(format!(
+                                "note: `{package_id}` is not shared because {withheld}"
+                            ))?;
+                        }
+                        if let Some(report) = &state.measurement {
+                            report.withhold(withheld);
                         }
                     }
                     Err(error) => {

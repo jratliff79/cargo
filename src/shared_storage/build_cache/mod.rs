@@ -7,6 +7,7 @@ mod dependencies;
 #[cfg(target_os = "linux")]
 mod file_identity;
 pub(crate) mod lease;
+pub(crate) mod macros;
 #[cfg(target_os = "linux")]
 mod memo;
 mod options;
@@ -27,7 +28,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::compiler::DiagnosticWidth;
 use cargo_util::collections::HashSet;
-use cargo_util::{ProcessBuilder, paths};
+use cargo_util::{Observation, ProcessBuilder, paths};
 use cargo_util_schemas::core::CrateType;
 use cargo_util_schemas::manifest::TomlTrimPaths;
 use serde::{Deserialize, Serialize};
@@ -1257,6 +1258,7 @@ pub(crate) enum Restore<T> {
 pub(crate) enum Capture {
     Prepared(Publication),
     Rejected(PublicationStatus),
+    Withheld(macros::Withheld),
 }
 
 pub(crate) struct Request {
@@ -1522,11 +1524,17 @@ impl Request {
         cmd: &ProcessBuilder,
         dep_info: &Path,
         started: filetime::FileTime,
+        observation: Observation,
+        projection: Option<&dependencies::Projection>,
     ) -> CargoResult<Capture> {
         let recipe = &self.recipe;
         let Some(diagnostics) = Diagnostics::read(&recipe.messages) else {
             return Ok(Capture::Rejected(PublicationStatus::Diagnostics));
         };
+        let projection = projection.map(dependencies::Projection::directory);
+        if let Err(withheld) = self.review(observation, projection) {
+            return Ok(Capture::Withheld(withheld));
+        }
         // Observe readiness *before* the final snapshot. A producer may
         // finish during this check or while objects are being captured.
         let provisional = !recipe

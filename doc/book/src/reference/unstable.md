@@ -2513,8 +2513,9 @@ The cache history in `$CARGO_HOME/log/cache` is separate from `build.analysis`.
 Each completed invocation records its command name, time, project label,
 hashed workspace root and machine class, package names and versions, job
 dependencies, decisions, timing, content digests and transfer counts.
-Treat this data as private. It omits arguments, source paths, environment
-values and diagnostics. It is never sent to a storage provider. Use a
+The record also names a file or program that kept the expansion of a macro
+local. Treat this data as private. It omits arguments, other paths,
+environment values and diagnostics. It is never sent to a storage provider. Use a
 different project label for unrelated work. Remove the directory to
 clear history after closing Cargo.
 
@@ -2547,7 +2548,8 @@ The eligible hit rate divides installs by installs plus misses. The broader
 reuse rate includes bypassed and undecided jobs in the denominator. Neither
 rate includes locally fresh outputs. Use `--misses` to rank reasons by time
 spent in commands. The JSON report includes this breakdown, daily totals,
-publication outcomes and a worktree reuse table. An install can match
+publication outcomes, a worktree reuse table and each package that was
+not shared because of an input of a macro. An install can match
 both an import and an earlier publication in another checkout. These
 associations use the same manifest digest and do not identify the writer
 that supplied the bytes. A prefetch alone never counts as an install.
@@ -2668,8 +2670,8 @@ measurement. A measured CPU time of zero is valid for short commands.
 
 `publication` reports local publication (`local`), submission to the storage
 worker (`submitted`), or a reason Cargo could not record or publish an
-eligible result, such as `embedded-path`, `unverified-input` or
-`diagnostics`. Submission does not confirm delivery. A null value means
+eligible result, such as `embedded-path`, `macro-inputs`, `unverified-input`
+or `diagnostics`. Submission does not confirm delivery. A null value means
 no publication decision was recorded.
 
 The `build-cache-summary-v1 ` JSON groups job counts (`jobs`) and sums of both

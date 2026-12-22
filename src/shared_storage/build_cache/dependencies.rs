@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use cargo_util::ProcessBuilder;
 use cargo_util_schemas::core::CrateType;
 
+use super::macros::Macros;
 use super::{
     BuildRunner, CompileMode, ContentHash, KeyHasher, Product, Unit, UnitCache, UnitIndex,
     file_digest, snapshot,
@@ -76,6 +77,9 @@ pub(super) struct Inputs {
     required: BTreeSet<UnitIndex>,
     pub(super) producers: BTreeSet<UnitIndex>,
     macro_identity: Option<ContentHash>,
+    macros: Macros,
+    /// Package roots whose contents a registry or Git revision pins.
+    immutable_sources: BTreeSet<PathBuf>,
     artifacts: BTreeMap<PathBuf, PathBuf>,
     generated: BTreeMap<PathBuf, Generated>,
 }
@@ -141,6 +145,8 @@ impl Inputs {
             required: BTreeSet::new(),
             producers: BTreeSet::new(),
             macro_identity: None,
+            macros: Macros::default(),
+            immutable_sources: BTreeSet::new(),
             artifacts: BTreeMap::new(),
             generated: BTreeMap::new(),
         }
@@ -180,6 +186,10 @@ impl Inputs {
                 && dep.pkg != unit.pkg
             {
                 continue;
+            }
+            let source = dep.pkg.package_id().source_id();
+            if source.is_registry() || source.is_git() {
+                inputs.immutable_sources.insert(dep.pkg.root().to_owned());
             }
             let index = runner.bcx.unit_to_index[dep];
             inputs.producers.insert(index);
@@ -227,6 +237,7 @@ impl Inputs {
                 let relative = path
                     .strip_prefix(runner.bcx.ws.build_dir().as_path_unlocked())
                     .ok()?;
+                inputs.macros.insert(dep.pkg.package_id(), path.clone());
                 inputs.artifacts.insert(path.clone(), relative.to_owned());
             } else {
                 let outputs = runner.outputs(dep).ok()?;
@@ -260,6 +271,23 @@ impl Inputs {
 
     pub(super) fn is_empty(&self) -> bool {
         self.producers.is_empty()
+    }
+
+    pub(super) fn macros(&self) -> &Macros {
+        &self.macros
+    }
+
+    pub(super) fn artifacts(&self) -> impl Iterator<Item = &Path> {
+        self.artifacts.keys().map(PathBuf::as_path)
+    }
+
+    pub(super) fn immutable_sources(&self) -> impl Iterator<Item = &Path> {
+        self.immutable_sources.iter().map(PathBuf::as_path)
+    }
+
+    /// Complete output trees of build scripts, which the snapshot covers.
+    pub(super) fn generated_trees(&self) -> impl Iterator<Item = &Path> {
+        (self.generated.values()).map(|generated| generated.out_dir.as_path())
     }
 
     pub(super) fn contains(&self, path: &Path) -> bool {
@@ -312,7 +340,7 @@ impl Inputs {
             }
             let mut command = cmd.clone();
             command.args_replace(&args);
-            Ok(Some(Projection { command, _dir: dir }))
+            Ok(Some(Projection { command, dir }))
         }
     }
 
@@ -329,6 +357,10 @@ impl Inputs {
         });
         if let Some(identity) = self.macro_identity {
             hash.hash_field("macro-environment", b"", identity);
+        }
+        if !self.macros.is_empty() {
+            // Older clients also published results they had not reviewed.
+            hash.str_field("macro-inputs", "reviewed");
         }
         for (path, relative) in &self.artifacts {
             hash.hash_field(
@@ -356,7 +388,13 @@ impl Inputs {
 
 pub(crate) struct Projection {
     pub(crate) command: ProcessBuilder,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
+}
+
+impl Projection {
+    pub(crate) fn directory(&self) -> &Path {
+        self.dir.path()
+    }
 }
 
 /// Share the first verified read across consumers while the scheduler
@@ -446,6 +484,8 @@ mod tests {
             required: BTreeSet::new(),
             producers: BTreeSet::new(),
             macro_identity: None,
+            macros: Macros::default(),
+            immutable_sources: BTreeSet::new(),
             generated: BTreeMap::new(),
             artifacts: BTreeMap::from([(metadata, PathBuf::from("producer/libdep.rmeta"))]),
         };

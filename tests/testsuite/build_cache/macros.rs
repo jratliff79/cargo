@@ -2,9 +2,10 @@
 //! shared with another worktree.
 //!
 //! Every case builds the same sources in two worktrees that differ only in
-//! the input under test. A shared result is stale if that input matters.
+//! the input under test. A shared result would be stale if that input matters.
 
-use cargo_test_support::{Execs, Project, project};
+use cargo_test_support::registry::Package;
+use cargo_test_support::{Execs, Project, paths, project};
 
 use crate::prelude::*;
 
@@ -153,10 +154,9 @@ fn file_outside_the_package() {
         std::fs::read_to_string(path).unwrap().parse().unwrap()
         "#,
         |p, value| p.change_file("settings/limit", value),
-        Reuse::Shared,
+        Reuse::Local,
     );
-    // The result of the other worktree is stale.
-    assert_value(&p, 42);
+    assert_value(&p, 17);
 }
 
 #[cargo_test]
@@ -164,10 +164,9 @@ fn file_relative_to_the_working_directory() {
     let p = build_twice(
         r#"std::fs::read_to_string("settings/limit").unwrap().parse().unwrap()"#,
         |p, value| p.change_file("settings/limit", value),
-        Reuse::Shared,
+        Reuse::Local,
     );
-    // The result of the other worktree is stale.
-    assert_value(&p, 42);
+    assert_value(&p, 17);
 }
 
 #[cargo_test]
@@ -181,10 +180,9 @@ fn file_read_by_another_thread() {
             .unwrap()
         "#,
         |p, value| p.change_file("settings/limit", value),
-        Reuse::Shared,
+        Reuse::Local,
     );
-    // The result of the other worktree is stale.
-    assert_value(&p, 42);
+    assert_value(&p, 17);
 }
 
 #[cargo_test]
@@ -196,10 +194,9 @@ fn missing_file() {
                 p.change_file("settings/limit", value);
             }
         },
-        Reuse::Shared,
+        Reuse::Local,
     );
-    // The result of the other worktree is stale.
-    assert_value(&p, 42);
+    assert_value(&p, 17);
 }
 
 #[cargo_test]
@@ -207,7 +204,7 @@ fn directory_listing() {
     let p = build_twice(
         r#"std::fs::read_dir("settings").unwrap().count() as u32"#,
         |p, value| p.change_file(&format!("settings/{value}"), ""),
-        Reuse::Shared,
+        Reuse::Local,
     );
     assert_value(&p, 1);
 }
@@ -217,7 +214,7 @@ fn network() {
     let p = build_twice(
         r#"u32::from(std::net::TcpStream::connect("127.0.0.1:9").is_ok())"#,
         |_, _| {},
-        Reuse::Shared,
+        Reuse::Local,
     );
     assert_value(&p, 0);
 }
@@ -227,7 +224,7 @@ fn process() {
     let p = build_twice(
         r#"u32::from(std::process::Command::new("true").status().unwrap().success())"#,
         |_, _| {},
-        Reuse::Shared,
+        Reuse::Local,
     );
     assert_value(&p, 1);
 }
@@ -256,11 +253,10 @@ fn environment_variable() {
 /// A build script links its executable, so the compiler starts a linker.
 #[cargo_test]
 fn build_script_expands_macro() {
-    const BODY: &str = r#"
-        std::fs::read_to_string("settings/limit").map_or(42, |v| v.parse().unwrap())
-    "#;
-    let build = |root: &str, limit: Option<&str>, reuse: Reuse| {
-        let p = worktree(root, BODY);
+    const PURE: &str = "42";
+    const BODY: &str = r#"std::fs::read_to_string("settings/limit").unwrap().parse().unwrap()"#;
+    let build = |root: &str, body: &str, limit: &str, reuse: Reuse| {
+        let p = worktree(root, body);
         p.change_file(
             "consumer/Cargo.toml",
             &p.read_file("consumer/Cargo.toml")
@@ -274,18 +270,16 @@ fn build_script_expands_macro() {
             "consumer/src/lib.rs",
             r#"pub fn value() -> u32 { env!("LIMIT").parse().unwrap() }"#,
         );
-        if let Some(limit) = limit {
-            p.change_file("settings/limit", limit);
-        }
+        p.change_file("settings/limit", limit);
         let mut cmd = cargo(&p, "build");
         expect(&mut cmd, SCRIPT, reuse);
         cmd.run();
         p
     };
-    build("producer", Some("42"), Reuse::Local);
-    let p = build("other", Some("17"), Reuse::Shared);
-    // The result of the other worktree is stale.
-    assert_value(&p, 42);
+    build("producer", BODY, "42", Reuse::Local);
+    assert_value(&build("other", BODY, "17", Reuse::Local), 17);
+    build("pure producer", PURE, "42", Reuse::Local);
+    assert_value(&build("pure other", PURE, "17", Reuse::Shared), 42);
 }
 
 #[cargo_test]
@@ -296,4 +290,165 @@ fn check_expands_macro() {
         expect(&mut cmd, CONSUMER, reuse);
         cmd.run();
     }
+}
+
+/// A crate can load a macro that only its dependencies mention.
+#[cargo_test]
+fn reexported_registry_macro() {
+    Package::new("derive", "1.0.0")
+        .edition("2021")
+        .proc_macro(true)
+        .file(
+            "src/lib.rs",
+            r#"
+            #[proc_macro]
+            pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+                std::fs::read_to_string("settings/limit")
+                    .unwrap_or("42".to_owned())
+                    .parse()
+                    .unwrap()
+            }
+            "#,
+        )
+        .publish();
+    Package::new("facade", "1.0.0")
+        .edition("2021")
+        .dep("derive", "1.0.0")
+        .file("src/lib.rs", "pub use derive::value;")
+        .publish();
+    for (root, reuse) in [("producer", Reuse::Local), ("other", Reuse::Local)] {
+        let p = worktree(root, "0");
+        p.change_file(
+            "consumer/Cargo.toml",
+            &p.read_file("consumer/Cargo.toml")
+                .replace(r#"probe = { path = "../probe" }"#, r#"facade = "1.0.0""#),
+        );
+        p.change_file(
+            "consumer/src/lib.rs",
+            "pub fn value() -> u32 { facade::value!() }",
+        );
+        let mut cmd = cargo(&p, "build");
+        expect(&mut cmd, CONSUMER, reuse);
+        // The facade loads the same library without expanding the macro.
+        expect(
+            &mut cmd,
+            "[RUNNING] [..]rustc --crate-name facade [..]",
+            match root {
+                "producer" => Reuse::Local,
+                _ => Reuse::Shared,
+            },
+        );
+        cmd.with_stderr_contains(
+            "[NOTE] `consumer v0.1.0 ([ROOT]/[..]/consumer)` is not shared because \
+             its macro (derive@1.0.0) used `[ROOT]/[..]/settings/limit`",
+        );
+        cmd.run();
+    }
+}
+
+/// The compiler inspects the links that lead to a registry package.
+#[cargo_test]
+fn linked_registry() {
+    const EXPANDER: &str = "[RUNNING] [..]rustc --crate-name expander [..]";
+    Package::new("derive", "1.0.0")
+        .edition("2021")
+        .proc_macro(true)
+        .file(
+            "src/lib.rs",
+            r#"
+            #[proc_macro]
+            pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+                "42".parse().unwrap()
+            }
+            "#,
+        )
+        .publish();
+    Package::new("expander", "1.0.0")
+        .edition("2021")
+        .dep("derive", "1.0.0")
+        .file(
+            "src/lib.rs",
+            "mod nested; pub fn value() -> u32 { nested::value() }",
+        )
+        .file(
+            "src/nested.rs",
+            "pub fn value() -> u32 { derive::value!() }",
+        )
+        .publish();
+    let original = paths::cargo_home();
+    std::fs::create_dir_all(original.join("registry")).unwrap();
+    let home = paths::home().join("linked");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::copy(original.join("config.toml"), home.join("config.toml")).unwrap();
+    std::os::unix::fs::symlink(original.join("registry"), home.join("registry")).unwrap();
+    for (root, reuse) in [("producer", Reuse::Local), ("other", Reuse::Shared)] {
+        let p = worktree(root, "0");
+        p.change_file(
+            "consumer/Cargo.toml",
+            &p.read_file("consumer/Cargo.toml")
+                .replace(r#"probe = { path = "../probe" }"#, r#"expander = "1.0.0""#),
+        );
+        p.change_file(
+            "consumer/src/lib.rs",
+            "pub fn value() -> u32 { expander::value() }",
+        );
+        let mut cmd = cargo(&p, "build");
+        cmd.env("CARGO_HOME", &home);
+        expect(&mut cmd, EXPANDER, reuse);
+        cmd.run();
+        assert_value(&p, 42);
+    }
+}
+
+#[cargo_test]
+fn explanation_names_the_input() {
+    for (body, input) in [
+        (
+            r#"std::process::Command::new("true").output().unwrap().status.code().unwrap() as u32"#,
+            "ran `[..]/true`",
+        ),
+        (
+            r#"u32::from(std::net::TcpStream::connect("127.0.0.1:9").is_ok())"#,
+            "opened a socket",
+        ),
+    ] {
+        let p = worktree("explained", body);
+        cargo(&p, "check")
+            .with_stderr_contains(format!(
+                "[NOTE] `consumer v0.1.0 ([ROOT]/explained/consumer)` is not shared because \
+                 its macro (probe@0.1.0) {input}"
+            ))
+            .run();
+    }
+}
+
+#[cargo_test]
+fn report_names_the_input() {
+    let p = worktree(
+        "private",
+        r#"std::fs::read_to_string("settings/limit").unwrap().parse().unwrap()"#,
+    );
+    p.change_file("settings/limit", "42");
+    cargo(&p, "check -Zbuild-analysis")
+        .masquerade_as_nightly_cargo(&["build-analysis", "build-cache"])
+        .args(&["--config", "storage.history=true"])
+        .run();
+    let report = |format: &str| {
+        let mut cmd = p.cargo(&format!("report cache -Zbuild-analysis {format}"));
+        cmd.masquerade_as_nightly_cargo(&["build-analysis"]);
+        cmd
+    };
+    report("")
+        .with_stdout_contains("Not shared because of a macro")
+        .with_stdout_contains(
+            "[..] 1  consumer@0.1.0: its macro (probe@0.1.0) used `[ROOT]/private/settings/limit`",
+        )
+        .run();
+    let output = report("--format json --redact").run();
+    let output = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(json["withheld"][0]["jobs"], 1);
+    assert!(json["withheld"][0]["input"]["file"].is_string());
+    assert!(!output.contains("private"));
+    assert!(!output.contains("probe"));
 }
