@@ -151,3 +151,52 @@ fn merging_v1_preserves_older_candidates_without_exporting_mutable_snapshots() -
     assert_eq!(tier.read(key)?.unwrap().token, root.token);
     Ok(())
 }
+
+#[test]
+fn conflicting_outputs_do_not_displace_unrelated_variants() -> CargoResult<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = Store::open(&tmp.path().join("producer"))?;
+    let consumer = Store::open(&tmp.path().join("consumer"))?;
+    let mut tier = Directory::new(&tmp.path().join("remote"));
+    let key = LookupKey::from_hash(ContentHash::of_bytes(b"variants"));
+    let a = candidate(&store, b"first");
+    let mut b = candidate(&store, b"second");
+    b.request = a.request;
+    let other = candidate(&store, b"unrelated");
+    for item in [&a, &b, &other, &a, &b] {
+        publish(&mut tier, &store.layout, key, item.clone())?;
+    }
+    let root = tier.read(key)?.unwrap();
+    assert!(super::super::store::decode_index(&root.bytes).is_err());
+    assert_eq!(
+        fetch(&mut tier, &consumer, key, |_, _| true)?
+            .index
+            .candidates,
+        [other]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_full_conflict_history_cannot_be_reopened_by_retry() -> CargoResult<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = Store::open(&tmp.path().join("home"))?;
+    let key = LookupKey::from_hash(ContentHash::of_bytes(b"full"));
+    let mut tier = Directory::new(&tmp.path().join("tier"));
+    let mut a = candidate(&store, b"a");
+    let mut b = candidate(&store, b"b");
+    for i in 0..MAX_CANDIDATES {
+        a.request = Some(ContentHash::of_bytes(&i.to_le_bytes()));
+        b.request = a.request;
+        merge(&mut tier, key, a.clone())?;
+        merge(&mut tier, key, b.clone())?;
+    }
+    let first = tier.read(key)?.unwrap().bytes;
+    let (index, conflicts) = decode_root(&first)?;
+    assert_eq!(conflicts.len(), MAX_CANDIDATES);
+    assert!(index.candidates.is_empty());
+    a.request = Some(ContentHash::of_bytes(&0usize.to_le_bytes()));
+    merge(&mut tier, key, a)?;
+    assert_eq!(tier.read(key)?.unwrap().bytes, first);
+    Ok(())
+}

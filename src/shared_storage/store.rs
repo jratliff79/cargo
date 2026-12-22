@@ -146,6 +146,10 @@ pub(crate) fn decode_index(bytes: &[u8]) -> CargoResult<Index> {
         Current { candidates: Vec<Candidate> },
     }
     let WireIndex::Current { candidates } = serde_json::from_slice(bytes)?;
+    checked_index(candidates)
+}
+
+pub(super) fn checked_index(candidates: Vec<Candidate>) -> CargoResult<Index> {
     let index = Index { candidates };
     ensure!(
         index.candidates.len() <= MAX_CANDIDATES,

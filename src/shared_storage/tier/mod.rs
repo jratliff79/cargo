@@ -31,7 +31,7 @@ use tempfile::NamedTempFile;
 use super::keys::{ContentHash, LookupKey};
 use super::layout::SharedStorageLayout;
 use super::store::{
-    Candidate, Index, MAX_CANDIDATES, MAX_INDEX, MAX_MANIFEST, ManifestFiles, Store, decode_index,
+    Candidate, Index, MAX_CANDIDATES, MAX_INDEX, MAX_MANIFEST, ManifestFiles, Store,
     decode_manifest,
 };
 use crate::CargoResult;
@@ -252,6 +252,63 @@ fn publish(
     merge(tier, key, candidate)
 }
 
+// Removing competing outputs alone is not idempotent. If the reply to
+// that removal is lost, retrying would insert the second output again.
+// Commit the evidence in the same conditional write as the removal.
+// Ordinary roots keep their v1 encoding. Older clients must reject a
+// quarantined root rather than silently dropping its conflict history.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "schema", deny_unknown_fields)]
+enum RecoveryIndex {
+    #[serde(rename = "cargo.index.quarantine.v1")]
+    Quarantined {
+        candidates: Vec<Candidate>,
+        conflicts: Vec<ContentHash>,
+    },
+}
+
+// Keep this in sync with Candidate::has_same_conditions. The entry is
+// deliberately excluded: neither producer can break the tie on replay.
+fn conditions(c: &Candidate) -> CargoResult<ContentHash> {
+    Ok(ContentHash::of_bytes(&serde_json::to_vec(&(
+        "cargo.conflict.v1",
+        &c.request,
+        &c.files,
+        &c.env,
+    ))?))
+}
+
+fn decode_root(bytes: &[u8]) -> CargoResult<(Index, Vec<ContentHash>)> {
+    ensure!(bytes.len() as u64 <= MAX_INDEX, "oversized storage index");
+    if let Ok(index) = super::store::decode_index(bytes) {
+        return Ok((index, Vec::new()));
+    }
+    let RecoveryIndex::Quarantined {
+        candidates,
+        conflicts,
+    } = serde_json::from_slice(bytes)?;
+    ensure!(
+        (1..=MAX_CANDIDATES).contains(&conflicts.len()),
+        "invalid conflict count"
+    );
+    let index = super::store::checked_index(candidates)?;
+    ensure!(
+        conflicts.len() < MAX_CANDIDATES || index.candidates.is_empty(),
+        "saturated root"
+    );
+    for c in &index.candidates {
+        ensure!(
+            !conflicts.contains(&conditions(c)?),
+            "quarantined candidate"
+        );
+    }
+    Ok((index, conflicts))
+}
+
+fn decode_index(bytes: &[u8]) -> CargoResult<Index> {
+    Ok(decode_root(bytes)?.0)
+}
+
 fn merge(tier: &mut dyn Tier, key: LookupKey, candidate: Candidate) -> CargoResult<()> {
     for attempt in 0..MAX_RETRIES {
         if attempt > 0 {
@@ -260,18 +317,39 @@ fn merge(tier: &mut dyn Tier, key: LookupKey, candidate: Candidate) -> CargoResu
             std::thread::sleep(std::time::Duration::from_micros(250 << attempt));
         }
         let root = tier.read(key)?;
-        let current = match &root {
-            Some(root) => decode_index(&root.bytes)?,
-            None => Index::default(),
+        let (current, mut conflicts) = match &root {
+            Some(root) => decode_root(&root.bytes)?,
+            None => Default::default(),
         };
-        if current.candidates.contains(&candidate) {
+        if current.candidates.contains(&candidate)
+            || conflicts.len() == MAX_CANDIDATES
+            || (!conflicts.is_empty() && conflicts.contains(&conditions(&candidate)?))
+        {
             return Ok(());
         }
         let next = Index {
             candidates: vec![candidate.clone()],
         };
         let merged = current.merge_newer_with_limit(next, MAX_CANDIDATES);
-        let bytes = serde_json::to_vec(&merged)?;
+        // A new candidate is first unless an existing output disagreed.
+        if merged.candidates.first() != Some(&candidate) {
+            conflicts.push(conditions(&candidate)?);
+        }
+        let bytes = if conflicts.is_empty() {
+            serde_json::to_vec(&merged)?
+        } else {
+            // Never evict evidence to make room for another conflict.
+            // Quarantine the whole key until the root is evicted.
+            let candidates = if conflicts.len() == MAX_CANDIDATES {
+                Vec::new()
+            } else {
+                merged.candidates
+            };
+            serde_json::to_vec(&RecoveryIndex::Quarantined {
+                candidates,
+                conflicts,
+            })?
+        };
         ensure!(bytes.len() as u64 <= MAX_INDEX, "oversized storage index");
         let expected = root.as_ref().map(|root| root.token.as_str());
         if tier.replace(key, expected, &bytes)? == Publication::Committed {

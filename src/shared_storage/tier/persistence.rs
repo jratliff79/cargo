@@ -1461,6 +1461,10 @@ impl Worker {
 }
 
 #[cfg(test)]
+#[path = "replay_tests.rs"]
+mod replay_tests;
+
+#[cfg(test)]
 mod tests {
     use super::super::tests::candidate;
     use super::*;
