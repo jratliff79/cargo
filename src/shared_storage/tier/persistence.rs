@@ -54,14 +54,24 @@ struct Intent {
     key: LookupKey,
     entry: ContentHash,
     candidate: ContentHash,
+    // The filename hashes the entire record. A fresh schedule must not
+    // share a pathname with an earlier delivery, even for identical bytes:
+    // another process may already be about to unlink that record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<[u8; 16]>,
 }
 
 impl Intent {
+    fn candidate_digest(candidate: &Candidate) -> CargoResult<ContentHash> {
+        Ok(ContentHash::of_bytes(&serde_json::to_vec(candidate)?))
+    }
+
     fn new(key: LookupKey, candidate: &Candidate) -> CargoResult<Self> {
         Ok(Self {
             key,
             entry: candidate.entry,
-            candidate: ContentHash::of_bytes(&serde_json::to_vec(candidate)?),
+            candidate: Self::candidate_digest(candidate)?,
+            generation: Some(rand::random()),
         })
     }
 }
@@ -87,6 +97,13 @@ pub(in crate::shared_storage) fn pending_uploads(root: &Path) -> CargoResult<usi
     Ok(count)
 }
 
+// Older workers scan only .json and discard records with unknown fields.
+// Keep their pending work readable without exposing new generations to them.
+fn is_intent(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext == "json" || ext == "pending")
+}
+
 fn visit_intents(root: &Path, mut visit: impl FnMut(Intent, PathBuf)) -> CargoResult<()> {
     let dir = root.join(".outbox");
     if !dir.try_exists()? {
@@ -100,7 +117,7 @@ fn visit_intents(root: &Path, mut visit: impl FnMut(Intent, PathBuf)) -> CargoRe
         let entry = entry?;
         let path = entry.path();
         if !entry.file_type().is_file()
-            || path.extension().is_none_or(|ext| ext != "json")
+            || !is_intent(path)
             || path
                 .parent()
                 .and_then(Path::file_name)
@@ -152,7 +169,7 @@ impl Backlog {
         let mut recovered = VecDeque::new();
         for entry in fs::read_dir(dir)? {
             let path = entry?.path();
-            if path.extension().is_some_and(|ext| ext == "json") {
+            if is_intent(&path) {
                 recovered.push_back(path);
                 if recovered.len() > MAX_PENDING {
                     break;
@@ -237,9 +254,10 @@ impl Outbox {
 
     fn record(&self, intent: &Intent) -> CargoResult<Option<PathBuf>> {
         let data = serde_json::to_vec(intent)?;
+        ensure!(data.len() <= 512, "oversized upload intent");
         let path = self
             .dir
-            .join(format!("{}.json", ContentHash::of_bytes(&data)));
+            .join(format!("{}.pending", ContentHash::of_bytes(&data)));
         {
             let mut ready = self.ready.lock().unwrap();
             if ready.owned.contains(&path) {
@@ -326,7 +344,7 @@ impl Outbox {
         let current = store.current_index(intent.key)?;
         for candidate in current.candidates {
             if candidate.entry == intent.entry
-                && Intent::new(intent.key, &candidate)?.candidate == intent.candidate
+                && Intent::candidate_digest(&candidate)? == intent.candidate
             {
                 ensure!(
                     tier.repository()? == Some(self.repository),
@@ -2236,3 +2254,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "outbox_tests.rs"]
+mod outbox_tests;
