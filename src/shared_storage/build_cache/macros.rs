@@ -12,7 +12,7 @@ use cargo_util::collections::HashSet;
 use cargo_util::{Access, AccessRecorder, Observation, paths};
 use serde::{Deserialize, Serialize};
 
-use super::{Recipe, Request};
+use super::{Recipe, Request, RootedPath};
 use crate::workspace::PackageId;
 
 /// The macro libraries that a compilation can load.
@@ -116,15 +116,19 @@ impl Request {
         })
     }
 
-    /// Return the first input of an expansion that is not covered.
+    /// Return the files of dependencies that the compilation used. The result
+    /// is only valid for their contents.
+    ///
+    /// The error names the first input that nothing covers.
     pub(super) fn review(
         &self,
         observation: Observation,
         projection: Option<&Path>,
-    ) -> Result<(), Withheld> {
+    ) -> Result<BTreeSet<RootedPath>, Withheld> {
+        let mut dependency_files = BTreeSet::new();
         let macros = self.recipe.dependencies.macros();
         if macros.is_empty() {
-            return Ok(());
+            return Ok(dependency_files);
         }
         let withheld = |input| Withheld {
             macros: macros.names(),
@@ -139,21 +143,38 @@ impl Request {
         };
         let known = Known::new(self, projection);
         // No macro can run before the compiler opens its library. Earlier
-        // requests belong to the startup of the compiler.
+        // requests belong to the compiler, which can already have expanded a
+        // macro that a dependency declares.
+        let loaded = (accesses.iter())
+            .position(|access| match access {
+                Access::Open(path) => known.libraries.contains(&Location::of(path).path),
+                _ => false,
+            })
+            .unwrap_or(accesses.len());
         let mut accesses = accesses.into_iter();
-        let loaded = accesses.any(|access| match access {
-            Access::Open(path) => known.libraries.contains(&Location::of(&path).path),
-            _ => false,
-        });
-        if !loaded {
-            return Ok(());
+        for access in accesses.by_ref().take(loaded) {
+            if let Some(UncoveredInput::File(path)) = known.uncovered(access) {
+                dependency_files.extend(known.dependency_file(&path));
+            }
         }
         let mut seen = HashSet::default();
         let mut uncovered = accesses
             .filter(|access| seen.insert(access.clone()))
-            .filter_map(|access| known.uncovered(access));
+            .filter_map(|access| match known.uncovered(access)? {
+                UncoveredInput::File(path) => match known.dependency_file(&path) {
+                    Some(file) => {
+                        dependency_files.insert(file);
+                        None
+                    }
+                    None => Some(UncoveredInput::File(path)),
+                },
+                input => Some(input),
+            });
         match uncovered.next() {
-            None => Ok(()),
+            None => {
+                drop(uncovered);
+                Ok(dependency_files)
+            }
             Some(UncoveredInput::Program(first)) => {
                 // A search through `PATH` can try several directories.
                 let program = uncovered
@@ -336,6 +357,30 @@ impl<'a> Known<'a> {
         }
     }
 
+    /// Identify a source file or a generated file of a dependency.
+    ///
+    /// The compiler reads the source of a `macro_rules!` macro that expands to
+    /// a format string. It does not list this file in dep-info, and its output
+    /// depends on whether the file still matches the metadata.
+    fn dependency_file(&self, path: &Path) -> Option<RootedPath> {
+        let recipe = &self.request.recipe;
+        let dependencies = &recipe.dependencies;
+        for (index, dir) in dependencies.script_outputs().enumerate() {
+            if let Some(relative) = direct_file(dir, path) {
+                let rel = paths::path2bytes(relative).ok()?.to_vec();
+                return Some(RootedPath::BuildScriptOut { index, rel });
+            }
+        }
+        // The build directory is often inside the workspace.
+        if path.starts_with(&recipe.build)
+            || !(dependencies.mutable_sources()).any(|package| path.starts_with(package))
+        {
+            return None;
+        }
+        let relative = direct_file(&recipe.cwd, path)?;
+        Some(RootedPath::Ws(paths::path2bytes(relative).ok()?.to_vec()))
+    }
+
     /// Resolving a covered path inspects each directory and link that leads
     /// to it.
     fn is_ancestor(&self, path: &Path) -> bool {
@@ -350,13 +395,31 @@ impl<'a> Known<'a> {
     }
 }
 
+/// Return the relative path of a file that no link or parent component leads
+/// to. Those can have another meaning in the next worktree.
+fn direct_file<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
+    let relative = path.strip_prefix(root).ok()?;
+    let literal = (relative.components()).all(|part| matches!(part, Component::Normal(_)));
+    if !literal {
+        return None;
+    }
+    let Location { path: real, kind } = Location::of(path);
+    (kind == Kind::File && real == Location::of(root).path.join(relative)).then_some(relative)
+}
+
 /// Trimmed metadata names the sources of dependencies by paths that do not
 /// exist. The compiler still tries to read them.
 fn is_virtual(path: &Path) -> bool {
-    ["/cargo/git", "/cargo/registry", "/rustc"]
-        .into_iter()
-        .map(Path::new)
-        .any(|root| !root.exists() && paths::normalize_path(path).starts_with(root))
+    [
+        "/cargo/build-dir",
+        "/cargo/deps",
+        "/cargo/git",
+        "/cargo/registry",
+        "/rustc",
+    ]
+    .into_iter()
+    .map(Path::new)
+    .any(|root| !root.exists() && paths::normalize_path(path).starts_with(root))
 }
 
 /// Directories that hold the actual files of a linked library directory.
@@ -372,6 +435,28 @@ fn toolchain_storage(libraries: &Path) -> BTreeSet<PathBuf> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn direct_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::write(root.join("a/b"), "").unwrap();
+        std::os::unix::fs::symlink("a", root.join("link")).unwrap();
+        std::os::unix::fs::symlink(&root, dir.path().join("alias")).unwrap();
+        let file = |path: &str| direct_file(&root, &root.join(path)).map(Path::to_owned);
+        assert_eq!(file("a/b"), Some("a/b".into()));
+        for other in ["a", "a/missing", "a/../a/b", "link/b", "../root/a/b"] {
+            assert_eq!(file(other), None, "{other}");
+        }
+        // The root itself can be reached through a link.
+        let alias = dir.path().join("alias");
+        assert_eq!(
+            direct_file(&alias, &alias.join("a/b")),
+            Some(Path::new("a/b"))
+        );
+    }
+
     #[test]
     fn virtual_sources() {
         assert!(is_virtual(Path::new(
@@ -380,6 +465,8 @@ mod tests {
         assert!(is_virtual(Path::new(
             "/cargo/registry/1/a-1.0.0/src/../data/b"
         )));
+        assert!(is_virtual(Path::new("/cargo/build-dir/debug/out/a.rs")));
+        assert!(is_virtual(Path::new("/cargo/deps/a-1.0.0/src/lib.rs")));
         assert!(!is_virtual(Path::new("/cargo/registry/../other")));
         assert!(!is_virtual(Path::new("/other")));
     }

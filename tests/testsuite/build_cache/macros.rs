@@ -344,6 +344,128 @@ fn reexported_registry_macro() {
     }
 }
 
+/// Expand a `macro_rules!` macro of a dependency before the compiler loads the
+/// procedural macro.
+const EXPAND_FIRST: &str = "rules::function!(text); pub fn value() -> u32 { probe::value!() }";
+
+/// Expand it after that. The compiler visits function bodies in order.
+const EXPAND_LAST: &str = "
+    pub fn value() -> u32 { probe::value!() }
+    pub fn late() -> String { rules::function!(text); text() }
+";
+
+/// Let the consumer use a macro that contains a format string. The compiler
+/// looks for the source of such a macro when it expands.
+fn use_declared_macro(p: &Project, rules: &str, source: &str) {
+    p.change_file(
+        "consumer/Cargo.toml",
+        &format!(
+            "{}\nrules = {{ path = '{rules}' }}\n",
+            p.read_file("consumer/Cargo.toml").trim_end()
+        ),
+    );
+    p.change_file("consumer/src/lib.rs", source);
+}
+
+const RULES_MANIFEST: &str = r#"
+    [package]
+    name = "rules"
+    version = "0.1.0"
+    edition = "2021"
+"#;
+
+const RULES: &str = r#"
+    #[macro_export]
+    macro_rules! function {
+        ($name:ident) => { pub fn $name() -> String { format!("{:#x}", 1) } };
+    }
+"#;
+
+#[cargo_test]
+fn macro_declared_in_the_workspace() {
+    for source in [EXPAND_FIRST, EXPAND_LAST] {
+        let input = |p: &Project, _: &str| {
+            p.change_file("rules/Cargo.toml", RULES_MANIFEST);
+            p.change_file("rules/src/lib.rs", RULES);
+            use_declared_macro(p, "../rules", source);
+        };
+        let p = build_twice("42", input, Reuse::Shared);
+        // The comparison also needs the source.
+        cargo(&p, "build")
+            .args(&["--config", "build-cache.verify='macros'"])
+            .args(&["--target-dir", "verify"])
+            .with_stderr_contains(
+                "[..]Verified restored macro expansions: 1 equal, 0 different, 0 not comparable",
+            )
+            .run();
+    }
+}
+
+#[cargo_test]
+fn macro_declared_outside_the_workspace() {
+    let rules = project()
+        .at("shared-rules")
+        .file("Cargo.toml", RULES_MANIFEST)
+        .file("src/lib.rs", r#"include!("../data/rules.rs");"#)
+        .file("data/rules.rs", RULES)
+        .build();
+    let input =
+        |p: &Project, _: &str| use_declared_macro(p, rules.root().to_str().unwrap(), EXPAND_LAST);
+    build_twice("42", input, Reuse::Shared);
+}
+
+#[cargo_test]
+fn macro_declared_in_generated_code() {
+    let input = |p: &Project, _: &str| {
+        p.change_file("rules/Cargo.toml", RULES_MANIFEST);
+        p.change_file(
+            "rules/build.rs",
+            &format!(
+                r##"
+                fn main() {{
+                    let dir = std::env::var_os("OUT_DIR").unwrap();
+                    std::fs::write(std::path::Path::new(&dir).join("rules.rs"), r#"{}"#).unwrap();
+                }}
+                "##,
+                RULES.replace("{:#x}", "{:x}")
+            ),
+        );
+        p.change_file(
+            "rules/src/lib.rs",
+            r#"include!(concat!(env!("OUT_DIR"), "/rules.rs"));"#,
+        );
+        use_declared_macro(p, "../rules", EXPAND_LAST);
+    };
+    build_twice("42", input, Reuse::Shared);
+}
+
+/// The operating system cannot tell whether the compiler or a macro reads a
+/// file of a dependency. Such a result is only valid for the same contents.
+#[cargo_test]
+fn file_in_a_dependency() {
+    const READ: &str = r#"
+        let package = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let workspace = std::path::Path::new(&package).parent().unwrap();
+        let text = std::fs::read_to_string(workspace.join("rules/value.txt")).unwrap();
+        text.trim().parse().unwrap()
+    "#;
+    let input = |value: &str| {
+        let value = value.to_owned();
+        move |p: &Project, _: &str| {
+            p.change_file("rules/Cargo.toml", RULES_MANIFEST);
+            p.change_file("rules/src/lib.rs", RULES);
+            p.change_file("rules/value.txt", &value);
+            use_declared_macro(p, "../rules", EXPAND_LAST);
+        }
+    };
+    let p = build_twice(READ, input("42"), Reuse::Shared);
+    assert_value(&p, 42);
+    let p = worktree("changed", READ);
+    input("17")(&p, "");
+    cargo(&p, "build").with_stderr_contains(CONSUMER).run();
+    assert_value(&p, 17);
+}
+
 /// The compiler inspects the links that lead to a registry package.
 #[cargo_test]
 fn linked_registry() {

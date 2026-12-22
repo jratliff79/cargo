@@ -79,6 +79,11 @@ pub(super) struct Inputs {
     macros: Macros,
     /// Package roots whose contents a registry or Git revision pins.
     immutable_sources: BTreeSet<PathBuf>,
+    /// Package roots of libraries that can change between builds.
+    mutable_sources: BTreeSet<PathBuf>,
+    /// Output directories of the build scripts of other packages, which only
+    /// matter if the compiler reads one of their files.
+    script_outputs: BTreeSet<PathBuf>,
     artifacts: BTreeMap<PathBuf, PathBuf>,
     generated: BTreeMap<PathBuf, Generated>,
 }
@@ -145,6 +150,8 @@ impl Inputs {
             producers: BTreeSet::new(),
             macros: Macros::default(),
             immutable_sources: BTreeSet::new(),
+            mutable_sources: BTreeSet::new(),
+            script_outputs: BTreeSet::new(),
             artifacts: BTreeMap::new(),
             generated: BTreeMap::new(),
         }
@@ -178,18 +185,22 @@ impl Inputs {
         let host = runner.bcx.target_data.info(CompileKind::Host);
         inputs.macros = Macros::new(host.sysroot_target_libdir.clone());
         for dep in deps {
-            // Upstream private script files aren't visible via an rmeta.
-            // The consumer's own script and its actual compiler arguments
-            // are always checked. Real links retain the complete closure.
+            // An rmeta doesn't name the private script files of its package,
+            // except the source of a declared macro. The consumer's own script
+            // and its actual compiler arguments are always checked. Real links
+            // retain the complete closure.
             if consumption == Consumption::Metadata
                 && dep.mode.is_run_custom_build()
                 && dep.pkg != unit.pkg
             {
+                inputs.script_outputs.insert(runner.files().out_dir(dep));
                 continue;
             }
             let source = dep.pkg.package_id().source_id();
             if source.is_registry() || source.is_git() {
                 inputs.immutable_sources.insert(dep.pkg.root().to_owned());
+            } else if dep.mode == CompileMode::Build || dep.mode.is_check() {
+                inputs.mutable_sources.insert(dep.pkg.root().to_owned());
             }
             let index = runner.bcx.unit_to_index[dep];
             inputs.producers.insert(index);
@@ -281,6 +292,15 @@ impl Inputs {
 
     pub(super) fn immutable_sources(&self) -> impl Iterator<Item = &Path> {
         self.immutable_sources.iter().map(PathBuf::as_path)
+    }
+
+    pub(super) fn mutable_sources(&self) -> impl Iterator<Item = &Path> {
+        self.mutable_sources.iter().map(PathBuf::as_path)
+    }
+
+    /// The order is the same in each worktree.
+    pub(super) fn script_outputs(&self) -> impl Iterator<Item = &Path> {
+        self.script_outputs.iter().map(PathBuf::as_path)
     }
 
     /// Complete output trees of build scripts, which the snapshot covers.
@@ -480,6 +500,8 @@ mod tests {
             producers: BTreeSet::new(),
             macros: Macros::default(),
             immutable_sources: BTreeSet::new(),
+            mutable_sources: BTreeSet::new(),
+            script_outputs: BTreeSet::new(),
             generated: BTreeMap::new(),
             artifacts: BTreeMap::from([(metadata, PathBuf::from("producer/libdep.rmeta"))]),
         };

@@ -142,6 +142,14 @@ impl Request {
             .tempdir()?;
         let copy = Copy::new(recipe, dir.path())?;
         self.copy_package(&copy.package)?;
+        // The compiler reads the source of some macros of a dependency. An
+        // incremental compilation can skip this, so don't rely on the files
+        // recorded with the result.
+        for source in recipe.dependencies.mutable_sources() {
+            if let Some(destination) = copy.path(recipe, source) {
+                self.link_dependency(source, &destination)?;
+            }
+        }
 
         let projection = self.project(cmd)?;
         let mut cmd = projection
@@ -169,6 +177,25 @@ impl Request {
             let copy = destination.join(file);
             paths::create_dir_all(copy.parent().unwrap())?;
             paths::copy(self.recipe.package.join(file), copy)?;
+        }
+        Ok(())
+    }
+
+    /// Make the files of a dependency available next to the copy.
+    fn link_dependency(&self, source: &Path, destination: &Path) -> CargoResult<()> {
+        if source == self.recipe.package || source.starts_with(&self.recipe.build) {
+            return Ok(());
+        }
+        if !destination.exists() {
+            paths::create_dir_all(destination.parent().unwrap())?;
+            return paths::link_or_copy(source, destination);
+        }
+        // One package can contain another.
+        if destination.is_dir() && !destination.is_symlink() {
+            for entry in std::fs::read_dir(source)? {
+                let entry = entry?;
+                self.link_dependency(&entry.path(), &destination.join(entry.file_name()))?;
+            }
         }
         Ok(())
     }

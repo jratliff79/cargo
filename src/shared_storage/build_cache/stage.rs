@@ -134,7 +134,8 @@ impl Request {
                     );
                     self.recipe.build.join(relative)
                 }
-                _ => anyhow::bail!("invalid source root"),
+                // The compiler does not report these files.
+                RootedPath::Ws(_) | RootedPath::BuildScriptOut { .. } => continue,
             };
             inputs.push(
                 input

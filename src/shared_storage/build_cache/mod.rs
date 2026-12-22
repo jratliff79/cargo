@@ -762,6 +762,31 @@ impl Recipe {
         request
     }
 
+    /// Locate a recorded file of a dependency in this worktree.
+    fn dependency_path(&self, path: &RootedPath) -> Option<PathBuf> {
+        let (root, relative) = match path {
+            RootedPath::Ws(relative) => (self.cwd.as_path(), relative),
+            RootedPath::BuildScriptOut { index, rel } => {
+                (self.dependencies.script_outputs().nth(*index)?, rel)
+            }
+            RootedPath::Build(_) | RootedPath::Pkg(_) => return None,
+        };
+        let relative = paths::bytes2path(relative).ok()?;
+        within_root(&relative).then(|| root.join(relative))
+    }
+
+    /// Check a recorded file of a dependency against this worktree. The
+    /// request covers the other recorded files.
+    fn matches_dependency_file(&self, file: &CandidateFile) -> bool {
+        match (&file.path, &file.digest) {
+            (RootedPath::Build(_) | RootedPath::Pkg(_), _) => true,
+            (path, InputDigest::Blake3(expected)) => (self.dependency_path(path))
+                .and_then(|path| file_digest(&path))
+                .is_some_and(|digest| digest == *expected),
+            _ => false,
+        }
+    }
+
     fn prepare_request(self, cmd: &ProcessBuilder) -> Option<Request> {
         if cmd.get_cwd()? != self.cwd
             || self.output.to_str()?.contains(['\n', '\r'])
@@ -1491,6 +1516,12 @@ impl Request {
                 }
                 continue;
             }
+            if !(candidate.files.iter()).all(|file| self.recipe.matches_dependency_file(file)) {
+                if !matches!(reason, Miss::ManifestUnavailable) {
+                    reason = Miss::SourceMismatch;
+                }
+                continue;
+            }
             reason = Miss::ManifestUnavailable;
             if let LoadedManifest::Found(_pin, manifest) =
                 store.load_manifest::<Manifest>(candidate.entry)
@@ -1528,9 +1559,10 @@ impl Request {
             return Ok(Capture::Rejected(PublicationStatus::Diagnostics));
         };
         let projection = projection.map(dependencies::Projection::directory);
-        if let Err(withheld) = self.review(observation, projection) {
-            return Ok(Capture::Withheld(withheld));
-        }
+        let dependency_files = match self.review(observation, projection) {
+            Ok(files) => files,
+            Err(withheld) => return Ok(Capture::Withheld(withheld)),
+        };
         // Observe readiness *before* the final snapshot. A producer may
         // finish during this check or while objects are being captured.
         let provisional = !recipe
@@ -1574,6 +1606,21 @@ impl Request {
         }
         if inputs.is_empty() {
             return Ok(Capture::Rejected(PublicationStatus::MissingInputs));
+        }
+        for path in dependency_files {
+            let Some(location) = recipe.dependency_path(&path) else {
+                return Ok(Capture::Rejected(PublicationStatus::UnverifiedInput));
+            };
+            // Check the time last, so that an edit during the read counts.
+            let Some(digest) = file_digest(&location)
+                .filter(|_| paths::mtime(&location).is_ok_and(|mtime| mtime < started))
+            else {
+                return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
+            };
+            inputs.push(CandidateFile {
+                path,
+                digest: InputDigest::Blake3(digest),
+            });
         }
         inputs.sort_by(|a, b| a.path.cmp(&b.path));
         let conditions = self.conditions(cmd, &inputs);

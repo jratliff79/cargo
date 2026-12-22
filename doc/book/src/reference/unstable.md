@@ -2421,6 +2421,10 @@ that can expand macros. It shares the result only if every file used after
 loading the first macro belongs to the package, its dependencies, generated
 files or the toolchain. If a macro uses another file, looks for a missing
 one, starts a program or opens a socket, the result stays in the worktree.
+The compiler itself reads the source of some `macro_rules!` macros, so Cargo
+accepts files of path dependencies in the workspace and files that their
+build scripts generate. It records their contents and reuses the result only
+where they are the same.
 Results also stay local if Cargo cannot observe the compiler, for example
 below a tool that already observes system calls. Cargo compiles macro
 consumers normally on other hosts.
