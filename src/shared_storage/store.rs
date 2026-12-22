@@ -573,24 +573,83 @@ fn install(staged: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
 fn materialize_and_hash(source: File, destination: &mut File) -> io::Result<blake3::Hasher> {
     let mut buffer = [0; 64 * 1024];
     #[cfg(target_os = "linux")]
-    if source.metadata()?.len() >= 128 * 1024 {
+    {
         use std::io::Seek;
-        use std::os::fd::AsRawFd;
 
-        // SAFETY: FICLONE takes the source descriptor by value. Both
-        // descriptors stay live and the destination is a fresh private file.
-        let result =
-            unsafe { libc::ioctl(destination.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) };
-        destination.rewind()?;
-        if result == 0 {
-            tracing::trace!("verifying cloned storage object");
-            return copy_and_hash(destination, io::sink(), &mut buffer);
+        let len = source.metadata()?.len();
+        if len >= 128 * 1024 {
+            let result = clone_contents(&source, destination, len);
+            destination.rewind()?;
+            match result {
+                Ok(()) => {
+                    tracing::trace!("verifying cloned storage object");
+                    return copy_and_hash(destination, io::sink(), &mut buffer);
+                }
+                Err(error) => tracing::trace!(%error, "cannot clone storage object"),
+            }
+            // A failed clone can have copied a prefix. Start the streaming
+            // fallback at the beginning of the source and with an empty file
+            // even on partially supported mounts.
+            (&source).rewind()?;
+            destination.set_len(0)?;
         }
-        // A failed clone can have copied a prefix. Start the streaming
-        // fallback with an empty file even on partially supported mounts.
-        destination.set_len(0)?;
     }
     copy_and_hash(source, destination, &mut buffer)
+}
+
+/// Let the file system share the blocks of both files.
+#[cfg(target_os = "linux")]
+fn clone_contents(source: &File, destination: &File, len: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: FICLONE takes the source descriptor by value. Both
+    // descriptors stay live and the destination is a fresh private file.
+    let result = unsafe { libc::ioctl(destination.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    // The datasets of a ZFS pool are separate file systems for FICLONE, but
+    // copy_file_range can still share their blocks.
+    if error.raw_os_error() == Some(libc::EXDEV) {
+        return copy_range(source, destination, len);
+    }
+    Err(error)
+}
+
+/// Copy the first `len` bytes in the kernel. This fails with `EXDEV` for two
+/// file systems of different types.
+#[cfg(target_os = "linux")]
+fn copy_range(source: &File, destination: &File, len: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let mut remaining = len;
+    while remaining > 0 {
+        let count = usize::try_from(remaining).unwrap_or(usize::MAX);
+        // SAFETY: Both descriptors stay live. Null offsets select and advance
+        // the positions of the files.
+        let copied = unsafe {
+            libc::copy_file_range(
+                source.as_raw_fd(),
+                std::ptr::null_mut(),
+                destination.as_raw_fd(),
+                std::ptr::null_mut(),
+                count,
+                0,
+            )
+        };
+        match u64::try_from(copied) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(copied) => remaining -= copied,
+            Err(_) => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Hash the bytes written to a private file in the same pass that copies
@@ -664,6 +723,41 @@ mod tests {
             check_executable(&path).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copy_range_requires_the_expected_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes: Vec<_> = (0..300_000).map(|n: u32| n as u8).collect();
+        fs::write(dir.path().join("source"), &bytes).unwrap();
+        let copy = |len| {
+            let source = File::open(dir.path().join("source")).unwrap();
+            let destination = File::create(dir.path().join("destination")).unwrap();
+            copy_range(&source, &destination, len)
+        };
+        copy(bytes.len() as u64).unwrap();
+        assert_eq!(fs::read(dir.path().join("destination")).unwrap(), bytes);
+        assert_eq!(
+            copy(bytes.len() as u64 + 1).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    /// The streaming fallback reads from the start after a partial clone.
+    #[test]
+    fn materialized_file_has_the_digest_of_its_source() {
+        let dir = tempfile::tempdir().unwrap();
+        for len in [0, 100, 128 * 1024, 300_000] {
+            let bytes = vec![7; len];
+            let path = dir.path().join("source");
+            fs::write(&path, &bytes).unwrap();
+            let mut destination = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            let hash = materialize_and_hash(File::open(&path).unwrap(), destination.as_file_mut())
+                .unwrap();
+            assert_eq!(hash.finalize(), blake3::hash(&bytes));
+            assert_eq!(fs::read(destination.path()).unwrap(), bytes);
+        }
     }
 
     fn candidate(condition: u8, output: u8) -> Candidate {
