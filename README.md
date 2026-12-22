@@ -17,39 +17,6 @@ Cargo downloads your Rust project’s dependencies and compiles your project.
 > its APIs.
 
 
-## Trying the Shared Build Cache
-
-This fork shares compiled artifacts between worktrees and projects of one user.
-[Casita] stores them in a local repository that Cargo reaches through a private
-socket. On Linux with Nix, start a shell with this Cargo, the storage service
-and a Rust toolchain:
-
-```sh
-nix develop github:pveierland/cargo
-```
-
-Then build the same project in two worktrees. The second build restores the
-dependencies instead of compiling them. This prints what the cache did:
-
-```sh
-CARGO_LOG=cargo::shared_storage::build_cache=debug cargo build
-```
-
-Cargo starts the service on the first build and keeps the repository in
-`~/.local/state/cargo-casita`. The packages are also available separately:
-
-| Package | Contents |
-| --- | --- |
-| `cargo` | Cargo, without a storage service |
-| `cargo-casita` | Cargo with its build cache enabled and Casita as the storage provider. This is the default. |
-| `casita-cargo-storage` | The storage service |
-
-Set `CARGO_STORAGE_PROVIDER` to an empty string to use only the storage in the
-Cargo home. See [Build cache] for what Cargo shares and how to configure it.
-
-[Build cache]: doc/book/src/reference/unstable.md#build-cache
-[Casita]: https://github.com/pveierland/casita
-
 ## Compiling from Source
 
 ### Requirements
