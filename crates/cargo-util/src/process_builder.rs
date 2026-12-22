@@ -13,6 +13,7 @@ use jobserver::Client;
 use shell_escape::escape;
 use tempfile::NamedTempFile;
 
+use crate::accesses::AccessRecorder;
 use crate::process_error::ProcessError;
 use crate::read2;
 
@@ -67,6 +68,8 @@ pub struct ProcessBuilder {
     stdin: Option<Vec<u8>>,
     stdout: Option<Stdio>,
     stderr: Option<Stdio>,
+    /// See [`ProcessBuilder::record_accesses`].
+    accesses: Option<AccessRecorder>,
 }
 
 impl fmt::Display for ProcessBuilder {
@@ -112,6 +115,7 @@ impl ProcessBuilder {
             stdin: None,
             stdout: None,
             stderr: None,
+            accesses: None,
         }
     }
 
@@ -272,6 +276,13 @@ impl ProcessBuilder {
         self
     }
 
+    /// Observe the process run by [`ProcessBuilder::exec_with_streaming`].
+    /// Other methods ignore the recorder.
+    pub fn record_accesses(&mut self, recorder: &AccessRecorder) -> &mut Self {
+        self.accesses = Some(recorder.clone());
+        self
+    }
+
     fn should_retry_with_argfile(&self, err: &io::Error) -> bool {
         self.retry_with_argfile && imp::command_line_too_big(err)
     }
@@ -414,16 +425,22 @@ impl ProcessBuilder {
         let mut stdout_pos = 0;
         let mut stderr_pos = 0;
 
+        let spawn_once = |cmd: &mut Command| {
+            if let Some(recorder) = &self.accesses {
+                recorder.attach(cmd);
+            }
+            piped(cmd, false).spawn()
+        };
         let spawn = |mut cmd| {
             if !debug_force_argfile(self.retry_with_argfile) {
-                match piped(&mut cmd, false).spawn() {
+                match spawn_once(&mut cmd) {
                     Err(ref e) if self.should_retry_with_argfile(e) => {}
                     Err(e) => return Err(e),
                     Ok(child) => return Ok((child, None)),
                 }
             }
             let (mut cmd, argfile) = self.build_command_with_argfile()?;
-            Ok((piped(&mut cmd, false).spawn()?, Some(argfile)))
+            Ok((spawn_once(&mut cmd)?, Some(argfile)))
         };
 
         let wait_result = (|| {
